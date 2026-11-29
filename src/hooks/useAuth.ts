@@ -8,7 +8,7 @@ import {
   User as FirebaseUser,
 } from 'firebase/auth';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { AccountStatus, AuthSession, AuthUser, Profile } from '@/src/types';
+import { AccountStatus, AuthSession, AuthUser, Profile, SelfProfileMeta } from '@/src/types';
 import {
   auth,
   db,
@@ -23,7 +23,14 @@ import {
   suggestUniqueUsernameFs,
   createOnboardingUserDocsFs,
   updateUserProfileDocsFs,
+  autoAcceptAllFollowRequestsFs,
 } from '@/src/lib/firebase/services';
+import {
+  fetchSelfProfileMeta,
+  completeRequiredProfileApi,
+  updateProfilePrivacySettingsApi,
+  syncIpLocationApi,
+} from '@/src/lib/friendsApi';
 import { restGetDocument } from '@/src/lib/firebase/restFallback';
 import { getClientDeviceId } from '@/src/lib/deviceId';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
@@ -232,8 +239,11 @@ export function useAuth() {
   const [bannedUntilDate, setBannedUntilDate] = useState<string | null>(null);
   const [suspensionInfo, setSuspensionInfo] = useState<SuspensionInfo | null>(null);
   const [restoredNoticePending, setRestoredNoticePending] = useState(false);
+  const [selfMeta, setSelfMeta] = useState<SelfProfileMeta | null>(null);
+  const [selfMetaLoading, setSelfMetaLoading] = useState(false);
   const profileRef = useRef<Profile | null>(profile);
   const suspensionInfoRef = useRef<SuspensionInfo | null>(suspensionInfo);
+  const ipSyncedUserRef = useRef<string | null>(null);
   suspensionInfoRef.current = suspensionInfo;
 
   const updateProfileState = useCallback((newProf: Profile | null) => {
@@ -275,8 +285,46 @@ export function useAuth() {
       updateProfileState(null);
       setNeedsOnboarding(false);
       setOnboardingUser(null);
+      setSelfMeta(null);
+      setSelfMetaLoading(false);
+      ipSyncedUserRef.current = null;
     },
     [updateProfileState, updateUserState]
+  );
+
+  const loadSelfMetaAndSyncLocation = useCallback(
+    async (userId: string, token?: string | null) => {
+      if (!userId) return;
+      setSelfMetaLoading(true);
+      try {
+        const headers = buildAuthHeaders(token);
+        const res = await fetchSelfProfileMeta(headers);
+        if (res?.selfMeta) {
+          setSelfMeta(res.selfMeta);
+          if (profileRef.current && profileRef.current.id === userId) {
+            updateProfileState({
+              ...profileRef.current,
+              is_private: res.selfMeta.isPrivate,
+              find_friends_enabled: res.selfMeta.findFriendsEnabled,
+              use_my_location: res.selfMeta.useMyLocation,
+            });
+          }
+          if (
+            res.selfMeta.profileCompleted &&
+            res.selfMeta.useMyLocation &&
+            ipSyncedUserRef.current !== userId
+          ) {
+            ipSyncedUserRef.current = userId;
+            void syncIpLocationApi(headers);
+          }
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        setSelfMetaLoading(false);
+      }
+    },
+    [updateProfileState]
   );
 
   const enterSuspensionState = useCallback(
@@ -464,6 +512,8 @@ export function useAuth() {
           setOnboardingUser(null);
           setAuthError(null);
 
+          await loadSelfMetaAndSyncLocation(fbUser.uid, token);
+
           updateDoc(doc(db, 'public_profiles', fbUser.uid), {
             isOnline: true,
             lastSeen: serverTimestamp(),
@@ -552,13 +602,16 @@ export function useAuth() {
         return;
       }
       applyServerAuthPayload(data);
+      if (data.profile && data.user?.id) {
+        await loadSelfMetaAndSyncLocation(data.user.id, token);
+      }
     } catch (err: any) {
       console.warn('Error refreshing session:', err?.message);
     } finally {
       setProfileCheckPending(false);
       setLoading(false);
     }
-  }, [applyServerAuthPayload, clearAuthState, enterSuspensionState, resolveFirebaseUser]);
+  }, [applyServerAuthPayload, clearAuthState, enterSuspensionState, loadSelfMetaAndSyncLocation, resolveFirebaseUser]);
 
   const acknowledgeRestored = useCallback(async () => {
     setRestoredNoticePending(false);
@@ -691,6 +744,10 @@ export function useAuth() {
     bio?: string;
     gender: string;
     avatarUrl?: string;
+    phoneNumber: string;
+    countryDialCode?: string;
+    age: number;
+    ageConfirmed: boolean;
   }) => {
     const targetUser = onboardingUser || user;
     if (!targetUser) throw new Error('No pending user to onboard');
@@ -701,34 +758,27 @@ export function useAuth() {
       targetUser.user_metadata?.picture ||
       undefined;
 
-    if (isFirebaseSessionActive(targetUser.id)) {
-      const savedProfile = await createOnboardingUserDocsFs(targetUser.id, targetUser.email, {
-        ...details,
-        avatarUrl: resolvedAvatar,
-      });
-      const fullProf: Profile = {
-        ...savedProfile,
-        email: targetUser.email || null,
-      };
-      updateProfileState(fullProf);
-      updateUserState(targetUser);
-      setNeedsOnboarding(false);
-      setOnboardingUser(null);
-      return;
-    }
+    const cleanUsername = details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    const authToken = auth.currentUser
+      ? await auth.currentUser.getIdToken().catch(() => getStoredToken())
+      : getStoredToken();
 
-    const token = getStoredToken();
+    // Always validate and persist required 18+ & E.164 phone on server SQLite first
     const res = await fetch('/api/auth/complete-onboarding', {
       method: 'POST',
-      headers: buildAuthHeaders(token, { 'Content-Type': 'application/json' }),
+      headers: buildAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         userId: targetUser.id,
-        username: details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, ''),
+        username: cleanUsername,
         displayName: details.displayName,
         country: details.country,
         bio: details.bio,
         gender: details.gender,
         avatarUrl: resolvedAvatar,
+        phoneNumber: details.phoneNumber,
+        countryDialCode: details.countryDialCode || '+91',
+        age: details.age,
+        ageConfirmed: details.ageConfirmed,
       }),
     });
 
@@ -737,12 +787,124 @@ export function useAuth() {
       throw new Error(data.error || 'Failed to save profile');
     }
 
-    if (data.profile) {
+    if (isFirebaseSessionActive(targetUser.id)) {
+      const savedProfile = await createOnboardingUserDocsFs(targetUser.id, targetUser.email, {
+        username: cleanUsername,
+        displayName: details.displayName,
+        country: details.country,
+        bio: details.bio,
+        gender: details.gender,
+        avatarUrl: resolvedAvatar,
+      });
+      const fullProf: Profile = {
+        ...savedProfile,
+        email: targetUser.email || null,
+        is_private: Boolean(data.profile?.is_private ?? false),
+        find_friends_enabled: true,
+        use_my_location: true,
+      };
+      updateProfileState(fullProf);
+    } else if (data.profile) {
       updateProfileState(data.profile);
     }
+
+    setSelfMeta({
+      hasProfileRow: true,
+      profileCompleted: true,
+      hasPhoneNumber: true,
+      maskedPhone: null,
+      age: details.age,
+      isPrivate: Boolean(data.profile?.is_private ?? false),
+      findFriendsEnabled: true,
+      useMyLocation: true,
+    });
+    ipSyncedUserRef.current = targetUser.id;
     updateUserState(targetUser);
     setNeedsOnboarding(false);
     setOnboardingUser(null);
+  };
+
+  const completeRequiredProfile = async (details: {
+    phoneNumber: string;
+    countryDialCode: string;
+    age: number;
+    ageConfirmed: boolean;
+  }) => {
+    const targetUser = user;
+    if (!targetUser) throw new Error('Not signed in');
+    const result = await completeRequiredProfileApi({
+      ...details,
+      displayName: profileRef.current?.display_name,
+      username: profileRef.current?.username,
+      avatarUrl: profileRef.current?.avatar_url,
+      gender: profileRef.current?.gender,
+      country: profileRef.current?.country,
+    });
+    if (!result.success) {
+      throw new Error(result.error || 'Failed to save profile details.');
+    }
+    if (result.selfMeta) {
+      setSelfMeta(result.selfMeta);
+    }
+    if (result.profile && profileRef.current) {
+      updateProfileState({
+        ...profileRef.current,
+        is_private: result.profile.is_private,
+        find_friends_enabled: result.profile.find_friends_enabled,
+        use_my_location: result.profile.use_my_location,
+      });
+    }
+    if (ipSyncedUserRef.current !== targetUser.id) {
+      ipSyncedUserRef.current = targetUser.id;
+      void syncIpLocationApi();
+    }
+  };
+
+  const updatePrivacyAndFriendSettings = async (settings: {
+    isPrivate?: boolean;
+    findFriendsEnabled?: boolean;
+    useMyLocation?: boolean;
+  }) => {
+    if (!user) return { success: false, error: 'Not signed in' };
+    const prevPrivate = selfMeta?.isPrivate ?? Boolean(profileRef.current?.is_private);
+    const res = await updateProfilePrivacySettingsApi(settings);
+    if (!res.success) {
+      return res;
+    }
+
+    setSelfMeta((prev) => ({
+      hasProfileRow: prev?.hasProfileRow ?? true,
+      profileCompleted: prev?.profileCompleted ?? true,
+      hasPhoneNumber: prev?.hasPhoneNumber ?? true,
+      maskedPhone: prev?.maskedPhone ?? null,
+      age: prev?.age ?? null,
+      isPrivate: res.isPrivate ?? settings.isPrivate ?? prev?.isPrivate ?? false,
+      findFriendsEnabled:
+        res.findFriendsEnabled ?? settings.findFriendsEnabled ?? prev?.findFriendsEnabled ?? true,
+      useMyLocation: res.useMyLocation ?? settings.useMyLocation ?? prev?.useMyLocation ?? true,
+    }));
+
+    if (profileRef.current) {
+      updateProfileState({
+        ...profileRef.current,
+        is_private: res.isPrivate ?? settings.isPrivate ?? profileRef.current.is_private,
+        find_friends_enabled:
+          res.findFriendsEnabled ?? settings.findFriendsEnabled ?? profileRef.current.find_friends_enabled,
+        use_my_location:
+          res.useMyLocation ?? settings.useMyLocation ?? profileRef.current.use_my_location,
+      });
+    }
+
+    if (isFirebaseSessionActive(user.id) && settings.isPrivate !== undefined) {
+      await updateUserProfileDocsFs(user.id, profileRef.current, {
+        is_private: settings.isPrivate,
+      }).catch(() => {});
+      if (prevPrivate && settings.isPrivate === false) {
+        await autoAcceptAllFollowRequestsFs(user.id, profileRef.current).catch(() => {});
+      }
+    }
+
+    return res;
   };
 
   const signInWithGoogle = async (payload?: { credential?: string; accessToken?: string }) => {
@@ -883,12 +1045,25 @@ export function useAuth() {
         const mergedProfile: Profile = {
           ...updatedPublic,
           email: updates.email !== undefined ? updates.email : profile?.email ?? user.email ?? null,
-          phone_number:
-            updates.phone_number !== undefined ? updates.phone_number : profile?.phone_number ?? null,
           is_verified: profile?.is_verified ?? updatedPublic.is_verified,
+          is_private: updates.is_private !== undefined ? updates.is_private : profile?.is_private ?? updatedPublic.is_private,
+          find_friends_enabled: profile?.find_friends_enabled,
+          use_my_location: profile?.use_my_location,
           admin_role: profile?.admin_role ?? user.admin_role,
         };
         updateProfileState(mergedProfile);
+        if (auth.currentUser) {
+          void auth.currentUser
+            .getIdToken()
+            .then((idTok) =>
+              fetch('/api/auth/update-profile', {
+                method: 'POST',
+                headers: buildAuthHeaders(idTok, { 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ userId: user.id, updates }),
+              })
+            )
+            .catch(() => {});
+        }
         return mergedProfile;
       } catch (err: any) {
         setAuthError(err?.message || 'Failed to update profile');
@@ -940,6 +1115,15 @@ export function useAuth() {
     }
   };
 
+  const needsCompleteProfile = Boolean(
+    user &&
+      !needsOnboarding &&
+      profile &&
+      !selfMetaLoading &&
+      selfMeta !== null &&
+      !selfMeta.profileCompleted
+  );
+
   return {
     user,
     profile,
@@ -952,6 +1136,9 @@ export function useAuth() {
     applyServerAuthPayload,
     signOut,
     needsOnboarding,
+    needsCompleteProfile,
+    selfMeta,
+    selfMetaLoading,
     onboardingUser,
     profileCheckPending,
     bannedUntilDate,
@@ -959,6 +1146,8 @@ export function useAuth() {
     restoredNoticePending,
     acknowledgeRestored,
     completeOnboarding,
+    completeRequiredProfile,
+    updatePrivacyAndFriendSettings,
     updateProfile,
     refreshProfile,
   };

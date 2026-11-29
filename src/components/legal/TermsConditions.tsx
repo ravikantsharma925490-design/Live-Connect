@@ -32,7 +32,7 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
   onOpenContactSupport,
 }) => {
   const [activeSectionId, setActiveSectionId] = useState<string>('introduction');
-  const lastUpdatedDate = 'September 11, 2026';
+  const lastUpdatedDate = 'November 29, 2026';
 
   const tableOfContents = [
     { id: 'introduction', label: '1. Introduction', icon: FileText },
@@ -170,12 +170,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
                 <UserCheck className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  2. Eligibility
+                  2. Eligibility (18+ Only)
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
                 <p>
-                  To use this Application, you must meet the minimum legal age required to form a binding contract in your jurisdiction (at least 13 years of age, or higher if required by applicable local law). If you are under the age of majority in your jurisdiction, you may only use the Application with the consent and supervision of a parent or legal guardian who agrees to these Terms.
+                  LiveConnect is strictly for people aged <strong>18 and above</strong>. By creating or continuing to use an account, you represent and confirm that you are at least 18 years old and legally able to agree to these Terms. Accounts found to belong to individuals under 18 will be blocked or terminated.
                 </p>
               </div>
             </section>
@@ -190,12 +190,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  When registering an account, you must provide accurate, current, and complete information, including a valid email address and unique username.
+                  When registering an account, you must provide accurate, current, and complete information, including a valid email address, unique username, phone number, and your age (18+). Phone numbers are collected internally for friend discovery matching and are not SMS/OTP-verified.
                 </p>
                 <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
-                  <li>You are solely responsible for maintaining the confidentiality of your account credentials and password.</li>
+                  <li>You are solely responsible for maintaining the confidentiality of your account credentials.</li>
                   <li>You agree to notify us immediately of any unauthorized access or breach of your account.</li>
-                  <li>You may not create multiple fake accounts or register on behalf of someone else without explicit authorization.</li>
+                  <li>Two users may initiate direct messages or 1-to-1 calls only when they mutually follow each other; Private Accounts require your approval before follow requests take effect.</li>
                 </ul>
               </div>
             </section>

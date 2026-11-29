@@ -824,7 +824,7 @@ export const AdminRoot: React.FC = () => {
         <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
           {resolvedTab === 'dashboard' && <AdminDashboardView />}
           {resolvedTab === 'users' && (
-            <AdminUsersView permissions={authState.permissions} />
+            <AdminUsersView permissions={authState.permissions} adminRole={authState.adminRole} />
           )}
           {resolvedTab === 'reports' && <AdminReportsView />}
           {resolvedTab === 'families' && <AdminFamiliesView />}

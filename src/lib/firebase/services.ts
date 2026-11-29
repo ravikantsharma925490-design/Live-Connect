@@ -56,6 +56,7 @@ export function publicProfileDocToProfile(data: Record<string, any>, fallbackId?
     gender: data.gender ?? null,
     country: data.country ?? null,
     is_verified: Boolean(data.isVerified ?? data.is_verified),
+    is_private: Boolean(data.isPrivate ?? data.is_private),
     is_online: Boolean(data.isOnline),
     last_seen: tsToIso(data.lastSeen),
     created_at: tsToIso(data.createdAt),
@@ -190,7 +191,20 @@ export async function fetchPublicProfileFs(userId: string, viewerId?: string): P
     }
     const res = await getDocDataWithRestFallback(path, 'public_profiles', userId);
     if (!res.exists || !res.data) return null;
-    return publicProfileDocToProfile(res.data, userId);
+    const prof = publicProfileDocToProfile(res.data, userId);
+
+    if (prof.is_private && viewerId && viewerId !== userId && isValidFirestoreId(viewerId)) {
+      const fSnap = await getDoc(doc(db, 'follows', `${viewerId}_${userId}`)).catch(() => null);
+      if (!fSnap?.exists()) {
+        return {
+          ...prof,
+          bio: null,
+          gender: null,
+          country: null,
+        };
+      }
+    }
+    return prof;
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
   }
@@ -300,6 +314,7 @@ export async function createOnboardingUserDocsFs(
     bio?: string;
     gender: string;
     avatarUrl?: string;
+    isPrivate?: boolean;
   }
 ): Promise<Profile> {
   const cleanUsername = sanitizeUsername(details.username);
@@ -363,6 +378,7 @@ export async function createOnboardingUserDocsFs(
       bio: cleanBio,
       gender: cleanGender,
       country: cleanCountry,
+      ...(details.isPrivate !== undefined ? { isPrivate: Boolean(details.isPrivate) } : {}),
       isOnline: true,
       lastSeen: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -377,6 +393,7 @@ export async function createOnboardingUserDocsFs(
         bio: cleanBio,
         gender: cleanGender,
         country: cleanCountry,
+        ...(details.isPrivate !== undefined ? { isPrivate: Boolean(details.isPrivate) } : {}),
         isOnline: true,
       },
       serverTimestampFields: ['lastSeen', 'updatedAt'],
@@ -390,6 +407,7 @@ export async function createOnboardingUserDocsFs(
       bio: cleanBio,
       gender: cleanGender,
       country: cleanCountry,
+      isPrivate: Boolean(details.isPrivate ?? false),
       isOnline: true,
       isPublic: true,
       lastSeen: serverTimestamp(),
@@ -407,6 +425,7 @@ export async function createOnboardingUserDocsFs(
         bio: cleanBio,
         gender: cleanGender,
         country: cleanCountry,
+        isPrivate: Boolean(details.isPrivate ?? false),
         isOnline: true,
         isPublic: true,
       },
@@ -554,6 +573,11 @@ export async function updateUserProfileDocsFs(
     publicPatch.country = countryVal;
     restPublicData.country = countryVal;
   }
+  if (updates.is_private !== undefined) {
+    const privVal = Boolean(updates.is_private);
+    publicPatch.isPrivate = privVal;
+    restPublicData.isPrivate = privVal;
+  }
   if (updates.is_online !== undefined) {
     const onlineVal = Boolean(updates.is_online);
     publicPatch.isOnline = onlineVal;
@@ -570,19 +594,12 @@ export async function updateUserProfileDocsFs(
     serverTimestampFields: publicServerTsFields,
   });
 
-  if (updates.email !== undefined || updates.phone_number !== undefined) {
+  if (updates.email !== undefined) {
     const privPatch: Record<string, any> = { updatedAt: serverTimestamp() };
     const restPrivData: Record<string, unknown> = {};
-    if (updates.email !== undefined) {
-      const emailVal = sanitizeOptionalStr(updates.email, FIREBASE_CONSTRAINTS.MAX_EMAIL);
-      privPatch.email = emailVal;
-      restPrivData.email = emailVal;
-    }
-    if (updates.phone_number !== undefined) {
-      const phoneVal = sanitizeOptionalStr(updates.phone_number, FIREBASE_CONSTRAINTS.MAX_PHONE);
-      privPatch.phoneNumber = phoneVal;
-      restPrivData.phoneNumber = phoneVal;
-    }
+    const emailVal = sanitizeOptionalStr(updates.email, FIREBASE_CONSTRAINTS.MAX_EMAIL);
+    privPatch.email = emailVal;
+    restPrivData.email = emailVal;
     batch.update(doc(db, 'users', userId, 'private', 'info'), privPatch);
     restOps.push({
       type: 'update',
@@ -688,6 +705,7 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
       isFollowing: false,
       isFollowedBy: false,
       isMutual: false,
+      isRequested: false,
       isBlockedByMe: false,
       isBlockedByThem: false,
       isBlocked: false,
@@ -697,11 +715,12 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
   }
 
   try {
-    const [f1, f2, b1, b2] = await Promise.all([
+    const [f1, f2, b1, b2, fr] = await Promise.all([
       getDocDataWithRestFallback(`follows/${userId}_${targetUserId}`, 'follows', `${userId}_${targetUserId}`).catch(() => ({ exists: false })),
       getDocDataWithRestFallback(`follows/${targetUserId}_${userId}`, 'follows', `${targetUserId}_${userId}`).catch(() => ({ exists: false })),
       getDocDataWithRestFallback(`blocks/${userId}_${targetUserId}`, 'blocks', `${userId}_${targetUserId}`).catch(() => ({ exists: false })),
       getDocDataWithRestFallback(`blocks/${targetUserId}_${userId}`, 'blocks', `${targetUserId}_${userId}`).catch(() => ({ exists: false })),
+      getDocDataWithRestFallback(`follow_requests/${userId}_${targetUserId}`, 'follow_requests', `${userId}_${targetUserId}`).catch(() => ({ exists: false })),
     ]);
 
     const isBlockedByMe = Boolean(b1?.exists);
@@ -709,11 +728,13 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
     const isBlocked = isBlockedByMe || isBlockedByThem;
     const isFollowing = !isBlocked && Boolean(f1?.exists);
     const isFollowedBy = !isBlocked && Boolean(f2?.exists);
+    const isRequested = !isBlocked && !isFollowing && Boolean(fr?.exists);
 
     return {
       isFollowing,
       isFollowedBy,
       isMutual: isFollowing && isFollowedBy,
+      isRequested,
       isBlockedByMe,
       isBlockedByThem,
       isBlocked,
@@ -731,6 +752,7 @@ export async function followUserFs(
   userMeta?: Profile | null,
   targetMeta?: Profile | null
 ): Promise<{
+  requested?: boolean;
   isFollowedBy: boolean;
   isMutual: boolean;
   conversationId?: string | null;
@@ -742,6 +764,79 @@ export async function followUserFs(
   const rel = await fetchRelationStatusFs(userId, targetUserId);
   if (rel.isBlocked) {
     throw new Error('Cannot follow this user.');
+  }
+
+  let isTargetPrivate = Boolean(targetMeta?.is_private);
+  if (targetMeta?.is_private === undefined) {
+    const targetSnap = await getDocDataWithRestFallback(
+      `public_profiles/${targetUserId}`,
+      'public_profiles',
+      targetUserId
+    ).catch(() => ({ exists: false, data: undefined }));
+    if (targetSnap.exists && targetSnap.data) {
+      isTargetPrivate = Boolean(targetSnap.data.isPrivate ?? targetSnap.data.is_private);
+    }
+  }
+
+  const actorName = userMeta?.display_name || userMeta?.username || 'Someone';
+
+  // If target account is private and viewer isn't already following, create a pending follow request instead
+  if (isTargetPrivate && !rel.isFollowing) {
+    const reqId = `${userId}_${targetUserId}`;
+    const reqPath = `follow_requests/${reqId}`;
+    const reqPayload = {
+      id: reqId,
+      requesterId: userId,
+      targetId: targetUserId,
+      status: 'pending',
+      requesterDisplayName: sanitizeOptionalStr(userMeta?.display_name, 80),
+      requesterUsername: sanitizeOptionalStr(userMeta?.username, 32),
+      requesterAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
+    };
+    try {
+      await setDoc(doc(db, 'follow_requests', reqId), {
+        ...reqPayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (writeErr) {
+      if (isOfflineOrUnavailableError(writeErr)) {
+        await restCommitWrites([
+          {
+            type: 'set',
+            path: reqPath,
+            data: reqPayload,
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+          },
+        ]);
+      } else {
+        handleFirestoreError(writeErr, OperationType.CREATE, reqPath);
+      }
+    }
+
+    const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+    await setDoc(doc(db, 'users', targetUserId, 'notifications', notifId), {
+      id: notifId,
+      userId: targetUserId,
+      actorId: userId,
+      actorDisplayName: sanitizeOptionalStr(userMeta?.display_name, 80),
+      actorUsername: sanitizeOptionalStr(userMeta?.username, 32),
+      actorAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
+      type: 'follow_request',
+      title: 'Follow Request',
+      message: `${actorName} wants to follow you.`,
+      referenceId: userId,
+      isRead: false,
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+
+    return {
+      requested: true,
+      isFollowedBy: rel.isFollowedBy,
+      isMutual: false,
+      conversationId: null,
+      conversation: null,
+    };
   }
 
   const followId = `${userId}_${targetUserId}`;
@@ -773,6 +868,8 @@ export async function followUserFs(
       }
     }
 
+    await deleteDoc(doc(db, 'follow_requests', followId)).catch(() => {});
+
     let isFollowedBy = false;
     const reverseSnap = await getDoc(doc(db, 'follows', `${targetUserId}_${userId}`)).catch(() => null);
     if (reverseSnap && reverseSnap.exists()) {
@@ -787,7 +884,6 @@ export async function followUserFs(
     // Create follow/follow_back notification
     const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
     const notifType = isFollowedBy ? 'follow_back' : 'follow';
-    const actorName = userMeta?.display_name || userMeta?.username || 'Someone';
     await setDoc(doc(db, 'users', targetUserId, 'notifications', notifId), {
       id: notifId,
       userId: targetUserId,
@@ -840,6 +936,7 @@ export async function followUserFs(
     }
 
     return {
+      requested: false,
       isFollowedBy,
       isMutual: isFollowedBy,
       conversationId: autoConv?.id || convId,
@@ -847,6 +944,129 @@ export async function followUserFs(
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function cancelFollowRequestFs(requesterId: string, targetUserId: string): Promise<void> {
+  const reqId = `${requesterId}_${targetUserId}`;
+  const path = `follow_requests/${reqId}`;
+  try {
+    await deleteDoc(doc(db, 'follow_requests', reqId));
+  } catch (err) {
+    if (isOfflineOrUnavailableError(err)) {
+      await restCommitWrites([{ type: 'delete', path }]).catch(() => {});
+      return;
+    }
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function respondFollowRequestFs(
+  targetId: string,
+  requesterId: string,
+  action: 'accept' | 'reject',
+  targetProfile?: Profile | null,
+  requesterProfile?: Profile | null
+): Promise<{
+  isMutual: boolean;
+  conversationId: string | null;
+  conversation: Conversation | null;
+}> {
+  const reqId = `${requesterId}_${targetId}`;
+  if (action === 'reject') {
+    await deleteDoc(doc(db, 'follow_requests', reqId)).catch(() => {});
+    return { isMutual: false, conversationId: null, conversation: null };
+  }
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'follows', reqId), {
+    id: reqId,
+    followerId: requesterId,
+    followingId: targetId,
+    createdAt: serverTimestamp(),
+  });
+  batch.delete(doc(db, 'follow_requests', reqId));
+  await batch.commit();
+
+  const reverseSnap = await getDoc(doc(db, 'follows', `${targetId}_${requesterId}`)).catch(() => null);
+  const isMutual = Boolean(reverseSnap?.exists());
+
+  const actorName = targetProfile?.display_name || targetProfile?.username || 'Someone';
+  const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+  await setDoc(doc(db, 'users', requesterId, 'notifications', notifId), {
+    id: notifId,
+    userId: requesterId,
+    actorId: targetId,
+    actorDisplayName: sanitizeOptionalStr(targetProfile?.display_name, 80),
+    actorUsername: sanitizeOptionalStr(targetProfile?.username, 32),
+    actorAvatarUrl: sanitizeOptionalStr(targetProfile?.avatar_url, 1024),
+    type: 'follow_request_accepted',
+    title: 'Follow Request Accepted',
+    message: `${actorName} accepted your follow request.`,
+    referenceId: targetId,
+    isRead: false,
+    createdAt: serverTimestamp(),
+  }).catch(() => {});
+
+  let convId: string | null = null;
+  let autoConv: Conversation | null = null;
+  if (isMutual) {
+    convId = getDeterministicDirectConvId(targetId, requesterId);
+    const nowIso = new Date().toISOString();
+    const myProf: Profile =
+      targetProfile ||
+      (await fetchPublicProfileFs(targetId).catch(() => null)) || {
+        id: targetId,
+        username: 'user',
+        display_name: 'User',
+        avatar_url: null,
+        bio: null,
+        is_online: true,
+        last_seen: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+    const peerProf: Profile =
+      requesterProfile ||
+      (await fetchPublicProfileFs(requesterId, targetId).catch(() => null)) || {
+        id: requesterId,
+        username: 'user',
+        display_name: 'User',
+        avatar_url: null,
+        bio: null,
+        is_online: false,
+        last_seen: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+    autoConv = await createOrGetDirectConversationFs(convId, myProf, peerProf).catch(() => null);
+  }
+
+  return {
+    isMutual,
+    conversationId: autoConv?.id || convId,
+    conversation: autoConv,
+  };
+}
+
+export async function autoAcceptAllFollowRequestsFs(
+  targetId: string,
+  targetProfile?: Profile | null
+): Promise<void> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'follow_requests'), where('targetId', '==', targetId), where('status', '==', 'pending'))
+    );
+    if (snap.empty) return;
+    await Promise.all(
+      snap.docs.map((d) => {
+        const reqId = d.data()?.requesterId;
+        if (!reqId) return Promise.resolve();
+        return respondFollowRequestFs(targetId, reqId, 'accept', targetProfile).catch(() => {});
+      })
+    );
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -879,9 +1099,11 @@ export async function blockUserFs(
       blockedId: targetUserId,
       createdAt: serverTimestamp(),
     });
-    // Atomically remove both follow directions between A and B without notifying B
+    // Atomically remove both follow directions and any pending follow requests between A and B without notifying B
     batch.delete(doc(db, 'follows', `${userId}_${targetUserId}`));
     batch.delete(doc(db, 'follows', `${targetUserId}_${userId}`));
+    batch.delete(doc(db, 'follow_requests', `${userId}_${targetUserId}`));
+    batch.delete(doc(db, 'follow_requests', `${targetUserId}_${userId}`));
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -1744,6 +1966,18 @@ export async function deleteFirebaseAccountDataFs(userId: string): Promise<void>
       const nBatch = writeBatch(db);
       notifSnap.docs.forEach((d) => nBatch.delete(d.ref));
       await nBatch.commit().catch(() => {});
+    }
+
+    // Clean up pending follow requests involving this user
+    const [reqOutSnap, reqInSnap] = await Promise.all([
+      getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', userId))).catch(() => null),
+      getDocs(query(collection(db, 'follow_requests'), where('targetId', '==', userId))).catch(() => null),
+    ]);
+    const frDocs = [...(reqOutSnap?.docs || []), ...(reqInSnap?.docs || [])];
+    if (frDocs.length > 0) {
+      const frBatch = writeBatch(db);
+      frDocs.forEach((d) => frBatch.delete(d.ref));
+      await frBatch.commit().catch(() => {});
     }
 
     if (auth.currentUser && auth.currentUser.uid === userId) {

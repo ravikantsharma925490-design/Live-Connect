@@ -24,6 +24,7 @@ import {
   Upload,
   Trash2,
   Flag,
+  Lock,
 } from 'lucide-react';
 import { Profile, UserRelationStatus } from '@/src/types';
 import { cn, getAvatarColor, getInitials, formatJoinedYear } from '@/src/lib/utils';
@@ -51,6 +52,7 @@ interface ProfileModalProps {
   getFollowStatus?: (userId: string) => FollowStatus;
   onFollow?: (target: Profile | string) => Promise<boolean | void>;
   onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
+  onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
   fetchFollowers?: (userId: string) => Promise<Profile[]>;
   fetchFollowing?: (userId: string) => Promise<Profile[]>;
   followersCount?: number;
@@ -86,6 +88,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   getFollowStatus,
   onFollow,
   onUnfollow,
+  onCancelRequest,
   fetchFollowers,
   fetchFollowing,
   followersCount,
@@ -403,6 +406,12 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   // Find country details if selected
   const selectedCountryObj = COUNTRIES.find((c) => c.name === (isEditingSelf ? country : targetUser.country));
   const selectedGenderObj = GENDER_OPTIONS.find((g) => g.id === (isEditingSelf ? gender : targetUser.gender));
+  const viewerFollowStatus = targetUser ? getFollowStatus?.(targetUser.id) : undefined;
+  const isViewerFollowingTarget =
+    viewerFollowStatus === 'following' ||
+    viewerFollowStatus === 'mutual' ||
+    Boolean(relationStatus?.isFollowing);
+  const isPrivateLocked = !isEditingSelf && Boolean(targetUser.is_private) && !isViewerFollowingTarget;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
@@ -530,44 +539,46 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               )}
             </div>
 
-            {/* Followers and Following Counters */}
-            <div className="flex items-center justify-center gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setFollowsListInitialTab('followers');
-                  setShowFollowsModal(true);
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
-              >
-                <Users className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
-                  {typeof followersCount === 'number' ? followersCount : (relationStatus?.followersCount ?? 0)}
-                </span>
-                <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
-                  {t('label.followers', 'Followers')}
-                </span>
-              </button>
+            {/* Followers and Following Counters (hidden for non-followers on private accounts) */}
+            {!isPrivateLocked && (
+              <div className="flex items-center justify-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFollowsListInitialTab('followers');
+                    setShowFollowsModal(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
+                >
+                  <Users className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
+                    {typeof followersCount === 'number' ? followersCount : (relationStatus?.followersCount ?? 0)}
+                  </span>
+                  <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
+                    {t('label.followers', 'Followers')}
+                  </span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setFollowsListInitialTab('following');
-                  setShowFollowsModal(true);
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
-              >
-                <UserCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
-                  {typeof followingCount === 'number' ? followingCount : (relationStatus?.followingCount ?? 0)}
-                </span>
-                <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
-                  {t('label.following', 'Following')}
-                </span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFollowsListInitialTab('following');
+                    setShowFollowsModal(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
+                >
+                  <UserCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
+                    {typeof followingCount === 'number' ? followingCount : (relationStatus?.followingCount ?? 0)}
+                  </span>
+                  <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
+                    {t('label.following', 'Following')}
+                  </span>
+                </button>
+              </div>
+            )}
 
-            {/* Follow / Follow Back / Following Button on other user's profile */}
+            {/* Follow / Requested / Follow Back / Following Button on other user's profile */}
             {!isEditingSelf && targetUser && getFollowStatus && onFollow && onUnfollow && (
               <div className="pt-2 flex justify-center">
                 <FollowButton
@@ -576,6 +587,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   followStatus={getFollowStatus(targetUser.id)}
                   onFollow={onFollow}
                   onUnfollow={onUnfollow}
+                  onCancelRequest={onCancelRequest}
                   size="md"
                   className="w-full max-w-[200px]"
                 />
@@ -820,6 +832,99 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 </button>
               </div>
             </form>
+          ) : isPrivateLocked ? (
+            <div className="space-y-4">
+              <div className="p-5 rounded-2xl bg-neutral-100 dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700/60 text-center space-y-2">
+                <div className="w-10 h-10 rounded-full bg-neutral-200 dark:bg-neutral-700 text-neutral-600 dark:text-neutral-300 flex items-center justify-center mx-auto">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <p className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                  This account is private
+                </p>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  Follow this account to see their profile details and start chatting once you follow each other.
+                </p>
+              </div>
+              <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
+                {showBlockConfirm ? (
+                  <div className="w-full p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 space-y-3">
+                    <div className="space-y-1">
+                      <p className="text-xs font-bold text-rose-700 dark:text-rose-300">
+                        {t('action.block', 'Block')} @{targetUser.username}?
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowBlockConfirm(false)}
+                        className="px-3.5 py-1.5 text-xs rounded-xl bg-neutral-200 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 font-medium cursor-pointer"
+                      >
+                        {t('action.cancel', 'Cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleBlockToggle}
+                        disabled={actionLoading}
+                        className="px-4 py-1.5 text-xs rounded-xl bg-rose-600 text-white font-bold hover:bg-rose-700 shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {actionLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>{t('action.block', 'Block')}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-4">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (relationStatus?.isBlockedByMe) {
+                            handleBlockToggle();
+                          } else {
+                            setShowBlockConfirm(true);
+                          }
+                        }}
+                        className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {relationStatus?.isBlockedByMe ? (
+                          <>
+                            <ShieldCheck className="w-4 h-4" />
+                            <span>{t('action.unblock', 'Unblock')}</span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldAlert className="w-4 h-4" />
+                            <span>{t('action.block', 'Block')}</span>
+                          </>
+                        )}
+                      </button>
+
+                      {onReportUser && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onReportUser(targetUser);
+                          }}
+                          className="text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Flag className="w-3.5 h-3.5" />
+                          <span>{t('action.reportUser', 'Report User')}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="px-5 py-2 text-xs font-semibold text-neutral-700 dark:text-neutral-300 bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 rounded-2xl transition-colors cursor-pointer"
+                    >
+                      {t('action.close', 'Close')}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
           ) : (
             /* View-only mode for other users with Direct Message, Audio & Video Calls, and Block Actions */
             <div className="space-y-4">
@@ -1067,6 +1172,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           getFollowStatus={getFollowStatus}
           onFollow={onFollow}
           onUnfollow={onUnfollow}
+          onCancelRequest={onCancelRequest}
           fetchFollowers={fetchFollowers}
           fetchFollowing={fetchFollowing}
           followersCount={typeof followersCount === 'number' ? followersCount : relationStatus?.followersCount}

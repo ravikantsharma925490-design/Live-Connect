@@ -1,0 +1,234 @@
+import { getAuthHeaders } from './authHeader';
+import type {
+  ContactMatchResponse,
+  FollowRequestItem,
+  FriendSuggestion,
+  Profile,
+  SelfProfileMeta,
+} from '@/src/types';
+
+async function parseJsonSafe(res: Response) {
+  try {
+    return await res.json();
+  } catch {
+    return {};
+  }
+}
+
+export async function fetchSelfProfileMeta(
+  explicitAuthHeaders?: Record<string, string>
+): Promise<{ profile: Profile | null; selfMeta: SelfProfileMeta } | null> {
+  const authHeaders = explicitAuthHeaders || (await getAuthHeaders());
+  if (!authHeaders.Authorization) return null;
+
+  const res = await fetch('/api/profile/self', {
+    headers: { ...authHeaders },
+  });
+  if (!res.ok) return null;
+  const data = await parseJsonSafe(res);
+  if (!data?.selfMeta) return null;
+  return data;
+}
+
+export async function completeRequiredProfileApi(payload: {
+  phoneNumber: string;
+  countryDialCode: string;
+  age: number;
+  ageConfirmed: boolean;
+  displayName?: string;
+  username?: string;
+  avatarUrl?: string | null;
+  gender?: string | null;
+  country?: string | null;
+}): Promise<{ success: boolean; profile?: Profile; selfMeta?: SelfProfileMeta; error?: string }> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch('/api/profile/complete-required', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    return { success: false, error: data?.error || 'Failed to save required details.' };
+  }
+  return {
+    success: true,
+    profile: data.profile,
+    selfMeta: data.selfMeta,
+  };
+}
+
+export async function updateProfilePrivacySettingsApi(payload: {
+  isPrivate?: boolean;
+  findFriendsEnabled?: boolean;
+  useMyLocation?: boolean;
+}): Promise<{
+  success: boolean;
+  profile?: Profile;
+  isPrivate?: boolean;
+  findFriendsEnabled?: boolean;
+  useMyLocation?: boolean;
+  acceptedRequesters?: Array<{ requesterId: string; isMutual: boolean; conversationId: string | null }>;
+  error?: string;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch('/api/profile/settings', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    return { success: false, error: data?.error || 'Failed to update settings' };
+  }
+  return data;
+}
+
+export async function syncIpLocationApi(explicitAuthHeaders?: Record<string, string>): Promise<void> {
+  try {
+    const authHeaders = explicitAuthHeaders || (await getAuthHeaders());
+    if (!authHeaders.Authorization) return;
+    await fetch('/api/location/ip-sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: '{}',
+    });
+  } catch {
+    // Best-effort offline GeoIP enrichment
+  }
+}
+
+export async function syncCoarseGpsLocationApi(lat: number, lng: number): Promise<boolean> {
+  try {
+    const authHeaders = await getAuthHeaders();
+    if (!authHeaders.Authorization) return false;
+    const res = await fetch('/api/location/gps', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({ lat, lng }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchFriendSuggestionsApi(
+  offset = 0,
+  limit = 25
+): Promise<{
+  enabled: boolean;
+  suggestions: FriendSuggestion[];
+  nextOffset: number;
+  hasMore: boolean;
+  totalEligible: number;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(`/api/friends/suggestions?offset=${offset}&limit=${limit}`, {
+    headers: { ...authHeaders },
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw new Error(data?.error || 'Failed to load friend suggestions');
+  }
+  return data;
+}
+
+export async function dismissFriendSuggestionApi(targetId: string): Promise<boolean> {
+  try {
+    const authHeaders = await getAuthHeaders();
+    const res = await fetch(`/api/friends/suggestions/${encodeURIComponent(targetId)}/dismiss`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: '{}',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function matchContactsApi(
+  phones: Array<{ rawPhone: string; countryCode?: string }>,
+  defaultCountryDialCode = '+91'
+): Promise<ContactMatchResponse> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch('/api/friends/contacts/match', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({ phones, defaultCountryDialCode }),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw new Error(data?.error || 'Failed to match contacts');
+  }
+  return data;
+}
+
+export async function fetchFollowRequestsApi(): Promise<{
+  incoming: FollowRequestItem[];
+  outgoingIds: string[];
+}> {
+  const authHeaders = await getAuthHeaders();
+  if (!authHeaders.Authorization) return { incoming: [], outgoingIds: [] };
+  const res = await fetch('/api/relations/follow-requests', {
+    headers: { ...authHeaders },
+  });
+  if (!res.ok) return { incoming: [], outgoingIds: [] };
+  const data = await parseJsonSafe(res);
+  return {
+    incoming: Array.isArray(data.incoming) ? data.incoming : [],
+    outgoingIds: Array.isArray(data.outgoingIds) ? data.outgoingIds : [],
+  };
+}
+
+export async function cancelFollowRequestApi(targetId: string): Promise<boolean> {
+  try {
+    const authHeaders = await getAuthHeaders();
+    const res = await fetch(`/api/relations/follow-request/${encodeURIComponent(targetId)}`, {
+      method: 'DELETE',
+      headers: { ...authHeaders },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function respondFollowRequestApi(
+  requesterId: string,
+  action: 'accept' | 'reject'
+): Promise<{ success: boolean; isMutual?: boolean; conversationId?: string | null; error?: string }> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(`/api/relations/follow-requests/${encodeURIComponent(requesterId)}/respond`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({ action }),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    return { success: false, error: data?.error || 'Failed to process follow request' };
+  }
+  return data;
+}

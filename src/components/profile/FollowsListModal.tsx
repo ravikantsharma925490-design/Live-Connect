@@ -22,6 +22,7 @@ interface FollowsListModalProps {
   getFollowStatus?: (userId: string) => FollowStatus;
   onFollow?: (target: Profile | string) => Promise<boolean | void>;
   onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
+  onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
   fetchFollowers: (userId: string) => Promise<Profile[]>;
   fetchFollowing: (userId: string) => Promise<Profile[]>;
   followersCount?: number;
@@ -39,6 +40,7 @@ export const FollowsListModal: React.FC<FollowsListModalProps> = ({
   getFollowStatus,
   onFollow,
   onUnfollow,
+  onCancelRequest,
   fetchFollowers,
   fetchFollowing,
   followersCount = 0,
@@ -307,6 +309,7 @@ export const FollowsListModal: React.FC<FollowsListModalProps> = ({
                       followStatus={status}
                       onFollow={handleFollowItem}
                       onUnfollow={handleUnfollowItem}
+                      onCancelRequest={onCancelRequest}
                       size="sm"
                     />
                   )}

@@ -125,7 +125,7 @@ service cloud.firestore {
     // ====================================================================
     function isValidPublicProfile(data, userId) {
       return data.keys().hasAll(['id', 'username', 'displayName', 'isOnline', 'isPublic', 'lastSeen', 'createdAt', 'updatedAt']) &&
-             data.keys().hasOnly(['id', 'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country', 'isOnline', 'isPublic', 'isVerified', 'lastSeen', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country', 'isOnline', 'isPublic', 'isVerified', 'isPrivate', 'lastSeen', 'createdAt', 'updatedAt']) &&
              data.id == userId &&
              isValidId(data.id) &&
              data.username is string && data.username.size() >= 3 && data.username.size() <= 32 && data.username.matches('^[a-z0-9_]+$') &&
@@ -137,6 +137,7 @@ service cloud.firestore {
              data.isOnline is bool &&
              data.isPublic is bool && data.isPublic == true &&
              (!('isVerified' in data) || data.isVerified is bool) &&
+             (!('isPrivate' in data) || data.isPrivate is bool) &&
              data.lastSeen is timestamp &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
@@ -188,6 +189,25 @@ service cloud.firestore {
              data.id == (data.followerId + '_' + data.followingId) &&
              data.followerId != data.followingId &&
              data.createdAt is timestamp;
+    }
+
+    function isValidFollowRequest(data, requestId) {
+      return data.keys().hasAll(['id', 'requesterId', 'targetId', 'status', 'createdAt']) &&
+             data.keys().hasOnly([
+               'id', 'requesterId', 'targetId', 'status',
+               'requesterDisplayName', 'requesterUsername', 'requesterAvatarUrl',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.id == requestId && isValidId(data.id) &&
+             isValidId(data.requesterId) && isValidId(data.targetId) &&
+             data.id == (data.requesterId + '_' + data.targetId) &&
+             data.requesterId != data.targetId &&
+             data.status == 'pending' &&
+             isOptionalString(data, 'requesterDisplayName', 80) &&
+             isOptionalString(data, 'requesterUsername', 32) &&
+             isOptionalString(data, 'requesterAvatarUrl', 1024) &&
+             data.createdAt is timestamp &&
+             (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidBlock(data, blockId) {
@@ -357,7 +377,8 @@ service cloud.firestore {
              isOptionalString(data, 'actorUsername', 32) &&
              isOptionalString(data, 'actorAvatarUrl', 1024) &&
              data.type in [
-               'follow', 'follow_back', 'message', 'call_audio', 'call_video',
+               'follow', 'follow_back', 'follow_request', 'follow_request_accepted',
+               'message', 'call_audio', 'call_video',
                'account_warning', 'account_restricted', 'account_suspended',
                'account_disabled', 'account_restored', 'appeal_update',
                'family_invite', 'family_message', 'family_mention',
@@ -572,7 +593,7 @@ service cloud.firestore {
                         incoming().updatedAt == request.time &&
                         incoming().diff(existing()).affectedKeys().hasOnly([
                           'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country',
-                          'isOnline', 'lastSeen', 'updatedAt'
+                          'isOnline', 'isPrivate', 'lastSeen', 'updatedAt'
                         ])) ||
                        (isAdmin() &&
                         incoming().id == existing().id &&
@@ -641,13 +662,44 @@ service cloud.firestore {
                      (resource.data.followerId == request.auth.uid || resource.data.followingId == request.auth.uid);
       allow create: if isEmailVerified() && isValidId(followId) &&
                        isValidFollow(incoming(), followId) &&
-                       incoming().followerId == request.auth.uid &&
+                       exists(/databases/$(database)/documents/public_profiles/$(incoming().followingId)) &&
+                       exists(/databases/$(database)/documents/public_profiles/$(incoming().followerId)) &&
+                       (
+                         (
+                           incoming().followerId == request.auth.uid &&
+                           (
+                             !('isPrivate' in get(/databases/$(database)/documents/public_profiles/$(incoming().followingId)).data) ||
+                             get(/databases/$(database)/documents/public_profiles/$(incoming().followingId)).data.isPrivate != true
+                           )
+                         ) ||
+                         (
+                           incoming().followingId == request.auth.uid &&
+                           exists(/databases/$(database)/documents/follow_requests/$(incoming().followerId + '_' + request.auth.uid))
+                         )
+                       ) &&
                        incoming().createdAt == request.time &&
-                       !isBlockedPair(incoming().followerId, incoming().followingId) &&
-                       exists(/databases/$(database)/documents/public_profiles/$(incoming().followingId));
+                       !isBlockedPair(incoming().followerId, incoming().followingId);
       allow update: if false;
       allow delete: if isSignedIn() && isValidId(followId) &&
                        (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid);
+    }
+
+    // Pending private-account follow requests
+    match /follow_requests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) &&
+                    (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.requesterId == request.auth.uid || resource.data.targetId == request.auth.uid);
+      allow create: if isEmailVerified() && isValidId(requestId) &&
+                       isValidFollowRequest(incoming(), requestId) &&
+                       incoming().requesterId == request.auth.uid &&
+                       incoming().createdAt == request.time &&
+                       (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+                       !isBlockedPair(incoming().requesterId, incoming().targetId) &&
+                       exists(/databases/$(database)/documents/public_profiles/$(incoming().targetId));
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(requestId) &&
+                       (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid);
     }
 
     // Block graph

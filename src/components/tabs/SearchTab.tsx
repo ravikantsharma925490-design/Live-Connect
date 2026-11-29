@@ -28,6 +28,7 @@ interface SearchTabProps {
   getFollowStatus?: (userId: string) => FollowStatus;
   onFollow?: (target: Profile | string) => Promise<boolean | void>;
   onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
+  onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
   onReportUser?: (profile: Profile) => void;
 }
 
@@ -42,6 +43,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   getFollowStatus,
   onFollow,
   onUnfollow,
+  onCancelRequest,
   onReportUser,
 }) => {
   const { t } = useLanguage();
@@ -247,7 +249,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                             </p>
                           </div>
 
-                          {/* Follow / Follow Back / Following Button in Search Card */}
+                          {/* Follow / Requested / Follow Back / Following Button in Search Card */}
                           {!isSelf && getFollowStatus && onFollow && onUnfollow && (
                             <div className="shrink-0">
                               <FollowButton
@@ -256,6 +258,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                                 followStatus={getFollowStatus(user.id)}
                                 onFollow={onFollow}
                                 onUnfollow={onUnfollow}
+                                onCancelRequest={onCancelRequest}
                                 size="sm"
                               />
                             </div>
@@ -281,8 +284,8 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                       </div>
                     </div>
 
-                    {/* Gender & Country if set */}
-                    {(user.gender || user.country) && (
+                    {/* Gender & Country if set (hidden when target is private and viewer is not following) */}
+                    {!(Boolean(user.is_private) && !isSelf && !rel?.isFollowing) && (user.gender || user.country) && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         {user.gender && (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300">

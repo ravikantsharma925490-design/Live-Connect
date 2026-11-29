@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { WORLD_COUNTRIES } from '@/src/lib/worldData';
 import { checkUsernameAvailability } from '@/src/hooks/useAuth';
-import { User, CheckCircle2, AlertCircle, Camera, Sparkles, Globe, ChevronDown, Upload, Trash2, Loader2 } from 'lucide-react';
+import { User, CheckCircle2, AlertCircle, Camera, Sparkles, Globe, ChevronDown, Upload, Trash2, Loader2, Phone, ShieldCheck } from 'lucide-react';
 import { uploadMediaToCloudinary, compressProfileImageIfNeeded } from '@/src/lib/cloudinaryClient';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
+import { PHONE_COUNTRIES } from '@/src/lib/phoneCountries';
 
 interface OnboardingScreenProps {
   prefillName?: string;
@@ -17,6 +18,10 @@ interface OnboardingScreenProps {
     bio?: string;
     gender: string;
     avatarUrl?: string;
+    phoneNumber: string;
+    countryDialCode: string;
+    age: number;
+    ageConfirmed: boolean;
   }) => Promise<void>;
 }
 
@@ -39,6 +44,10 @@ export function OnboardingScreen({
   });
   const [avatarUrl, setAvatarUrl] = useState(prefillAvatar);
   const [country, setCountry] = useState('India');
+  const [countryDialCode, setCountryDialCode] = useState('+91');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [age, setAge] = useState('');
+  const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [bio, setBio] = useState('Hey there! I am using LiveConnect.');
   const [gender, setGender] = useState('');
   const [usernameError, setUsernameError] = useState<string | null>(null);
@@ -185,6 +194,26 @@ export function OnboardingScreen({
       return;
     }
 
+    const phoneDigits = phoneNumber.replace(/\D/g, '');
+    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+      setError('Please enter a valid phone number.');
+      return;
+    }
+
+    const parsedAge = Number(age);
+    if (!age.trim() || !Number.isFinite(parsedAge) || !Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+      setError('Please enter a valid age.');
+      return;
+    }
+    if (parsedAge < 18) {
+      setError('LiveConnect is only for people aged 18 and above');
+      return;
+    }
+    if (!ageConfirmed) {
+      setError('Please confirm that you are 18 or older.');
+      return;
+    }
+
     setLoading(true);
     try {
       const wordCheck = await validateTextAgainstBannedWords(`${displayName.trim()} ${cleanUser} ${bio.trim()}`);
@@ -207,6 +236,10 @@ export function OnboardingScreen({
         bio: bio.trim(),
         gender,
         avatarUrl: avatarUrl.trim() || undefined,
+        phoneNumber: phoneNumber.trim(),
+        countryDialCode,
+        age: parsedAge,
+        ageConfirmed: true,
       });
     } catch (err: any) {
       setError(err.message || 'Something went wrong while saving your profile. Please try again.');
@@ -452,6 +485,84 @@ export function OnboardingScreen({
               <ChevronDown className="w-4 h-4 text-neutral-400 absolute end-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             </div>
           </div>
+
+          {/* Phone Number (Required, Private) */}
+          <div>
+            <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+              Phone Number <span className="text-red-400">*</span>
+            </label>
+            <div className="flex gap-2">
+              <div className="relative w-36 shrink-0">
+                <select
+                  aria-label="Country dial code"
+                  value={countryDialCode}
+                  onChange={(e) => setCountryDialCode(e.target.value)}
+                  className="w-full ps-3 pe-7 py-2.5 rounded-xl bg-neutral-800/80 border border-neutral-700 text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 appearance-none cursor-pointer"
+                >
+                  {PHONE_COUNTRIES.map((c) => (
+                    <option key={`${c.code}-${c.dialCode}`} value={c.dialCode}>
+                      {c.flag} {c.dialCode}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="w-3.5 h-3.5 text-neutral-400 absolute end-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+              <div className="relative flex-1">
+                <Phone className="w-4 h-4 text-neutral-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="tel"
+                  required
+                  value={phoneNumber}
+                  onChange={(e) => setPhoneNumber(e.target.value)}
+                  placeholder="9876543210"
+                  className="w-full ps-10 pe-3.5 py-2.5 rounded-xl bg-neutral-800/80 border border-neutral-700 text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-neutral-500 mt-1">
+              Stored privately for friend matching only. Never shown publicly on your profile.
+            </p>
+          </div>
+
+          {/* Age (Required, Minimum 18) */}
+          <div>
+            <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+              Age <span className="text-red-400">*</span>
+            </label>
+            <input
+              type="number"
+              required
+              min={1}
+              max={120}
+              value={age}
+              onChange={(e) => setAge(e.target.value)}
+              placeholder="18 or older"
+              className="w-full py-2.5 px-3.5 rounded-xl bg-neutral-800/80 border border-neutral-700 text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            {age.trim() !== '' && Number.isFinite(Number(age)) && Number(age) < 18 ? (
+              <p className="text-xs text-red-400 font-semibold mt-1">
+                LiveConnect is only for people aged 18 and above
+              </p>
+            ) : (
+              <p className="text-[11px] text-neutral-500 mt-1">
+                Kept private and never shown to other users.
+              </p>
+            )}
+          </div>
+
+          {/* 18+ Confirmation */}
+          <label className="flex items-start gap-2.5 p-3 rounded-xl bg-neutral-800/60 border border-neutral-700/80 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={ageConfirmed}
+              onChange={(e) => setAgeConfirmed(e.target.checked)}
+              className="mt-0.5 w-4 h-4 rounded accent-blue-500 cursor-pointer shrink-0"
+            />
+            <span className="text-xs text-neutral-200 font-medium flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+              <span>I confirm I am 18 or older</span>
+            </span>
+          </label>
 
           {/* Submit / Continue Button */}
           <button

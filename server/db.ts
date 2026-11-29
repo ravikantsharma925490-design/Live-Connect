@@ -556,6 +556,24 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_verif_req_user ON verification_requests(user_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_verif_req_status ON verification_requests(status, created_at);
+
+  CREATE TABLE IF NOT EXISTS follow_requests (
+    requester_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (requester_id, target_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_follow_requests_target ON follow_requests(target_id, status);
+  CREATE INDEX IF NOT EXISTS idx_follow_requests_requester ON follow_requests(requester_id, status);
+
+  CREATE TABLE IF NOT EXISTS dismissed_suggestions (
+    user_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, target_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_dismissed_suggestions_user ON dismissed_suggestions(user_id);
 `);
 
 export const SUPER_ADMIN_EMAIL = 'ravikantsharma92547@gmail.com';
@@ -589,6 +607,14 @@ ensureColumn('users', 'pin_failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('users', 'pin_locked_until', 'TEXT');
 
 ensureColumn('profiles', 'is_verified', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('profiles', 'phone_hash', 'TEXT');
+ensureColumn('profiles', 'age', 'INTEGER');
+ensureColumn('profiles', 'is_private', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('profiles', 'find_friends_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('profiles', 'city', 'TEXT');
+ensureColumn('profiles', 'region', 'TEXT');
+ensureColumn('profiles', 'location_source', 'TEXT');
+ensureColumn('profiles', 'use_my_location', 'INTEGER NOT NULL DEFAULT 1');
 
 ensureColumn('families', 'is_suspended', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('families', 'suspended_reason', 'TEXT');
@@ -609,6 +635,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
   CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
   CREATE INDEX IF NOT EXISTS idx_users_admin_role ON users(admin_role);
+  CREATE INDEX IF NOT EXISTS idx_profiles_phone_hash ON profiles(phone_hash);
+  CREATE INDEX IF NOT EXISTS idx_profiles_location ON profiles(country, region, city);
+  CREATE INDEX IF NOT EXISTS idx_profiles_find_friends ON profiles(find_friends_enabled);
   UPDATE users SET status = 'suspended', ban_until = COALESCE(ban_until, banned_until)
     WHERE banned_until IS NOT NULL AND banned_until != '' AND status = 'active';
   UPDATE users SET role = 'admin', admin_role = 'super_admin'
@@ -672,6 +701,14 @@ export interface DbProfileRow {
   country: string | null;
   email: string | null;
   phone_number: string | null;
+  phone_hash: string | null;
+  age: number | null;
+  is_private: number;
+  find_friends_enabled: number;
+  city: string | null;
+  region: string | null;
+  location_source: string | null;
+  use_my_location: number;
   cloudinary_public_id: string | null;
   b2_file_id: string | null;
   b2_file_name: string | null;
@@ -759,7 +796,10 @@ export function formatAuthUser(row: DbUserRow) {
   };
 }
 
-export function formatProfile(row: DbProfileRow | undefined | null) {
+export function formatProfile(
+  row: DbProfileRow | undefined | null,
+  options?: { viewerCanSeeFull?: boolean }
+) {
   if (!row) return null;
   const userRow = db
     .prepare('SELECT email, status, strike_count, role, admin_role, is_verified FROM users WHERE id = ? LIMIT 1')
@@ -773,16 +813,15 @@ export function formatProfile(row: DbProfileRow | undefined | null) {
     } | undefined;
 
   const adminRole = resolveEffectiveAdminRole(userRow);
+  const viewerCanSeeFull = options?.viewerCanSeeFull !== false;
   return {
     id: row.id,
     username: row.username,
     display_name: row.display_name,
     avatar_url: row.avatar_url || null,
-    bio: row.bio ?? 'Hey there! I am using LiveConnect.',
-    gender: row.gender || null,
-    country: row.country || null,
-    email: row.email || undefined,
-    phone_number: row.phone_number || undefined,
+    bio: viewerCanSeeFull ? (row.bio ?? 'Hey there! I am using LiveConnect.') : null,
+    gender: viewerCanSeeFull ? (row.gender || null) : null,
+    country: viewerCanSeeFull ? (row.country || null) : null,
     cloudinary_public_id: row.cloudinary_public_id || undefined,
     b2_file_id: row.b2_file_id || undefined,
     b2_file_name: row.b2_file_name || undefined,
@@ -791,6 +830,7 @@ export function formatProfile(row: DbProfileRow | undefined | null) {
     role: (adminRole === 'super_admin' ? 'admin' : userRow?.role || 'user') as 'user' | 'moderator' | 'admin',
     admin_role: adminRole,
     is_verified: Boolean(userRow?.is_verified || row.is_verified),
+    is_private: Boolean(row.is_private),
     is_online: isAccountHiddenStatus(userRow?.status) ? false : Boolean(row.is_online),
     last_seen: row.last_seen,
     created_at: row.created_at,
@@ -953,6 +993,14 @@ export function upsertProfile(data: {
   country?: string | null;
   email?: string | null;
   phone_number?: string | null;
+  phone_hash?: string | null;
+  age?: number | null;
+  is_private?: boolean | number;
+  find_friends_enabled?: boolean | number;
+  city?: string | null;
+  region?: string | null;
+  location_source?: string | null;
+  use_my_location?: boolean | number;
   cloudinary_public_id?: string | null;
   b2_file_id?: string | null;
   b2_file_name?: string | null;
@@ -968,6 +1016,9 @@ export function upsertProfile(data: {
     .toLowerCase()
     .replace(/[^a-z0-9_]/g, '');
 
+  const toBit = (val: boolean | number | undefined, fallback: number) =>
+    val === undefined ? fallback : val ? 1 : 0;
+
   if (existing) {
     db.prepare(`
       UPDATE profiles SET
@@ -979,6 +1030,14 @@ export function upsertProfile(data: {
         country = ?,
         email = ?,
         phone_number = ?,
+        phone_hash = ?,
+        age = ?,
+        is_private = ?,
+        find_friends_enabled = ?,
+        city = ?,
+        region = ?,
+        location_source = ?,
+        use_my_location = ?,
         cloudinary_public_id = ?,
         b2_file_id = ?,
         b2_file_name = ?,
@@ -995,6 +1054,14 @@ export function upsertProfile(data: {
       data.country !== undefined ? data.country : existing.country,
       data.email !== undefined ? data.email : existing.email,
       data.phone_number !== undefined ? data.phone_number : existing.phone_number,
+      data.phone_hash !== undefined ? data.phone_hash : existing.phone_hash,
+      data.age !== undefined ? data.age : existing.age,
+      toBit(data.is_private, existing.is_private ?? 0),
+      toBit(data.find_friends_enabled, existing.find_friends_enabled ?? 1),
+      data.city !== undefined ? data.city : existing.city,
+      data.region !== undefined ? data.region : existing.region,
+      data.location_source !== undefined ? data.location_source : existing.location_source,
+      toBit(data.use_my_location, existing.use_my_location ?? 1),
       data.cloudinary_public_id !== undefined
         ? data.cloudinary_public_id
         : existing.cloudinary_public_id,
@@ -1009,9 +1076,11 @@ export function upsertProfile(data: {
     db.prepare(`
       INSERT INTO profiles (
         id, username, display_name, avatar_url, bio, gender, country,
-        email, phone_number, cloudinary_public_id, b2_file_id, b2_file_name,
+        email, phone_number, phone_hash, age, is_private, find_friends_enabled,
+        city, region, location_source, use_my_location,
+        cloudinary_public_id, b2_file_id, b2_file_name,
         is_online, last_seen, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       data.id,
       cleanUsername,
@@ -1022,6 +1091,14 @@ export function upsertProfile(data: {
       data.country ?? 'India',
       data.email ?? null,
       data.phone_number ?? null,
+      data.phone_hash ?? null,
+      data.age ?? null,
+      toBit(data.is_private, 0),
+      toBit(data.find_friends_enabled, 1),
+      data.city ?? null,
+      data.region ?? null,
+      data.location_source ?? null,
+      toBit(data.use_my_location, 1),
       data.cloudinary_public_id ?? null,
       data.b2_file_id ?? null,
       data.b2_file_name ?? null,
@@ -1141,6 +1218,8 @@ export function deleteAccountCompletely(userId: string, preserveBannedIdentifier
   db.prepare('DELETE FROM support_ticket_replies WHERE sender_id = ?').run(userId);
   db.prepare('DELETE FROM support_tickets WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM follows WHERE follower_id = ? OR following_id = ?').run(userId, userId);
+  db.prepare('DELETE FROM follow_requests WHERE requester_id = ? OR target_id = ?').run(userId, userId);
+  db.prepare('DELETE FROM dismissed_suggestions WHERE user_id = ? OR target_id = ?').run(userId, userId);
   db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? OR blocked_id = ?').run(userId, userId);
   db.prepare('DELETE FROM notifications WHERE user_id = ? OR actor_id = ?').run(userId, userId);
   db.prepare('DELETE FROM official_chat_user_state WHERE user_id = ?').run(userId);
@@ -1157,6 +1236,9 @@ export function deleteAccountCompletely(userId: string, preserveBannedIdentifier
   if (!preserveBannedIdentifiers) {
     db.prepare('DELETE FROM banned_identifiers WHERE user_id = ?').run(userId);
   }
+  db.prepare(
+    'UPDATE profiles SET phone_number = NULL, phone_hash = NULL, age = NULL, city = NULL, region = NULL, location_source = NULL, use_my_location = 0 WHERE id = ?'
+  ).run(userId);
   db.prepare('DELETE FROM profiles WHERE id = ?').run(userId);
   db.prepare('DELETE FROM users WHERE id = ?').run(userId);
 }

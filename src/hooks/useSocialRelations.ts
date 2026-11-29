@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
-import { Profile, UserRelationStatus } from '@/src/types';
+import { FollowRequestItem, Profile, UserRelationStatus } from '@/src/types';
 import { FollowStatus } from '@/src/components/profile/FollowButton';
 import {
   loadLocalFollows,
@@ -21,10 +21,17 @@ import {
   fetchRelationStatusFs,
   followUserFs,
   unfollowUserFs,
+  cancelFollowRequestFs,
+  respondFollowRequestFs,
   blockUserFs,
   unblockUserFs,
   fetchMultiplePublicProfilesFs,
 } from '@/src/lib/firebase/services';
+import {
+  fetchFollowRequestsApi,
+  cancelFollowRequestApi,
+  respondFollowRequestApi,
+} from '@/src/lib/friendsApi';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 
 const COUNTS_CACHE_PREFIX = 'liveconnect_social_counts_';
@@ -72,6 +79,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
   const [followerSet, setFollowerSet] = useState<Set<string>>(() => new Set(initialLocal.followers));
   const [blockedByMeSet, setBlockedByMeSet] = useState<Set<string>>(new Set());
   const [blockedByThemSet, setBlockedByThemSet] = useState<Set<string>>(new Set());
+  const [requestedToSet, setRequestedToSet] = useState<Set<string>>(new Set());
+  const [followRequests, setFollowRequests] = useState<FollowRequestItem[]>([]);
   const [countsMap, setCountsMap] = useState<Record<string, { followers: number; following: number }>>(
     () => loadCachedCountsMap(currentUserId)
   );
@@ -83,11 +92,13 @@ export function useSocialRelations(currentProfile?: Profile | null) {
   const followerSetRef = useRef(followerSet);
   const blockedByMeSetRef = useRef(blockedByMeSet);
   const blockedByThemSetRef = useRef(blockedByThemSet);
+  const requestedToSetRef = useRef(requestedToSet);
   const countsMapRef = useRef(countsMap);
   followingSetRef.current = followingSet;
   followerSetRef.current = followerSet;
   blockedByMeSetRef.current = blockedByMeSet;
   blockedByThemSetRef.current = blockedByThemSet;
+  requestedToSetRef.current = requestedToSet;
   countsMapRef.current = countsMap;
 
   const inFlightRef = useRef<Set<string>>(new Set());
@@ -104,6 +115,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       setFollowerSet(new Set());
       setBlockedByMeSet(new Set());
       setBlockedByThemSet(new Set());
+      setRequestedToSet(new Set());
+      setFollowRequests([]);
       setCountsMap({});
       setLoading(false);
       return;
@@ -153,7 +166,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       let fetchedFromNetwork = false;
 
       const authHeaders = await getAuthHeaders();
-      const [overviewResult, countsResult] = await Promise.allSettled([
+      const [overviewResult, countsResult, followReqResult] = await Promise.allSettled([
         fetch('/api/relations/user-overview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -163,6 +176,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           }),
         }).then((r) => (r.ok ? r.json() : null)),
         fetch('/api/relations/all-counts').then((r) => (r.ok ? r.json() : null)),
+        fetchFollowRequestsApi(),
       ]);
 
       if (overviewResult.status === 'fulfilled' && overviewResult.value) {
@@ -188,6 +202,14 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           saveCachedFollowingList(currentUserId, sData.followingProfiles);
           saveMultipleCachedProfiles(sData.followingProfiles);
         }
+      }
+
+      if (followReqResult.status === 'fulfilled' && followReqResult.value) {
+        const reqData = followReqResult.value;
+        setFollowRequests(reqData.incoming || []);
+        const nextReqSet = new Set<string>(reqData.outgoingIds || []);
+        requestedToSetRef.current = nextReqSet;
+        setRequestedToSet(nextReqSet);
       }
 
       let hasAllCountsUpdate = false;
@@ -374,11 +396,80 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         }
       );
 
+      const unsubOutgoingReq = onSnapshot(
+        query(
+          collection(db, 'follow_requests'),
+          where('requesterId', '==', currentUserId),
+          where('status', '==', 'pending')
+        ),
+        (snap) => {
+          const next = new Set<string>();
+          snap.forEach((d) => {
+            const tid = d.data()?.targetId;
+            if (tid) next.add(tid);
+          });
+          requestedToSetRef.current = next;
+          setRequestedToSet(next);
+        },
+        (err) => {
+          console.warn('Transient follow_requests (outgoing) listener error:', err?.message || err);
+        }
+      );
+
+      const unsubIncomingReq = onSnapshot(
+        query(
+          collection(db, 'follow_requests'),
+          where('targetId', '==', currentUserId),
+          where('status', '==', 'pending')
+        ),
+        async (snap) => {
+          const rawItems: Array<{ requesterId: string; createdAt: string; data: Record<string, any> }> = [];
+          snap.forEach((d) => {
+            const data = d.data() || {};
+            if (!data.requesterId) return;
+            const createdIso = data.createdAt?.toDate
+              ? data.createdAt.toDate().toISOString()
+              : typeof data.createdAt === 'string'
+                ? data.createdAt
+                : new Date().toISOString();
+            rawItems.push({ requesterId: data.requesterId, createdAt: createdIso, data });
+          });
+
+          const missingIds = rawItems
+            .filter((it) => !it.data.requesterUsername && !it.data.requesterDisplayName)
+            .map((it) => it.requesterId);
+          const profMap = missingIds.length > 0 ? await fetchMultiplePublicProfilesFs(missingIds).catch(() => ({})) : {};
+
+          const mapped: FollowRequestItem[] = rawItems.map((it) => {
+            const p = (profMap as Record<string, Profile>)[it.requesterId];
+            return {
+              requesterId: it.requesterId,
+              createdAt: it.createdAt,
+              user: {
+                id: it.requesterId,
+                username: p?.username || it.data.requesterUsername || `user_${it.requesterId.slice(0, 6)}`,
+                display_name: p?.display_name || it.data.requesterDisplayName || it.data.requesterUsername || 'User',
+                avatar_url: p?.avatar_url ?? it.data.requesterAvatarUrl ?? null,
+                is_verified: Boolean(p?.is_verified),
+                is_private: Boolean(p?.is_private),
+                is_online: Boolean(p?.is_online),
+              },
+            };
+          });
+          setFollowRequests(mapped);
+        },
+        (err) => {
+          console.warn('Transient follow_requests (incoming) listener error:', err?.message || err);
+        }
+      );
+
       return () => {
         unsubFollowing();
         unsubFollowers();
         unsubBlockedByMe();
         unsubBlockedByThem();
+        unsubOutgoingReq();
+        unsubIncomingReq();
       };
     }
 
@@ -492,12 +583,15 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       if (followsTarget) {
         return 'following';
       }
+      if (requestedToSet.has(targetUserId)) {
+        return 'requested';
+      }
       if (targetFollowsMe) {
         return 'followed_by';
       }
       return 'not_following';
     },
-    [currentUserId, followingSet, followerSet, isBlocked]
+    [currentUserId, followingSet, followerSet, requestedToSet, isBlocked]
   );
 
   // Authoritative follow status
@@ -510,6 +604,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           const status = await fetchRelationStatusFs(currentUserId, targetUserId);
           if (status.isMutual) return 'mutual';
           if (status.isFollowing) return 'following';
+          if (status.isRequested) return 'requested';
           if (status.isFollowedBy) return 'followed_by';
           return 'not_following';
         } catch {
@@ -527,6 +622,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           const data = await res.json();
           if (data.isMutual) return 'mutual';
           if (data.isFollowing) return 'following';
+          if (data.isRequested) return 'requested';
           if (data.isFollowedBy) return 'followed_by';
           return 'not_following';
         }
@@ -617,6 +713,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         isFollowing: following,
         isFollowedBy: followed,
         isMutual: mutual,
+        isRequested: !blocked && !isSelf && !following && requestedToSet.has(targetUserId),
         isBlockedByMe: isBlockedMe,
         isBlockedByThem: isBlockedThem,
         isBlocked: blocked,
@@ -624,7 +721,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         followingCount: targetFollowing,
       };
     },
-    [blockedByMeSet, blockedByThemSet, currentUserId, followingSet, followerSet, countsMap]
+    [blockedByMeSet, blockedByThemSet, currentUserId, followingSet, followerSet, requestedToSet, countsMap]
   );
 
   // 1. Follow User (or Follow Back)
@@ -651,43 +748,91 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       }
       inFlightRef.current.add(targetId);
 
-      const previousFollowing = new Set(followingSet);
+      const previousFollowing = new Set<string>(followingSet);
+      const previousRequested = new Set<string>(requestedToSet);
       const previousCounts = { ...countsMap };
+      const targetMeta = typeof targetUser === 'object' && targetUser !== null ? targetUser : undefined;
+      const isKnownPrivateTarget = Boolean(targetMeta?.is_private);
 
-      if (typeof targetUser === 'object' && targetUser !== null) {
-        saveCachedProfile(targetUser);
+      if (targetMeta) {
+        saveCachedProfile(targetMeta);
       }
-      setFollowingSet((prev) => {
-        const next = new Set<string>(prev);
-        next.add(targetId);
-        followingSetRef.current = next;
+
+      if (isKnownPrivateTarget) {
+        setRequestedToSet((prev) => {
+          const next = new Set<string>(prev);
+          next.add(targetId);
+          requestedToSetRef.current = next;
+          return next;
+        });
+      } else {
+        setFollowingSet((prev) => {
+          const next = new Set<string>(prev);
+          next.add(targetId);
+          followingSetRef.current = next;
+          saveLocalFollows(currentUserId, {
+            following: Array.from(next),
+            followers: Array.from(followerSetRef.current),
+          });
+          return next;
+        });
+
+        setCountsMap((prev) => {
+          const curTarget = prev[targetId] || { followers: 0, following: 0 };
+          const curMe = prev[currentUserId] || {
+            followers: followerSetRef.current.size,
+            following: followingSetRef.current.size,
+          };
+          const updated = {
+            ...prev,
+            [targetId]: { ...curTarget, followers: Math.max(1, curTarget.followers + 1) },
+            [currentUserId]: { ...curMe, following: Math.max(curMe.following + 1, followingSetRef.current.size) },
+          };
+          saveCachedCountsMap(currentUserId, updated);
+          return updated;
+        });
+      }
+
+      const applyRequestedState = () => {
+        followingSetRef.current = previousFollowing;
+        setFollowingSet(previousFollowing);
+        setCountsMap(previousCounts);
         saveLocalFollows(currentUserId, {
-          following: Array.from(next),
+          following: Array.from(previousFollowing),
           followers: Array.from(followerSetRef.current),
         });
-        return next;
-      });
-
-      setCountsMap((prev) => {
-        const curTarget = prev[targetId] || { followers: 0, following: 0 };
-        const curMe = prev[currentUserId] || {
-          followers: followerSetRef.current.size,
-          following: followingSetRef.current.size,
-        };
-        const updated = {
-          ...prev,
-          [targetId]: { ...curTarget, followers: Math.max(1, curTarget.followers + 1) },
-          [currentUserId]: { ...curMe, following: Math.max(curMe.following + 1, followingSetRef.current.size) },
-        };
-        saveCachedCountsMap(currentUserId, updated);
-        return updated;
-      });
+        saveCachedCountsMap(currentUserId, previousCounts);
+        setRequestedToSet((prev) => {
+          const next = new Set<string>(prev);
+          next.add(targetId);
+          requestedToSetRef.current = next;
+          return next;
+        });
+      };
 
       try {
-        const targetMeta = typeof targetUser === 'object' && targetUser !== null ? targetUser : undefined;
-
         if (isFirebaseSessionActive(currentUserId)) {
           const data = await followUserFs(currentUserId, targetId, currentProfile, targetMeta);
+
+          // Keep SQLite synced in background for Friend Suggestions & Admin
+          void getAuthHeaders().then((hdrs) =>
+            fetch('/api/relations/follow', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...hdrs },
+              body: JSON.stringify({
+                userId: currentUserId,
+                targetUserId: targetId,
+                userMeta: currentProfile,
+                targetMeta,
+              }),
+            }).catch(() => {})
+          );
+
+          if (data?.requested) {
+            applyRequestedState();
+            return true;
+          }
+
           if (data?.isFollowedBy || data?.isMutual) {
             setFollowerSet((prev) => {
               const next = new Set<string>(prev);
@@ -729,6 +874,12 @@ export function useSocialRelations(currentProfile?: Profile | null) {
 
         if (res.ok) {
           const data = await res.json();
+          if (data?.requested) {
+            applyRequestedState();
+            socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
+            fetchRelations();
+            return true;
+          }
           if (data?.isFollowedBy || data?.isMutual) {
             setFollowerSet((prev: Set<string>) => {
               const next = new Set<string>(prev);
@@ -759,14 +910,149 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         fetchRelations();
         return true;
       } catch {
+        followingSetRef.current = previousFollowing;
         setFollowingSet(previousFollowing);
+        requestedToSetRef.current = previousRequested;
+        setRequestedToSet(previousRequested);
         setCountsMap(previousCounts);
         return false;
       } finally {
         inFlightRef.current.delete(targetId);
       }
     },
-    [currentUserId, currentProfile, followerSet, followingSet, isBlocked, countsMap, fetchRelations]
+    [currentUserId, currentProfile, followerSet, followingSet, requestedToSet, isBlocked, countsMap, fetchRelations]
+  );
+
+  // 1b. Cancel pending outgoing follow request
+  const cancelFollowRequest = useCallback(
+    async (targetUser: Profile | string | any): Promise<boolean> => {
+      const targetId =
+        typeof targetUser === 'string'
+          ? targetUser
+          : targetUser?.id || targetUser?.user_id || targetUser?.following_id;
+
+      if (!currentUserId || !targetId) return false;
+      if (inFlightRef.current.has(targetId)) return false;
+      inFlightRef.current.add(targetId);
+
+      const prevRequested = new Set(requestedToSet);
+      setRequestedToSet((prev) => {
+        const next = new Set<string>(prev);
+        next.delete(targetId);
+        requestedToSetRef.current = next;
+        return next;
+      });
+
+      try {
+        if (isFirebaseSessionActive(currentUserId)) {
+          await cancelFollowRequestFs(currentUserId, targetId);
+          void cancelFollowRequestApi(targetId);
+          return true;
+        }
+        const ok = await cancelFollowRequestApi(targetId);
+        if (!ok) {
+          requestedToSetRef.current = prevRequested;
+          setRequestedToSet(prevRequested);
+          return false;
+        }
+        socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
+        fetchRelations();
+        return true;
+      } catch {
+        requestedToSetRef.current = prevRequested;
+        setRequestedToSet(prevRequested);
+        return false;
+      } finally {
+        inFlightRef.current.delete(targetId);
+      }
+    },
+    [currentUserId, requestedToSet, fetchRelations]
+  );
+
+  // 1c. Accept or reject an incoming follow request
+  const respondFollowRequest = useCallback(
+    async (requesterId: string, action: 'accept' | 'reject'): Promise<boolean> => {
+      if (!currentUserId || !requesterId) return false;
+      const existingReq = followRequests.find((r) => r.requesterId === requesterId);
+
+      setFollowRequests((prev) => prev.filter((r) => r.requesterId !== requesterId));
+      if (action === 'accept') {
+        setFollowerSet((prev) => {
+          const next = new Set<string>(prev);
+          next.add(requesterId);
+          followerSetRef.current = next;
+          saveLocalFollows(currentUserId, {
+            following: Array.from(followingSetRef.current),
+            followers: Array.from(next),
+          });
+          return next;
+        });
+      }
+
+      try {
+        if (isFirebaseSessionActive(currentUserId)) {
+          const reqProfile: Profile | null = existingReq
+            ? {
+                id: existingReq.user.id,
+                username: existingReq.user.username,
+                display_name: existingReq.user.display_name,
+                avatar_url: existingReq.user.avatar_url,
+                bio: null,
+                is_verified: existingReq.user.is_verified,
+                is_private: existingReq.user.is_private,
+                is_online: existingReq.user.is_online,
+                last_seen: existingReq.createdAt,
+                created_at: existingReq.createdAt,
+                updated_at: existingReq.createdAt,
+              }
+            : null;
+          const resFs = await respondFollowRequestFs(
+            currentUserId,
+            requesterId,
+            action,
+            currentProfile,
+            reqProfile
+          );
+          void respondFollowRequestApi(requesterId, action);
+          if (action === 'accept' && resFs.isMutual && resFs.conversationId && typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('liveconnect_conversation_created', {
+                detail: {
+                  conversationId: resFs.conversationId,
+                  conversation: resFs.conversation,
+                  targetUserId: requesterId,
+                  targetProfile: reqProfile,
+                },
+              })
+            );
+          }
+          return true;
+        }
+
+        const res = await respondFollowRequestApi(requesterId, action);
+        if (!res.success) {
+          fetchRelations();
+          return false;
+        }
+        if (action === 'accept' && res.isMutual && res.conversationId && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('liveconnect_conversation_created', {
+              detail: {
+                conversationId: res.conversationId,
+                targetUserId: requesterId,
+              },
+            })
+          );
+        }
+        socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId: requesterId });
+        fetchRelations();
+        return true;
+      } catch {
+        fetchRelations();
+        return false;
+      }
+    },
+    [currentUserId, currentProfile, followRequests, fetchRelations]
   );
 
   // 2. Unfollow User
@@ -820,12 +1106,20 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       try {
         if (isFirebaseSessionActive(currentUserId)) {
           await unfollowUserFs(currentUserId, targetUserId);
+          void getAuthHeaders().then((hdrs) =>
+            fetch('/api/relations/unfollow', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...hdrs },
+              body: JSON.stringify({ userId: currentUserId, targetUserId }),
+            }).catch(() => {})
+          );
           return true;
         }
 
+        const authHeaders = await getAuthHeaders();
         await fetch('/api/relations/unfollow', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             userId: currentUserId,
             targetUserId,
@@ -981,10 +1275,24 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         next.delete(targetId);
         return next;
       });
+      setRequestedToSet((prev) => {
+        const next = new Set(prev);
+        next.delete(targetId);
+        requestedToSetRef.current = next;
+        return next;
+      });
+      setFollowRequests((prev) => prev.filter((r) => r.requesterId !== targetId));
 
       try {
         if (isFirebaseSessionActive(currentUserId)) {
           await blockUserFs(currentUserId, targetId);
+          void getAuthHeaders().then((hdrs) =>
+            fetch('/api/blocks', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...hdrs },
+              body: JSON.stringify({ userId: currentUserId, targetUserId: targetId }),
+            }).catch(() => {})
+          );
           return true;
         }
 
@@ -1096,6 +1404,9 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     followerSet,
     blockedByMeSet,
     blockedByThemSet,
+    requestedToSet,
+    followRequests,
+    incomingRequestsCount: followRequests.length,
     countsMap,
     followersCount: Array.from(followerSet).filter((id) => !isBlocked(id)).length,
     followingCount: Array.from(followingSet).filter((id) => !isBlocked(id)).length,
@@ -1113,6 +1424,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     isBlockedByMe,
     getRelationStatus,
     followUser,
+    cancelFollowRequest,
+    respondFollowRequest,
     unfollowUser,
     blockUser,
     unblockUser,

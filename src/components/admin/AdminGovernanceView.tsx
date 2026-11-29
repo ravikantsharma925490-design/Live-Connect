@@ -38,6 +38,7 @@ const LOG_ACTION_OPTIONS = [
   { value: 'user_permanent_ban', label: 'User Banned' },
   { value: 'user_restore', label: 'User Unbanned' },
   { value: 'user_force_logout', label: 'Force Logout' },
+  { value: 'reveal_user_phone', label: 'Revealed Phone' },
   { value: 'user_verify', label: 'Verified Badge' },
   { value: 'grant_verified_badge', label: 'Give Blue Badge' },
   { value: 'revoke_verified_badge', label: 'Remove Blue Badge' },

@@ -134,10 +134,11 @@ export const DeleteAccountPage: React.FC<DeleteAccountPageProps> = ({ onBack }) 
             <div className="p-4 rounded-2xl bg-neutral-800/40 border border-neutral-700/60 space-y-2">
               <h4 className="font-bold text-red-400 uppercase text-[10px] tracking-wider">Permanently Deleted Immediately</h4>
               <ul className="space-y-1.5 text-neutral-300 list-disc list-inside">
-                <li>User profile details (Display Name, Username, Bio, Avatar)</li>
+                <li>User profile details (Display Name, Username, Bio, Gender, Avatar)</li>
+                <li>Internal phone number, phone hash, age, and approximate city/region</li>
                 <li>All chat messages & media attachments</li>
                 <li>Call logs & audio/video room history</li>
-                <li>Followers and following relationships</li>
+                <li>Followers, following, follow requests, and dismissed suggestions</li>
                 <li>Blocked users list & in-app notifications</li>
                 <li>Authentication credentials and account token</li>
               </ul>

@@ -14,12 +14,17 @@ import {
   UserX,
   ChevronRight,
   ShieldCheck,
+  Lock,
+  MapPin,
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { Profile } from '@/src/types';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { deleteFirebaseAccountDataFs } from '@/src/lib/firebase/services';
+import { getAuthHeaders } from '@/src/lib/authHeader';
+import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
+import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
 interface SettingsModalProps {
@@ -31,6 +36,9 @@ interface SettingsModalProps {
   onOpenBlockedUsers?: () => void;
   onOpenAccountStatus?: () => void;
   onOpenRequestVerification?: () => void;
+  isPrivate?: boolean;
+  useMyLocation?: boolean;
+  onUpdatePrivacySettings?: (payload: { isPrivate?: boolean; useMyLocation?: boolean }) => Promise<any>;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -42,6 +50,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenBlockedUsers,
   onOpenAccountStatus,
   onOpenRequestVerification,
+  isPrivate = false,
+  useMyLocation = true,
+  onUpdatePrivacySettings,
 }) => {
   const { t } = useLanguage();
   // User-controlled explicit toggle states (default OFF until user turns them ON)
@@ -61,6 +72,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [isTestingMedia, setIsTestingMedia] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [savingPrivacy, setSavingPrivacy] = useState<string | null>(null);
 
   // Delete account modal states
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -169,6 +181,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleTogglePrivateAccount = async () => {
+    if (!onUpdatePrivacySettings || savingPrivacy) return;
+    setErrorMessage(null);
+    setSavingPrivacy('private');
+    try {
+      await onUpdatePrivacySettings({ isPrivate: !isPrivate });
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to update privacy setting.');
+    } finally {
+      setSavingPrivacy(null);
+    }
+  };
+
+  const handleToggleUseMyLocation = async () => {
+    if (!onUpdatePrivacySettings || savingPrivacy) return;
+    setErrorMessage(null);
+    const nextVal = !useMyLocation;
+    setSavingPrivacy('location');
+    try {
+      await onUpdatePrivacySettings({ useMyLocation: nextVal });
+      if (nextVal) {
+        void getCoarseCoordinatesSafe()
+          .then((coords) => {
+            if (coords) return syncCoarseGpsLocationApi(coords.lat, coords.lng);
+            return false;
+          })
+          .catch(() => {});
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to update location setting.');
+    } finally {
+      setSavingPrivacy(null);
+    }
+  };
+
   // Handle Account Deletion Confirmation
   const handleConfirmDeleteAccount = async () => {
     if (deleteConfirmText.trim() !== 'DELETE') {
@@ -180,27 +227,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDeleteError(null);
 
     try {
+      // Delete backend SQLite record first while auth credentials/ID token are still active
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch('/api/account/delete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({ userId: currentUser?.id }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to delete account');
+      }
+
       if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {
         await deleteFirebaseAccountDataFs(currentUser.id);
-      } else {
-        const token =
-          typeof window !== 'undefined'
-            ? localStorage.getItem('liveconnect_session_token') || ''
-            : '';
-
-        const res = await fetch('/api/account/delete', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({ userId: currentUser?.id }),
-        });
-
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Failed to delete account');
-        }
       }
 
       // Account deleted successfully - clear local storage and sign out
@@ -408,6 +452,97 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Privacy & Discovery Switches */}
+          {onUpdatePrivacySettings && (
+            <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
+              {/* Private Account */}
+              <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div
+                    className={cn(
+                      'p-2.5 rounded-2xl shrink-0 transition-colors',
+                      isPrivate
+                        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                        : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-400'
+                    )}
+                  >
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                      Private Account
+                    </h4>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                      Only approved people can follow you
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isPrivate}
+                  disabled={savingPrivacy === 'private'}
+                  onClick={handleTogglePrivateAccount}
+                  className={cn(
+                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
+                    isPrivate ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
+                      isPrivate ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                    )}
+                  />
+                </button>
+              </div>
+
+              {/* Use my location */}
+              <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div
+                    className={cn(
+                      'p-2.5 rounded-2xl shrink-0 transition-colors',
+                      useMyLocation
+                        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                        : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-400'
+                    )}
+                  >
+                    <MapPin className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                      Use my location
+                    </h4>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                      Suggest people near your approximate city/region
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={useMyLocation}
+                  disabled={savingPrivacy === 'location'}
+                  onClick={handleToggleUseMyLocation}
+                  className={cn(
+                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
+                    useMyLocation ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
+                      useMyLocation ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                    )}
+                  />
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Account Status */}
           {onOpenAccountStatus && (

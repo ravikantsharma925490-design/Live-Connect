@@ -49,6 +49,7 @@ interface ProfileTabProps {
   getFollowStatus?: (userId: string) => FollowStatus;
   onFollow?: (target: Profile | string) => Promise<boolean | void>;
   onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
+  onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
   onSelectUser?: (user: Profile) => void;
 }
 
@@ -70,6 +71,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   getFollowStatus,
   onFollow,
   onUnfollow,
+  onCancelRequest,
   onSelectUser,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
@@ -639,6 +641,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           getFollowStatus={getFollowStatus}
           onFollow={onFollow}
           onUnfollow={onUnfollow}
+          onCancelRequest={onCancelRequest}
           fetchFollowers={fetchFollowers}
           fetchFollowing={fetchFollowing}
           followersCount={followersCount}

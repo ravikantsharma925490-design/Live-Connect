@@ -142,6 +142,9 @@ export interface Profile {
   role?: UserRole;
   admin_role?: AdminRoleType;
   is_verified?: boolean;
+  is_private?: boolean;
+  find_friends_enabled?: boolean;
+  use_my_location?: boolean;
   force_logout_after?: string | null;
   last_active_at?: string | null;
   is_online: boolean;
@@ -241,7 +244,9 @@ export type NotificationType =
   | 'official_chat'
   | 'support_reply'
   | 'verification_approved'
-  | 'verification_rejected';
+  | 'verification_rejected'
+  | 'follow_request'
+  | 'follow_request_accepted';
 
 export interface AppNotification {
   id: string;
@@ -279,6 +284,8 @@ export interface UserRelationStatus {
   isFollowing: boolean;
   isFollowedBy: boolean;
   isMutual: boolean;
+  isRequested?: boolean;
+  isPrivate?: boolean;
   isBlockedByMe: boolean;
   isBlockedByThem: boolean;
   isBlocked: boolean;
@@ -548,4 +555,58 @@ export interface VerificationStatusResponse {
   cooldownDaysRemaining: number;
   nextEligibleAt: string | null;
   latestRequest: VerificationRequestRecord | null;
+}
+
+export interface SelfProfileMeta {
+  hasProfileRow: boolean;
+  profileCompleted: boolean;
+  hasPhoneNumber: boolean;
+  maskedPhone: string | null;
+  age: number | null;
+  isPrivate: boolean;
+  findFriendsEnabled: boolean;
+  useMyLocation: boolean;
+}
+
+export interface FriendSuggestion {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  is_verified: boolean;
+  is_private: boolean;
+  is_online: boolean;
+  subtitle: string | null;
+}
+
+export interface FollowRequestItem {
+  requesterId: string;
+  createdAt: string;
+  user: {
+    id: string;
+    username: string;
+    display_name: string;
+    avatar_url: string | null;
+    is_verified: boolean;
+    is_private: boolean;
+    is_online: boolean;
+  };
+}
+
+export interface ContactMatchUser {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  is_verified: boolean;
+  is_private: boolean;
+  is_online: boolean;
+  is_following: boolean;
+  is_requested: boolean;
+  inputIndices: number[];
+}
+
+export interface ContactMatchResponse {
+  matches: ContactMatchUser[];
+  matchedInputIndices: number[];
 }

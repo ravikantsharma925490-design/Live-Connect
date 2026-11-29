@@ -586,9 +586,14 @@ export async function executeModerationAction(params: {
     }
 
     if (statusApplied === 'disabled') {
+      const internalPhone = (
+        db.prepare('SELECT phone_number FROM profiles WHERE id = ? LIMIT 1').get(target.id) as unknown as
+          | { phone_number?: string | null }
+          | undefined
+      )?.phone_number;
       recordBannedIdentifiers(target.id, banId, {
         email: target.email,
-        phone: target.phone || prof?.phone_number || null,
+        phone: target.phone || internalPhone || null,
         deviceId: target.last_device_id || null,
       });
       handleOwnerDepartureFromFamilies(target.id);

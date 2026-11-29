@@ -17,8 +17,10 @@ import {
   SUPER_ADMIN_EMAIL,
   AdminPanelRole,
   DbUserRow,
+  DbProfileRow,
   isAccountHiddenStatus,
 } from './db';
+import { maskPhoneNumber } from './friendsHelpers';
 import {
   executeModerationAction,
   writeAuditLog,
@@ -995,8 +997,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           const warningsCount = Number(r.warnings_count || 0);
           const familiesCount = Number(r.families_count || 0);
           const lastActiveAt = r.last_active_at || r.last_seen || r.updated_at;
+          const { phone: _dropPhone, phone_number: _dropPhoneNum, ...safeRow } = r;
           return {
-            ...r,
+            ...safeRow,
             admin_role: effectiveRole,
             adminRole: effectiveRole,
             is_verified: verified,
@@ -1025,9 +1028,15 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.get('/users/:userId', requireRoles('super_admin', 'moderator', 'support'), (req, res) => {
     try {
       const { userId } = req.params;
+      const requesterRole = String((req as any).adminRole || 'none');
+      const isSuperAdminRequester = requesterRole === 'super_admin';
+
       const userRow = findUserById(userId);
       if (!userRow) return res.status(404).json({ error: 'User not found' });
 
+      const rawProfile = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+        | DbProfileRow
+        | undefined;
       const profile = getProfileById(userId);
       const bans = db
         .prepare('SELECT * FROM bans WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
@@ -1065,22 +1074,71 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       const isVerified = Boolean(userRow.is_verified || profile?.is_verified);
       const lastActiveAt = userRow.last_active_at || profile?.last_seen || userRow.updated_at;
 
+      const rawPhone = rawProfile?.phone_number || userRow.phone || null;
+      const { phone: _dropUPhone, pin_hash: _dropPinHash, ...safeUserRow } = userRow as any;
+
+      const safeAdminProfile = profile
+        ? {
+            ...profile,
+            gender: rawProfile?.gender ?? profile.gender ?? null,
+            age: rawProfile?.age ?? null,
+            city: rawProfile?.city ?? null,
+            region: rawProfile?.region ?? null,
+            isPrivate: Boolean(rawProfile?.is_private),
+            is_private: Boolean(rawProfile?.is_private),
+            ...(isSuperAdminRequester
+              ? {
+                  maskedPhone: maskPhoneNumber(rawPhone),
+                  hasPhoneNumber: Boolean(rawPhone),
+                }
+              : {}),
+          }
+        : rawProfile
+          ? {
+              id: rawProfile.id,
+              username: rawProfile.username,
+              display_name: rawProfile.display_name,
+              gender: rawProfile.gender ?? null,
+              age: rawProfile.age ?? null,
+              city: rawProfile.city ?? null,
+              region: rawProfile.region ?? null,
+              isPrivate: Boolean(rawProfile.is_private),
+              is_private: Boolean(rawProfile.is_private),
+              ...(isSuperAdminRequester
+                ? {
+                    maskedPhone: maskPhoneNumber(rawPhone),
+                    hasPhoneNumber: Boolean(rawPhone),
+                  }
+                : {}),
+            }
+          : null;
+
       return res.json({
         user: {
-          ...userRow,
-          pin_hash: undefined,
+          ...safeUserRow,
           admin_role: effectiveRole,
           adminRole: effectiveRole,
           is_verified: isVerified,
           isVerified,
           displayName: profile?.display_name || profile?.username || userRow.email,
           avatarUrl: profile?.avatar_url || null,
+          gender: rawProfile?.gender ?? null,
+          age: rawProfile?.age ?? null,
+          city: rawProfile?.city ?? null,
+          region: rawProfile?.region ?? null,
+          isPrivate: Boolean(rawProfile?.is_private),
+          ...(isSuperAdminRequester
+            ? {
+                maskedPhone: maskPhoneNumber(rawPhone),
+                hasPhoneNumber: Boolean(rawPhone),
+              }
+            : {}),
           strikeCount: Number(userRow.strike_count || 0),
           last_active_at: lastActiveAt,
           lastActiveAt,
           createdAt: userRow.created_at,
         },
-        profile,
+        profile: safeAdminProfile,
         bans: bans.map((b) => ({
           ...b,
           action: b.action_type,
@@ -1108,6 +1166,33 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to inspect user' });
+    }
+  });
+
+  // Super Admin ONLY: reveal full internal phone number with mandatory audit log
+  router.post('/users/:userId/reveal-phone', requireRoles('super_admin'), (req, res) => {
+    try {
+      const { userId } = req.params;
+      const adminId = String((req as any).adminUserId || 'super_admin');
+      const userRow = findUserById(userId);
+      if (!userRow) return res.status(404).json({ error: 'User not found' });
+
+      const rawProfile = db
+        .prepare('SELECT phone_number FROM profiles WHERE id = ? LIMIT 1')
+        .get(userId) as { phone_number?: string | null } | undefined;
+      const phoneNumber = rawProfile?.phone_number || userRow.phone || null;
+
+      writeAuditLog({
+        adminId,
+        targetUserId: userId,
+        action: 'reveal_user_phone',
+        reason: 'Super Admin revealed user phone number on profile detail',
+        details: { hasPhone: Boolean(phoneNumber) },
+      });
+
+      return res.json({ success: true, phoneNumber });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to reveal user phone' });
     }
   });
 

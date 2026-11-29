@@ -12,17 +12,22 @@ import {
   X,
   AlertTriangle,
   Loader2,
+  Eye,
+  Lock,
+  MapPin,
+  Phone,
 } from 'lucide-react';
-import { adminApi, AdminPermissions } from '@/src/lib/admin/adminApi';
+import { adminApi, AdminPermissions, AdminRole } from '@/src/lib/admin/adminApi';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { UserAvatar } from '@/src/components/ui/UserAvatar';
 import { cn } from '@/src/lib/utils';
 
 interface AdminUsersViewProps {
   permissions: AdminPermissions;
+  adminRole?: AdminRole;
 }
 
-export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) => {
+export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adminRole }) => {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [verifiedFilter, setVerifiedFilter] = useState('all');
@@ -41,6 +46,8 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) =
   const [suspendDays, setSuspendDays] = useState('7');
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [revealedPhone, setRevealedPhone] = useState<string | null>(null);
+  const [revealingPhone, setRevealingPhone] = useState(false);
 
   const fetchUsers = useCallback(async () => {
     setLoading(true);
@@ -71,6 +78,7 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) =
     setDetail(null);
     setActionMode('none');
     setActionReason('');
+    setRevealedPhone(null);
     setDetailLoading(true);
     try {
       const res = await adminApi.getUserDetail(userId);
@@ -80,6 +88,19 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) =
       setSelectedUserId(null);
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const handleRevealPhone = async () => {
+    if (!selectedUserId || adminRole !== 'super_admin' || revealingPhone) return;
+    setRevealingPhone(true);
+    try {
+      const res = await adminApi.revealUserPhone(selectedUserId);
+      setRevealedPhone(res.phoneNumber || 'Not provided');
+    } catch (err: any) {
+      setError(err?.message || 'Failed to reveal phone number.');
+    } finally {
+      setRevealingPhone(false);
     }
   };
 
@@ -421,6 +442,81 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) =
                       </p>
                     </div>
                   </div>
+
+                  {/* Internal Profile & Discovery Metadata */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Gender</p>
+                      <p className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5 capitalize">
+                        {detail.user?.gender || detail.profile?.gender || '—'}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Age</p>
+                      <p className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5 tabular-nums">
+                        {detail.user?.age ?? detail.profile?.age ?? '—'}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1">
+                        <MapPin className="w-3 h-3" /> City / Region
+                      </p>
+                      <p className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5 truncate">
+                        {[
+                          detail.user?.city || detail.profile?.city,
+                          detail.user?.region || detail.profile?.region,
+                        ]
+                          .filter(Boolean)
+                          .join(', ') || '—'}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1">
+                        <Lock className="w-3 h-3" /> Private Account
+                      </p>
+                      <p className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                        {Boolean(detail.user?.isPrivate ?? detail.profile?.is_private)
+                          ? 'Yes (Private)'
+                          : 'No (Public)'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Super Admin Only: Masked Phone + Reveal Button */}
+                  {adminRole === 'super_admin' && (
+                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="p-2 rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400 shrink-0">
+                          <Phone className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                            Internal Phone (Super Admin Only)
+                          </p>
+                          <p className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {revealedPhone ||
+                              detail.user?.maskedPhone ||
+                              (detail.user?.hasPhoneNumber ? 'Masked' : 'Not provided')}
+                          </p>
+                        </div>
+                      </div>
+                      {detail.user?.hasPhoneNumber && !revealedPhone && (
+                        <button
+                          type="button"
+                          disabled={revealingPhone}
+                          onClick={handleRevealPhone}
+                          className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          {revealingPhone ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                          <span>Reveal</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Action Buttons */}
                   <div className="flex flex-wrap gap-2">

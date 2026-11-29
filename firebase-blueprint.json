@@ -15,6 +15,7 @@
         "isOnline": { "type": "boolean" },
         "isPublic": { "type": "boolean" },
         "isVerified": { "type": "boolean" },
+        "isPrivate": { "type": "boolean" },
         "lastSeen": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -70,6 +71,23 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "followerId", "followingId", "createdAt"]
+    },
+    "FollowRequest": {
+      "title": "FollowRequest",
+      "description": "Pending follow request from requesterId to a private account targetId.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requesterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["pending"] },
+        "requesterDisplayName": { "type": "string", "maxLength": 80 },
+        "requesterUsername": { "type": "string", "maxLength": 32 },
+        "requesterAvatarUrl": { "type": "string", "maxLength": 1024 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "requesterId", "targetId", "status", "createdAt"]
     },
     "BlockRelation": {
       "title": "BlockRelation",
@@ -259,7 +277,8 @@
         "type": {
           "type": "string",
           "enum": [
-            "follow", "follow_back", "message", "call_audio", "call_video",
+            "follow", "follow_back", "follow_request", "follow_request_accepted",
+            "message", "call_audio", "call_video",
             "account_warning", "account_restricted", "account_suspended",
             "account_disabled", "account_restored", "appeal_update",
             "family_invite", "family_message", "family_mention",
@@ -744,6 +763,10 @@
     "/follows/{followId}": {
       "schema": { "$ref": "#/entities/FollowRelation" },
       "description": "Follow links keyed by {followerId}_{followingId}."
+    },
+    "/follow_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/FollowRequest" },
+      "description": "Pending private-account follow requests keyed by {requesterId}_{targetId}."
     },
     "/blocks/{blockId}": {
       "schema": { "$ref": "#/entities/BlockRelation" },

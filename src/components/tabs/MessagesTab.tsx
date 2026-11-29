@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Search, MessageSquarePlus, Trash2, Pin } from 'lucide-react';
+import { Search, MessageSquarePlus, Trash2, Pin, UserPlus } from 'lucide-react';
 import {
   Conversation,
   Profile,
@@ -37,6 +37,8 @@ interface MessagesTabProps {
   officialChat?: OfficialChatTabState;
   onSelectConversation: (id: string | null) => void;
   onOpenSearch: () => void;
+  onOpenAddFriends?: () => void;
+  incomingRequestsCount?: number;
   onOpenForwardModal?: (message: any) => void;
   onStartCall: (peer: Profile, type: CallType) => void;
   onOpenProfileView: (profile: Profile) => void;
@@ -61,6 +63,8 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   officialChat,
   onSelectConversation,
   onOpenSearch,
+  onOpenAddFriends,
+  incomingRequestsCount = 0,
   onOpenForwardModal,
   onStartCall,
   onOpenProfileView,
@@ -232,6 +236,22 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {onOpenAddFriends && (
+              <button
+                type="button"
+                onClick={onOpenAddFriends}
+                title="Add Friends"
+                aria-label="Add Friends"
+                className="relative p-2.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 transition-all hover:scale-105 active:scale-95 cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4" />
+                {incomingRequestsCount > 0 && (
+                  <span className="absolute -top-1 -end-1 min-w-4 h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums shadow-xs">
+                    {incomingRequestsCount > 99 ? '99+' : incomingRequestsCount}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               onClick={onOpenSearch}
               title={t('action.newChat', 'New Chat')}

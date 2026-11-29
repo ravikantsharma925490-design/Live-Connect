@@ -32,7 +32,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
   onOpenContactSupport,
 }) => {
   const [activeSectionId, setActiveSectionId] = useState<string>('intro');
-  const lastUpdatedDate = 'September 11, 2026';
+  const lastUpdatedDate = 'November 29, 2026';
 
   const tableOfContents = [
     { id: 'introduction', label: '1. Introduction', icon: FileText },
@@ -182,19 +182,19 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                   <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">👤 Account & Profile Information</h4>
                   <ul className="text-xs text-neutral-600 dark:text-neutral-400 space-y-1 list-disc list-inside">
                     <li>Username and handle (@username)</li>
-                    <li>Display name (user-chosen title)</li>
-                    <li>Profile picture URL / Avatar image</li>
-                    <li>Custom biography / Status message</li>
-                    <li>Account creation timestamp</li>
+                    <li>Display name, profile picture, bio, gender, and country</li>
+                    <li>Internal phone number (not SMS/OTP-verified) and HMAC-SHA256 hash</li>
+                    <li>Self-confirmed age (18+ eligibility check only; kept private)</li>
+                    <li>Privacy controls (Private Account, Find Friends, Use my location)</li>
                   </ul>
                 </div>
 
                 <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 space-y-1">
-                  <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">🟢 Presence & Activity State</h4>
+                  <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">📍 Approximate City & Contact Matching</h4>
                   <ul className="text-xs text-neutral-600 dark:text-neutral-400 space-y-1 list-disc list-inside">
-                    <li>Real-time online / offline status indicator</li>
-                    <li>Last seen timestamp for active sessions</li>
-                    <li>Heartbeat signals to maintain presence state</li>
+                    <li>Real-time online / offline status & last seen timestamp</li>
+                    <li>Approximate city and region derived offline via IP GeoIP or optional coarse GPS (raw GPS coordinates are never stored)</li>
+                    <li>In-memory phone hash matching when you allow Contacts access (your contact list and unmatched numbers are never stored)</li>
                   </ul>
                 </div>
 
@@ -204,7 +204,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                     <li>One-to-one text message content</li>
                     <li>Message timestamps (sent at / read at)</li>
                     <li>Conversation participant membership IDs</li>
-                    <li>Read receipts and delivery states</li>
+                    <li>Follows, follow requests, and read receipts</li>
                   </ul>
                 </div>
 
@@ -235,7 +235,8 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               <ul className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 space-y-2 list-disc list-inside pl-1">
                 <li><strong>Providing Text Messaging:</strong> Transmitting, displaying, and synchronizing messages in real time between conversation participants.</li>
                 <li><strong>Providing Audio & Video Calling:</strong> Establishing WebRTC peer sessions, routing signaling data, and managing active room connections.</li>
-                <li><strong>Maintaining User Accounts:</strong> Authenticating logins, managing profile identities, and securing session tokens.</li>
+                <li><strong>Maintaining User Accounts &amp; 18+ Eligibility:</strong> Authenticating logins, verifying adult age eligibility internally, and securing session tokens.</li>
+                <li><strong>Friend Discovery &amp; Private Accounts:</strong> Suggesting friends using approximate city/region (when enabled), matching hashed phone numbers in memory if you grant Contacts access, and enforcing follow-request approvals on Private Accounts. Phone numbers, ages, and city/region are never exposed to other users.</li>
                 <li><strong>Displaying Presence Status:</strong> Showing accurate online status and last seen timestamps to your contacts.</li>
                 <li><strong>Maintaining Call History:</strong> Logging incoming, outgoing, and missed call logs for personal review.</li>
                 <li><strong>Security & Reliability:</strong> Diagnosing connection failures, preventing abuse or unauthorized access, and improving server stability.</li>
@@ -420,20 +421,20 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
             </section>
 
-            {/* Section 12: Children's Privacy */}
+            {/* Section 12: Age Restriction & Children's Privacy */}
             <section id="children-privacy" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-amber-600 dark:text-amber-400">
                 <AlertTriangle className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  12. Children’s Privacy
+                  12. Age Requirement (18+ Only) &amp; Children’s Privacy
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
                 <p>
-                  This Application is intended for general audiences and is not directed to children under the age of 13 (or the minimum legal age required in your applicable country/jurisdiction).
+                  LiveConnect is strictly for adults aged <strong>18 years and older</strong>. People under 18 are not permitted to create an account or use this Application.
                 </p>
                 <p>
-                  We do not knowingly collect personal identifiable information from children under the applicable legal age. If we become aware that a child under the minimum age has created an account without verifiable parental consent, we will take immediate steps to remove the information and deactivate the account.
+                  We do not knowingly collect personal information from anyone under 18. If we learn that an account belongs to someone under 18, we will promptly suspend or remove the account and erase associated personal data.
                 </p>
               </div>
             </section>

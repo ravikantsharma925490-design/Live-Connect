@@ -36,6 +36,9 @@ import { TermsConditions } from '@/src/components/legal/TermsConditions';
 import { PrivacyPolicy } from '@/src/components/legal/PrivacyPolicy';
 import { DeleteAccountPage } from '@/src/components/legal/DeleteAccountPage';
 import { OnboardingScreen } from '@/src/components/auth/OnboardingScreen';
+import { CompleteProfileModal } from '@/src/components/auth/CompleteProfileModal';
+import { AddFriendsScreen } from '@/src/components/friends/AddFriendsScreen';
+import { LocationPermissionPromptModal } from '@/src/components/friends/LocationPermissionPromptModal';
 import { BannedScreen } from '@/src/components/auth/BannedScreen';
 import { AccountStatusModal } from '@/src/components/moderation/AccountStatusModal';
 import { AccountRestoredModal } from '@/src/components/moderation/AccountRestoredModal';
@@ -82,6 +85,10 @@ function LiveConnectApp() {
     restoredNoticePending,
     acknowledgeRestored,
     completeOnboarding,
+    needsCompleteProfile,
+    selfMeta,
+    completeRequiredProfile,
+    updatePrivacyAndFriendSettings,
     updateProfile,
     refreshProfile,
   } = useAuth();
@@ -237,6 +244,9 @@ function LiveConnectApp() {
   const [isBlockedModalOpen, setIsBlockedModalOpen] = useState(false);
   const [isAccountStatusOpen, setIsAccountStatusOpen] = useState(false);
   const [isRequestVerificationOpen, setIsRequestVerificationOpen] = useState(false);
+  const [showAddFriends, setShowAddFriends] = useState(false);
+  const [addFriendsInitialRequests, setAddFriendsInitialRequests] = useState(false);
+  const [showLocationPrompt, setShowLocationPrompt] = useState(false);
   const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
   const [reportingTarget, setReportingTarget] = useState<{
     user: Profile;
@@ -411,6 +421,19 @@ function LiveConnectApp() {
     }
   };
 
+  // Prompt coarse location once per user after profile completion if enabled
+  useEffect(() => {
+    if (!readyProfile?.id || !selfMeta?.profileCompleted || !selfMeta?.useMyLocation) {
+      setShowLocationPrompt(false);
+      return;
+    }
+    if (typeof window === 'undefined') return;
+    const key = `liveconnect_loc_prompt_done_${readyProfile.id}`;
+    if (!localStorage.getItem(key)) {
+      setShowLocationPrompt(true);
+    }
+  }, [readyProfile?.id, selfMeta?.profileCompleted, selfMeta?.useMyLocation]);
+
   // Splash screen state: 0-2600ms 5-phase sequence + 400ms fade-out (3000ms total), only on cold launch
   const [minSplashDone, setMinSplashDone] = useState(() => launchSplashCompleted);
   const [splashExiting, setSplashExiting] = useState(false);
@@ -571,6 +594,18 @@ function LiveConnectApp() {
     );
   }
 
+  // One-time Complete Your Profile gate for existing users missing required phone/age
+  if (needsCompleteProfile && profile) {
+    return (
+      <CompleteProfileModal
+        isOpen={true}
+        defaultCountry={profile.country}
+        onComplete={completeRequiredProfile}
+        onSignOut={signOut}
+      />
+    );
+  }
+
   const isCallActive = Boolean(activeCallState || incomingCall);
 
   return (
@@ -619,6 +654,11 @@ function LiveConnectApp() {
             }}
             onSelectConversation={(id) => setActiveConversationId(id)}
             onOpenSearch={() => setIsSearchOpen(true)}
+            onOpenAddFriends={() => {
+              setAddFriendsInitialRequests(false);
+              setShowAddFriends(true);
+            }}
+            incomingRequestsCount={socialRelations.incomingRequestsCount}
             onOpenForwardModal={(m) => setForwardingMessage(m)}
             onStartCall={safeStartCall}
             onOpenProfileView={(p) => {
@@ -664,6 +704,7 @@ function LiveConnectApp() {
             getFollowStatus={socialRelations.getFollowStatus}
             onFollow={socialRelations.followUser}
             onUnfollow={socialRelations.unfollowUser}
+            onCancelRequest={socialRelations.cancelFollowRequest}
             onReportUser={(peer) => {
               setReportingTarget({ user: peer, source: 'search' });
             }}
@@ -745,6 +786,7 @@ function LiveConnectApp() {
             getFollowStatus={socialRelations.getFollowStatus}
             onFollow={socialRelations.followUser}
             onUnfollow={socialRelations.unfollowUser}
+            onCancelRequest={socialRelations.cancelFollowRequest}
             onSelectUser={(u) => {
               setViewingProfile(u);
               setIsProfileOpen(true);
@@ -842,6 +884,11 @@ function LiveConnectApp() {
           }
         }}
         onRespondFamilyInvite={respondFamilyInvite}
+        onOpenFollowRequests={() => {
+          setIsNotificationOpen(false);
+          setAddFriendsInitialRequests(true);
+          setShowAddFriends(true);
+        }}
       />
 
       {/* Deep-Link ?joinFamily=<code> Invite Confirmation Modal */}
@@ -923,6 +970,7 @@ function LiveConnectApp() {
         getFollowStatus={socialRelations.getFollowStatus}
         onFollow={socialRelations.followUser}
         onUnfollow={socialRelations.unfollowUser}
+        onCancelRequest={socialRelations.cancelFollowRequest}
         fetchFollowers={socialRelations.fetchFollowersList}
         fetchFollowing={socialRelations.fetchFollowingList}
         followersCount={
@@ -983,6 +1031,46 @@ function LiveConnectApp() {
         onOpenBlockedUsers={() => setIsBlockedModalOpen(true)}
         onOpenAccountStatus={() => setIsAccountStatusOpen(true)}
         onOpenRequestVerification={() => setIsRequestVerificationOpen(true)}
+        isPrivate={Boolean(selfMeta?.isPrivate ?? profile?.is_private)}
+        useMyLocation={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
+        onUpdatePrivacySettings={updatePrivacyAndFriendSettings}
+      />
+
+      <AddFriendsScreen
+        isOpen={showAddFriends}
+        onClose={() => {
+          setShowAddFriends(false);
+          setAddFriendsInitialRequests(false);
+        }}
+        currentUser={profile}
+        findFriendsEnabled={Boolean(
+          selfMeta?.findFriendsEnabled ?? profile?.find_friends_enabled ?? true
+        )}
+        onToggleFindFriends={(enabled) =>
+          updatePrivacyAndFriendSettings({ findFriendsEnabled: enabled })
+        }
+        followRequests={socialRelations.followRequests}
+        incomingRequestsCount={socialRelations.incomingRequestsCount}
+        onRespondFollowRequest={socialRelations.respondFollowRequest}
+        getFollowStatus={socialRelations.getFollowStatus}
+        onFollow={socialRelations.followUser}
+        onUnfollow={socialRelations.unfollowUser}
+        onCancelRequest={socialRelations.cancelFollowRequest}
+        onSelectUser={(p) => {
+          setViewingProfile(p);
+          setIsProfileOpen(true);
+        }}
+        initialShowRequests={addFriendsInitialRequests}
+      />
+
+      <LocationPermissionPromptModal
+        isOpen={showLocationPrompt}
+        onDismiss={() => {
+          setShowLocationPrompt(false);
+          if (readyProfile?.id && typeof window !== 'undefined') {
+            localStorage.setItem(`liveconnect_loc_prompt_done_${readyProfile.id}`, '1');
+          }
+        }}
       />
 
       <RequestVerificationModal

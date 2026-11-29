@@ -56,6 +56,14 @@ import {
 import { createFamilyRouter } from './server/familyRoutes';
 import { createAdminRouter, FirebaseJwtClaims } from './server/adminRoutes';
 import { fsRestSetOrPatchDoc } from './server/firestoreRest';
+import {
+  normalizePhoneToE164,
+  computePhoneHash,
+  maskPhoneNumber,
+  lookupIpGeo,
+  lookupNearestCityOffline,
+  buildFriendSuggestions,
+} from './server/friendsHelpers';
 
 dotenv.config();
 if (fs.existsSync(path.join(process.cwd(), '.env.example'))) {
@@ -852,7 +860,7 @@ function ensureProfileRecord(userId: string, meta?: any) {
   if (!userId) return null;
   const existing = getProfileById(userId);
   if (existing) {
-    if (meta && (meta.display_name || meta.username || meta.avatar_url)) {
+    if (meta && (meta.display_name || meta.username || meta.avatar_url || meta.phone_number !== undefined)) {
       const updated = upsertProfile({
         id: userId,
         username: meta.username || existing.username,
@@ -861,8 +869,8 @@ function ensureProfileRecord(userId: string, meta?: any) {
         bio: meta.bio ?? existing.bio,
         country: meta.country ?? existing.country,
         gender: meta.gender ?? existing.gender,
-        email: meta.email ?? existing.email,
-        phone_number: meta.phone_number ?? existing.phone_number,
+        email: meta.email,
+        ...(meta.phone_number !== undefined ? { phone_number: meta.phone_number } : {}),
       });
       serverProfilesStore.set(userId, updated);
       return updated;
@@ -1206,9 +1214,9 @@ app.post('/api/account/delete', async (req, res) => {
 
     let targetId = userId;
     if (token) {
-      const authInfo = getUserBySessionToken(token);
-      if (authInfo?.user?.id) {
-        targetId = authInfo.user.id;
+      const verifiedUid = await verifyAuthToken(token);
+      if (verifiedUid) {
+        targetId = verifiedUid;
       }
     }
 
@@ -1711,21 +1719,70 @@ app.post('/api/auth/logout', (req, res) => {
   }
 });
 
-// 9. Complete Onboarding (Create profile for newly signed-in user)
-app.post('/api/auth/complete-onboarding', (req, res) => {
+// 9. Complete Onboarding (Create profile for newly signed-in user with required phone & 18+ age)
+app.post('/api/auth/complete-onboarding', async (req, res) => {
   try {
     const token = extractBearerToken(req);
-    const authInfo = token ? getUserBySessionToken(token) : null;
-    const { userId: bodyUserId, username, displayName, country, bio, gender, avatarUrl } = req.body || {};
+    const verifiedUid = token ? await verifyAuthToken(token) : null;
+    if (token && !verifiedUid) {
+      // Fall back to explicit check if token was provided
+      const sessionInfo = getUserBySessionToken(token);
+      if (!sessionInfo) {
+        // Ignore only if userId provided cleanly below
+      }
+    }
+    const {
+      userId: bodyUserId,
+      username,
+      displayName,
+      country,
+      bio,
+      gender,
+      avatarUrl,
+      phoneNumber,
+      countryDialCode,
+      age,
+      ageConfirmed,
+    } = req.body || {};
 
-    const targetUserId = authInfo?.user?.id || bodyUserId;
+    const targetUserId = verifiedUid || bodyUserId;
     if (!targetUserId) {
       return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    // Ensure Firebase Auth users have a synchronized SQLite user row
+    if (token && verifiedUid && !findUserById(verifiedUid)) {
+      const claims = await verifyFirebaseClaims(token);
+      if (claims) ensureFirebaseUserRowSynced(claims);
     }
 
     const cleanUsername = String(username || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
     if (cleanUsername.length < 3) {
       return res.status(400).json({ error: 'Username must be at least 3 characters.' });
+    }
+
+    const parsedAge = Number(age);
+    if (!Number.isFinite(parsedAge) || !Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+      return res.status(400).json({ error: 'Please enter a valid age.' });
+    }
+    if (parsedAge < 18) {
+      return res.status(400).json({ error: 'LiveConnect is only for people aged 18 and above' });
+    }
+    if (ageConfirmed !== true) {
+      return res.status(400).json({ error: 'Please confirm that you are 18 or older.' });
+    }
+
+    const e164Phone = normalizePhoneToE164(phoneNumber, countryDialCode || '+91');
+    if (!e164Phone) {
+      return res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+    }
+
+    const permanentPhoneBan = findPermanentBanByIdentifier({ phone: e164Phone });
+    if (permanentPhoneBan) {
+      return res.status(403).json({
+        error: 'This phone number is associated with a permanently disabled account.',
+        code: 'PERMANENT_BAN_BLOCK',
+      });
     }
 
     const blockedInUsername = findMatchedBannedWords(cleanUsername).filter((w) => w.action === 'block');
@@ -1740,15 +1797,25 @@ app.post('/api/auth/complete-onboarding', (req, res) => {
     }
 
     const userRow = findUserById(targetUserId);
+    const phoneHash = computePhoneHash(e164Phone);
+    const ipGeo = lookupIpGeo(req);
+
     const profile = upsertProfile({
       id: targetUserId,
       username: cleanUsername,
       display_name: (displayName || cleanUsername).trim(),
-      country: country || 'India',
+      country: country || ipGeo?.country || 'India',
       bio: bio || 'Hey there! I am using LiveConnect.',
       gender: gender || null,
       avatar_url: avatarUrl || null,
       email: userRow?.email || null,
+      phone_number: e164Phone,
+      phone_hash: phoneHash,
+      age: parsedAge,
+      city: ipGeo?.city || null,
+      region: ipGeo?.region || null,
+      location_source: ipGeo?.city || ipGeo?.region ? 'ip' : null,
+      use_my_location: 1,
       is_online: true,
     });
 
@@ -1779,15 +1846,20 @@ app.post('/api/auth/complete-onboarding', (req, res) => {
 });
 
 // 10. Update Profile
-app.post('/api/auth/update-profile', (req, res) => {
+app.post('/api/auth/update-profile', async (req, res) => {
   try {
     const token = extractBearerToken(req);
-    const authInfo = token ? getUserBySessionToken(token) : null;
+    const verifiedUid = token ? await verifyAuthToken(token) : null;
     const { userId: bodyUserId, updates } = req.body || {};
 
-    const targetUserId = authInfo?.user?.id || bodyUserId;
+    const targetUserId = verifiedUid || bodyUserId;
     if (!targetUserId) {
       return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    if (token && verifiedUid && !findUserById(verifiedUid)) {
+      const claims = await verifyFirebaseClaims(token);
+      if (claims) ensureFirebaseUserRowSynced(claims);
     }
 
     const existing = getProfileById(targetUserId);
@@ -1824,6 +1896,11 @@ app.post('/api/auth/update-profile', (req, res) => {
       bio: updates?.bio !== undefined ? updates.bio : existing?.bio,
       gender: updates?.gender !== undefined ? updates.gender : existing?.gender,
       country: updates?.country !== undefined ? updates.country : existing?.country,
+      is_private: updates?.is_private !== undefined ? Boolean(updates.is_private) : undefined,
+      find_friends_enabled:
+        updates?.find_friends_enabled !== undefined ? Boolean(updates.find_friends_enabled) : undefined,
+      use_my_location:
+        updates?.use_my_location !== undefined ? Boolean(updates.use_my_location) : undefined,
       cloudinary_public_id:
         updates?.cloudinary_public_id !== undefined
           ? updates.cloudinary_public_id
@@ -1838,6 +1915,335 @@ app.post('/api/auth/update-profile', (req, res) => {
     return res.json({ success: true, profile });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to update profile' });
+  }
+});
+
+// 10b. Self Profile Meta, Required Profile Gate & Privacy/Location Settings
+app.get('/api/profile/self', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+      | DbProfileRow
+      | undefined;
+
+    const hasPhoneNumber = Boolean(raw?.phone_number && String(raw.phone_number).trim().length >= 7);
+    const hasValidAge = Boolean(raw?.age !== null && raw?.age !== undefined && Number(raw.age) >= 18);
+    const profileCompleted = Boolean(raw && hasPhoneNumber && hasValidAge);
+
+    return res.json({
+      profile: formatProfile(raw),
+      selfMeta: {
+        hasProfileRow: Boolean(raw),
+        profileCompleted,
+        hasPhoneNumber,
+        maskedPhone: maskPhoneNumber(raw?.phone_number),
+        age: raw?.age ?? null,
+        isPrivate: Boolean(raw?.is_private),
+        findFriendsEnabled: raw ? Boolean(raw.find_friends_enabled ?? 1) : true,
+        useMyLocation: raw ? Boolean(raw.use_my_location ?? 1) : true,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load profile status' });
+  }
+});
+
+app.post('/api/profile/complete-required', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const userRow = (req as any).authUserRow as DbUserRow | undefined;
+    const {
+      phoneNumber,
+      countryDialCode,
+      age,
+      ageConfirmed,
+      displayName,
+      username,
+      avatarUrl,
+      gender,
+      country,
+    } = req.body || {};
+
+    const parsedAge = Number(age);
+    if (!Number.isFinite(parsedAge) || !Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+      return res.status(400).json({ error: 'Please enter a valid age.' });
+    }
+    if (parsedAge < 18) {
+      return res.status(400).json({ error: 'LiveConnect is only for people aged 18 and above' });
+    }
+    if (ageConfirmed !== true) {
+      return res.status(400).json({ error: 'Please confirm that you are 18 or older.' });
+    }
+
+    const e164Phone = normalizePhoneToE164(phoneNumber, countryDialCode || '+91');
+    if (!e164Phone) {
+      return res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+    }
+
+    const permanentPhoneBan = findPermanentBanByIdentifier({ phone: e164Phone });
+    if (permanentPhoneBan && permanentPhoneBan.user_id !== userId) {
+      return res.status(403).json({
+        error: 'This phone number is associated with a permanently disabled account.',
+        code: 'PERMANENT_BAN_BLOCK',
+      });
+    }
+
+    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+      | DbProfileRow
+      | undefined;
+    const ipGeo = !raw?.city && !raw?.region ? lookupIpGeo(req) : null;
+    const phoneHash = computePhoneHash(e164Phone);
+
+    const fallbackUsername =
+      raw?.username ||
+      (String(username || userRow?.email?.split('@')[0] || `user_${userId.slice(0, 8)}`)
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '') || `user_${userId.slice(0, 6)}`);
+
+    let safeUsername = fallbackUsername;
+    if (!raw) {
+      let suffix = 1;
+      while (getProfileByUsername(safeUsername)) {
+        safeUsername = `${fallbackUsername}_${suffix++}`;
+      }
+    }
+
+    const updated = upsertProfile({
+      id: userId,
+      username: safeUsername,
+      display_name: raw?.display_name || displayName || safeUsername,
+      avatar_url: raw?.avatar_url !== undefined ? raw.avatar_url : avatarUrl ?? null,
+      gender: raw?.gender ?? gender ?? null,
+      country: raw?.country || country || ipGeo?.country || 'India',
+      email: raw?.email ?? userRow?.email ?? null,
+      phone_number: e164Phone,
+      phone_hash: phoneHash,
+      age: parsedAge,
+      city: raw?.city ?? ipGeo?.city ?? null,
+      region: raw?.region ?? ipGeo?.region ?? null,
+      location_source: raw?.location_source ?? (ipGeo?.city || ipGeo?.region ? 'ip' : null),
+      use_my_location: raw?.use_my_location ?? 1,
+    });
+
+    serverProfilesStore.set(userId, updated);
+    if (updated.username) registeredUsernames.set(updated.username.toLowerCase(), userId);
+
+    return res.json({
+      success: true,
+      profile: updated,
+      selfMeta: {
+        hasProfileRow: true,
+        profileCompleted: true,
+        hasPhoneNumber: true,
+        maskedPhone: maskPhoneNumber(e164Phone),
+        age: parsedAge,
+        isPrivate: Boolean(updated.is_private),
+        findFriendsEnabled: raw ? Boolean(raw.find_friends_enabled ?? 1) : true,
+        useMyLocation: raw ? Boolean(raw.use_my_location ?? 1) : true,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to complete profile' });
+  }
+});
+
+app.post('/api/profile/settings', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+      | DbProfileRow
+      | undefined;
+    if (!raw) {
+      return res.status(404).json({ error: 'Profile not found' });
+    }
+
+    const { isPrivate, findFriendsEnabled, useMyLocation } = req.body || {};
+    const wasPrivate = Boolean(raw.is_private);
+    const nextPrivate = isPrivate !== undefined ? Boolean(isPrivate) : wasPrivate;
+    const nextFindFriends =
+      findFriendsEnabled !== undefined ? Boolean(findFriendsEnabled) : Boolean(raw.find_friends_enabled ?? 1);
+    const nextUseLocation =
+      useMyLocation !== undefined ? Boolean(useMyLocation) : Boolean(raw.use_my_location ?? 1);
+
+    const nowIso = new Date().toISOString();
+    const acceptedRequesters: Array<{ requesterId: string; isMutual: boolean; conversationId: string | null }> = [];
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(
+        `UPDATE profiles SET
+           is_private = ?,
+           find_friends_enabled = ?,
+           use_my_location = ?,
+           city = CASE WHEN ? = 0 THEN NULL ELSE city END,
+           region = CASE WHEN ? = 0 THEN NULL ELSE region END,
+           location_source = CASE WHEN ? = 0 THEN NULL ELSE location_source END,
+           updated_at = ?
+         WHERE id = ?`
+      ).run(
+        nextPrivate ? 1 : 0,
+        nextFindFriends ? 1 : 0,
+        nextUseLocation ? 1 : 0,
+        nextUseLocation ? 1 : 0,
+        nextUseLocation ? 1 : 0,
+        nextUseLocation ? 1 : 0,
+        nowIso,
+        userId
+      );
+
+      // Turning Private Account OFF auto-accepts all pending incoming follow requests
+      if (wasPrivate && !nextPrivate) {
+        const pendingRows = db
+          .prepare("SELECT requester_id FROM follow_requests WHERE target_id = ? AND status = 'pending'")
+          .all(userId) as Array<{ requester_id: string }>;
+
+        for (const r of pendingRows) {
+          const reqId = r.requester_id;
+          if (!reqId || reqId === userId || isBlocked(reqId, userId) || isTargetUserHidden(reqId)) {
+            continue;
+          }
+          db.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)').run(
+            reqId,
+            userId,
+            nowIso
+          );
+          const isMutualNow = isFollowing(userId, reqId);
+          let convId: string | null = null;
+          if (isMutualNow) {
+            convId = getDeterministicDirectConvId(userId, reqId);
+            db.prepare('DELETE FROM deleted_conversations WHERE conversation_id = ?').run(convId);
+            db.prepare('INSERT OR IGNORE INTO conversations (id, type, created_at, updated_at) VALUES (?, ?, ?, ?)').run(
+              convId,
+              'direct',
+              nowIso,
+              nowIso
+            );
+            db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(nowIso, convId);
+            db.prepare('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(
+              convId,
+              userId,
+              'member',
+              nowIso
+            );
+            db.prepare('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(
+              convId,
+              reqId,
+              'member',
+              nowIso
+            );
+          }
+          acceptedRequesters.push({ requesterId: reqId, isMutual: isMutualNow, conversationId: convId });
+        }
+
+        db.prepare('DELETE FROM follow_requests WHERE target_id = ?').run(userId);
+      }
+
+      db.exec('COMMIT');
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
+    }
+
+    const updatedProfile = getProfileById(userId);
+    if (updatedProfile) serverProfilesStore.set(userId, updatedProfile);
+
+    const selfName = updatedProfile?.display_name || updatedProfile?.username || 'Someone';
+    for (const acc of acceptedRequesters) {
+      addNotification(
+        acc.requesterId,
+        userId,
+        'follow_request_accepted',
+        'Follow Request Accepted',
+        `${selfName} accepted your follow request.`,
+        userId,
+        updatedProfile
+      );
+    }
+
+    return res.json({
+      success: true,
+      profile: updatedProfile,
+      isPrivate: nextPrivate,
+      findFriendsEnabled: nextFindFriends,
+      useMyLocation: nextUseLocation,
+      acceptedRequesters,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update profile settings' });
+  }
+});
+
+app.post('/api/location/ip-sync', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+      | DbProfileRow
+      | undefined;
+    if (!raw || Number(raw.use_my_location ?? 1) === 0) {
+      return res.json({ success: true, skipped: true });
+    }
+    if (raw.location_source === 'gps' && raw.city) {
+      return res.json({ success: true, skipped: true });
+    }
+
+    const ipGeo = lookupIpGeo(req);
+    if (!ipGeo) {
+      return res.json({ success: true, matched: false });
+    }
+
+    db.prepare(
+      `UPDATE profiles SET
+         city = COALESCE(?, city),
+         region = COALESCE(?, region),
+         country = COALESCE(NULLIF(country, ''), ?),
+         location_source = CASE WHEN location_source = 'gps' THEN 'gps' ELSE 'ip' END,
+         updated_at = ?
+       WHERE id = ?`
+    ).run(ipGeo.city, ipGeo.region, ipGeo.country, new Date().toISOString(), userId);
+
+    return res.json({ success: true, matched: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to sync approximate location' });
+  }
+});
+
+app.post('/api/location/gps', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const { lat, lng } = req.body || {};
+    const parsedLat = Number(lat);
+    const parsedLng = Number(lng);
+    if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) {
+      return res.status(400).json({ error: 'Valid coordinates are required' });
+    }
+
+    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+      | DbProfileRow
+      | undefined;
+    if (!raw) return res.status(404).json({ error: 'Profile not found' });
+    if (Number(raw.use_my_location ?? 1) === 0) {
+      return res.json({ success: true, skipped: true });
+    }
+
+    // Resolve nearest city strictly offline and immediately discard raw lat/lng
+    const nearest = lookupNearestCityOffline(parsedLat, parsedLng);
+    if (!nearest) {
+      return res.json({ success: true, matched: false });
+    }
+
+    db.prepare(
+      `UPDATE profiles SET
+         city = ?,
+         region = COALESCE(?, region),
+         country = COALESCE(NULLIF(country, ''), ?),
+         location_source = 'gps',
+         updated_at = ?
+       WHERE id = ?`
+    ).run(nearest.city, nearest.region, nearest.country, new Date().toISOString(), userId);
+
+    return res.json({ success: true, matched: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update city location' });
   }
 });
 
@@ -3327,6 +3733,30 @@ app.post('/api/relations/user-overview', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    const targetRaw = db
+      .prepare('SELECT is_private FROM profiles WHERE id = ? LIMIT 1')
+      .get(targetId) as { is_private?: number } | undefined;
+    const targetIsPrivate = Boolean(targetRaw?.is_private);
+    const viewerCanViewPrivate =
+      !targetIsPrivate ||
+      viewerId === targetId ||
+      viewerIsMod ||
+      (viewerId ? isFollowing(viewerId, targetId) : false);
+
+    if (!viewerCanViewPrivate) {
+      return res.json({
+        following: [],
+        followers: [],
+        followingCount: 0,
+        followersCount: 0,
+        followingProfiles: [],
+        followerProfiles: [],
+        blockedByMe: [],
+        blockedByThem: [],
+        isPrivateRestricted: true,
+      });
+    }
+
     const followingRows = db
       .prepare('SELECT following_id FROM follows WHERE follower_id = ?')
       .all(targetId) as { following_id: string }[];
@@ -3351,8 +3781,15 @@ app.post('/api/relations/user-overview', async (req, res) => {
     const blockedByMe = blockedByMeRows.map((r) => r.blocked_id);
     const blockedByThem = blockedByThemRows.map((r) => r.blocker_id);
 
-    const buildMini = (id: string) =>
-      getProfileCachedOrDb(id) || {
+    const buildMini = (id: string) => {
+      const pRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(id) as unknown as
+        | DbProfileRow
+        | undefined;
+      if (pRow) {
+        const canSeeMini = !pRow.is_private || viewerId === id || (viewerId ? isFollowing(viewerId, id) : false);
+        return formatProfile(pRow, { viewerCanSeeFull: canSeeMini });
+      }
+      return {
         id,
         username: `user_${id.slice(0, 5)}`,
         display_name: 'User',
@@ -3360,6 +3797,7 @@ app.post('/api/relations/user-overview', async (req, res) => {
         bio: null,
         is_online: false,
       };
+    };
 
     return res.json({
       following,
@@ -3370,6 +3808,7 @@ app.post('/api/relations/user-overview', async (req, res) => {
       followerProfiles: followers.map(buildMini),
       blockedByMe,
       blockedByThem,
+      isPrivateRestricted: false,
     });
   } catch {
     return res.status(500).json({ error: 'Failed to retrieve user overview' });
@@ -3475,12 +3914,24 @@ app.post('/api/relations/status', (req, res) => {
     const isFollowingThem = isFollowing(userId, targetUserId);
     const isFollowedByThem = isFollowing(targetUserId, userId);
     const isMutual = Boolean(isFollowingThem && isFollowedByThem);
-    const counts = getFollowCounts(targetUserId);
+    const isRequested = Boolean(
+      db
+        .prepare("SELECT 1 FROM follow_requests WHERE requester_id = ? AND target_id = ? AND status = 'pending' LIMIT 1")
+        .get(userId, targetUserId)
+    );
+    const targetRaw = db.prepare('SELECT is_private FROM profiles WHERE id = ? LIMIT 1').get(targetUserId) as
+      | { is_private?: number }
+      | undefined;
+    const isPrivate = Boolean(targetRaw?.is_private);
+    const canSeeCounts = !isPrivate || userId === targetUserId || isFollowingThem;
+    const counts = canSeeCounts ? getFollowCounts(targetUserId) : { followersCount: 0, followingCount: 0 };
 
     return res.json({
       isFollowing: isFollowingThem,
       isFollowedBy: isFollowedByThem,
       isMutual,
+      isRequested,
+      isPrivate,
       isBlockedByMe: false,
       isBlockedByThem: false,
       isBlocked: false,
@@ -3547,9 +3998,11 @@ app.post('/api/relations/sync', (req, res) => {
   }
 });
 
-app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUserId), (req, res) => {
+app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUserId), async (req, res) => {
   try {
-    const { userId, targetUserId, userMeta, targetMeta } = req.body || {};
+    const verifiedUid = await getOptionalAuthUserId(req);
+    const { userId: bodyUserId, targetUserId, userMeta, targetMeta } = req.body || {};
+    const userId = verifiedUid || bodyUserId;
     if (!userId || !targetUserId) {
       return res.status(400).json({ error: 'userId and targetUserId are required' });
     }
@@ -3567,9 +4020,52 @@ app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUse
     if (targetMeta) ensureProfileRecord(targetUserId, targetMeta);
 
     const nowIso = new Date().toISOString();
+    const targetRaw = db
+      .prepare('SELECT is_private FROM profiles WHERE id = ? LIMIT 1')
+      .get(targetUserId) as { is_private?: number } | undefined;
+    const targetIsPrivate = Boolean(targetRaw?.is_private);
+    const alreadyFollowing = isFollowing(userId, targetUserId);
+
+    // Server-side private account check: create follow request instead of direct follow
+    if (targetIsPrivate && !alreadyFollowing) {
+      db.prepare(
+        `INSERT INTO follow_requests (requester_id, target_id, status, created_at)
+         VALUES (?, ?, 'pending', ?)
+         ON CONFLICT(requester_id, target_id) DO UPDATE SET status = 'pending', created_at = excluded.created_at`
+      ).run(userId, targetUserId, nowIso);
+
+      const actorDisplayName = userMeta?.display_name || userMeta?.username || getProfileById(userId)?.display_name || 'Someone';
+      addNotification(
+        targetUserId,
+        userId,
+        'follow_request',
+        'Follow Request',
+        `${actorDisplayName} requested to follow you.`,
+        userId,
+        userMeta
+      );
+
+      const wasFollowedByTarget = isFollowing(targetUserId, userId);
+      const userCounts = getFollowCounts(userId);
+      return res.json({
+        success: true,
+        requested: true,
+        isFollowing: false,
+        isFollowedBy: wasFollowedByTarget,
+        isMutual: false,
+        targetUserId,
+        followersCount: 0,
+        followingCount: 0,
+        userId,
+        userFollowersCount: userCounts.followersCount,
+        userFollowingCount: userCounts.followingCount,
+      });
+    }
+
     db.prepare(
       'INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)'
     ).run(userId, targetUserId, nowIso);
+    db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(userId, targetUserId);
 
     const wasFollowedByTarget = isFollowing(targetUserId, userId);
     const isMutualNow = wasFollowedByTarget;
@@ -3621,6 +4117,7 @@ app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUse
 
     return res.json({
       success: true,
+      requested: false,
       isFollowing: true,
       isFollowedBy: wasFollowedByTarget,
       isMutual: isMutualNow,
@@ -3640,14 +4137,170 @@ app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUse
   }
 });
 
-app.post('/api/relations/unfollow', (req, res) => {
+// Cancel an outgoing pending follow request
+app.delete('/api/relations/follow-request/:targetId', requireAuth, (req, res) => {
   try {
-    const { userId, targetUserId } = req.body || {};
+    const userId = (req as any).authUserId as string;
+    const { targetId } = req.params;
+    if (!targetId) return res.status(400).json({ error: 'targetId is required' });
+
+    db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(userId, targetId);
+    return res.json({ success: true, targetId, isRequested: false });
+  } catch {
+    return res.status(500).json({ error: 'Failed to cancel follow request' });
+  }
+});
+
+// List incoming & outgoing follow requests for current user
+app.get('/api/relations/follow-requests', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const incomingRows = db
+      .prepare(
+        `SELECT fr.requester_id, fr.created_at,
+                p.username, p.display_name, p.avatar_url, p.is_verified, p.is_private, p.is_online,
+                u.status as user_status
+         FROM follow_requests fr
+         LEFT JOIN profiles p ON p.id = fr.requester_id
+         LEFT JOIN users u ON u.id = fr.requester_id
+         WHERE fr.target_id = ? AND fr.status = 'pending'
+         ORDER BY fr.created_at DESC
+         LIMIT 200`
+      )
+      .all(userId) as any[];
+
+    const incoming = incomingRows
+      .filter((r) => !isAccountHiddenStatus(r.user_status) && !isBlocked(userId, r.requester_id))
+      .map((r) => ({
+        requesterId: r.requester_id,
+        createdAt: r.created_at,
+        user: {
+          id: r.requester_id,
+          username: r.username || `user_${String(r.requester_id).slice(0, 6)}`,
+          display_name: r.display_name || r.username || 'User',
+          avatar_url: r.avatar_url || null,
+          is_verified: Boolean(r.is_verified),
+          is_private: Boolean(r.is_private),
+          is_online: Boolean(r.is_online),
+        },
+      }));
+
+    const outgoingRows = db
+      .prepare("SELECT target_id FROM follow_requests WHERE requester_id = ? AND status = 'pending'")
+      .all(userId) as Array<{ target_id: string }>;
+
+    return res.json({
+      incoming,
+      outgoingIds: outgoingRows.map((r) => r.target_id),
+    });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load follow requests' });
+  }
+});
+
+// Accept or reject an incoming follow request
+app.post('/api/relations/follow-requests/:requesterId/respond', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const { requesterId } = req.params;
+    const { action } = req.body || {};
+    if (!requesterId || (action !== 'accept' && action !== 'reject')) {
+      return res.status(400).json({ error: 'requesterId and valid action (accept/reject) are required' });
+    }
+
+    const reqRow = db
+      .prepare("SELECT * FROM follow_requests WHERE requester_id = ? AND target_id = ? AND status = 'pending' LIMIT 1")
+      .get(requesterId, userId);
+    if (!reqRow) {
+      return res.status(404).json({ error: 'Follow request not found' });
+    }
+
+    if (action === 'reject' || isBlocked(userId, requesterId) || isTargetUserHidden(requesterId)) {
+      db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, userId);
+      return res.json({ success: true, action: 'reject', requesterId });
+    }
+
+    const nowIso = new Date().toISOString();
+    let autoConvId: string | null = null;
+    let isMutualNow = false;
+
+    db.exec('BEGIN');
+    try {
+      db.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)').run(
+        requesterId,
+        userId,
+        nowIso
+      );
+      db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, userId);
+
+      isMutualNow = isFollowing(userId, requesterId);
+      if (isMutualNow) {
+        autoConvId = getDeterministicDirectConvId(userId, requesterId);
+        db.prepare('DELETE FROM deleted_conversations WHERE conversation_id = ?').run(autoConvId);
+        db.prepare('INSERT OR IGNORE INTO conversations (id, type, created_at, updated_at) VALUES (?, ?, ?, ?)').run(
+          autoConvId,
+          'direct',
+          nowIso,
+          nowIso
+        );
+        db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(nowIso, autoConvId);
+        db.prepare('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(
+          autoConvId,
+          userId,
+          'member',
+          nowIso
+        );
+        db.prepare('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(
+          autoConvId,
+          requesterId,
+          'member',
+          nowIso
+        );
+      }
+      db.exec('COMMIT');
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
+    }
+
+    const selfProfile = getProfileById(userId);
+    const selfName = selfProfile?.display_name || selfProfile?.username || 'Someone';
+    addNotification(
+      requesterId,
+      userId,
+      'follow_request_accepted',
+      'Follow Request Accepted',
+      `${selfName} accepted your follow request.`,
+      userId,
+      selfProfile
+    );
+
+    const counts = getFollowCounts(userId);
+    return res.json({
+      success: true,
+      action: 'accept',
+      requesterId,
+      isMutual: isMutualNow,
+      conversationId: autoConvId,
+      followersCount: counts.followersCount,
+      followingCount: counts.followingCount,
+    });
+  } catch {
+    return res.status(500).json({ error: 'Failed to respond to follow request' });
+  }
+});
+
+app.post('/api/relations/unfollow', async (req, res) => {
+  try {
+    const verifiedUid = await getOptionalAuthUserId(req);
+    const { userId: bodyUserId, targetUserId } = req.body || {};
+    const userId = verifiedUid || bodyUserId;
     if (!userId || !targetUserId) {
       return res.status(400).json({ error: 'userId and targetUserId are required' });
     }
 
     db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(userId, targetUserId);
+    db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(userId, targetUserId);
 
     const isFollowedByThem = isFollowing(targetUserId, userId);
     const targetCounts = getFollowCounts(targetUserId);
@@ -3696,9 +4349,12 @@ function handleBlockUser(req: express.Request, res: express.Response) {
         'INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)'
       ).run(authUserId, targetUserId, nowIso);
 
-      // Remove existing follows/connections in BOTH directions
+      // Remove existing follows and pending follow requests in BOTH directions
       db.prepare(
         'DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)'
+      ).run(authUserId, targetUserId, targetUserId, authUserId);
+      db.prepare(
+        'DELETE FROM follow_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
       ).run(authUserId, targetUserId, targetUserId, authUserId);
 
       db.exec('COMMIT');
@@ -4416,11 +5072,15 @@ app.post('/api/users/search', async (req, res) => {
       }
     }
 
-    // Exclude suspended/disabled/deactivated accounts AND blocked accounts from search & suggestions
+    // Exclude suspended/disabled/deactivated accounts AND blocked accounts; enforce private profile visibility
     const visibleUsers = rows
       .filter((r) => !isTargetUserHidden(r.id))
       .filter((r) => !viewerId || !isBlocked(viewerId, r.id))
-      .map(formatProfile)
+      .map((r) => {
+        const canSeeFull =
+          !r.is_private || (viewerId ? viewerId === r.id || isFollowing(viewerId, r.id) : false);
+        return formatProfile(r, { viewerCanSeeFull: canSeeFull });
+      })
       .filter(Boolean);
 
     return res.json({ users: visibleUsers });
@@ -4445,13 +5105,184 @@ app.get('/api/users/profile/:userId', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const profile = getProfileCachedOrDb(userId);
-    if (!profile) {
+    const rawRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+      | DbProfileRow
+      | undefined;
+    if (!rawRow) {
       return res.status(404).json({ error: 'User not found' });
     }
-    return res.json({ profile });
+
+    const viewerCanSeeFull =
+      viewerId === userId ||
+      viewerIsMod ||
+      !rawRow.is_private ||
+      (viewerId ? isFollowing(viewerId, userId) : false);
+
+    const profile = formatProfile(rawRow, { viewerCanSeeFull });
+    const isRequested = Boolean(
+      viewerId &&
+        viewerId !== userId &&
+        db
+          .prepare("SELECT 1 FROM follow_requests WHERE requester_id = ? AND target_id = ? AND status = 'pending' LIMIT 1")
+          .get(viewerId, userId)
+    );
+
+    return res.json({ profile, isRequested, isPrivateRestricted: !viewerCanSeeFull });
   } catch {
     return res.status(500).json({ error: 'Failed to fetch user profile' });
+  }
+});
+
+// ====================================================================
+// ADD FRIENDS ENDPOINTS (Suggestions, Dismissals, Private Contact Match)
+// ====================================================================
+app.get('/api/friends/suggestions', requireAuth, (req, res) => {
+  try {
+    const viewerId = (req as any).authUserId as string;
+    const limit = Number(req.query.limit || 24);
+    const offset = Number(req.query.offset || 0);
+    const result = buildFriendSuggestions({ viewerId, limit, offset });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load friend suggestions' });
+  }
+});
+
+app.post('/api/friends/suggestions/:targetId/dismiss', requireAuth, (req, res) => {
+  try {
+    const viewerId = (req as any).authUserId as string;
+    const { targetId } = req.params;
+    if (!targetId || targetId === viewerId) {
+      return res.status(400).json({ error: 'Valid targetId is required' });
+    }
+    db.prepare(
+      'INSERT OR IGNORE INTO dismissed_suggestions (user_id, target_id, created_at) VALUES (?, ?, ?)'
+    ).run(viewerId, targetId, new Date().toISOString());
+
+    return res.json({ success: true, targetId });
+  } catch {
+    return res.status(500).json({ error: 'Failed to dismiss suggestion' });
+  }
+});
+
+app.post('/api/friends/contacts/match', requireAuth, (req, res) => {
+  try {
+    const viewerId = (req as any).authUserId as string;
+    const { phones, defaultCountryDialCode = '+91' } = req.body || {};
+    if (!Array.isArray(phones)) {
+      return res.status(400).json({ error: 'phones array is required' });
+    }
+
+    // In-memory hashing only; never log phone numbers and never persist contact list or unmatched entries
+    const inputSlice = phones.slice(0, 1500);
+    const hashToInputIndices = new Map<string, number[]>();
+
+    for (let i = 0; i < inputSlice.length; i++) {
+      const item = inputSlice[i];
+      const raw = typeof item === 'string' ? item : item?.rawPhone;
+      const dial = typeof item === 'object' && item?.countryCode ? item.countryCode : defaultCountryDialCode;
+      const e164 = normalizePhoneToE164(raw, dial);
+      if (!e164) continue;
+      const h = computePhoneHash(e164);
+      const list = hashToInputIndices.get(h) || [];
+      list.push(i);
+      hashToInputIndices.set(h, list);
+    }
+
+    const hashes = Array.from(hashToInputIndices.keys());
+    if (hashes.length === 0) {
+      return res.json({ matches: [], matchedInputIndices: [] });
+    }
+
+    const matchedUsersMap = new Map<
+      string,
+      {
+        id: string;
+        username: string;
+        display_name: string;
+        avatar_url: string | null;
+        is_verified: boolean;
+        is_private: boolean;
+        is_online: boolean;
+        is_following: boolean;
+        is_requested: boolean;
+        inputIndices: number[];
+      }
+    >();
+    const matchedInputIndices = new Set<number>();
+
+    const outgoingSet = new Set(
+      (
+        db
+          .prepare("SELECT target_id FROM follow_requests WHERE requester_id = ? AND status = 'pending'")
+          .all(viewerId) as Array<{ target_id: string }>
+      ).map((r) => r.target_id)
+    );
+    const followingSet = new Set(
+      (
+        db
+          .prepare('SELECT following_id FROM follows WHERE follower_id = ?')
+          .all(viewerId) as Array<{ following_id: string }>
+      ).map((r) => r.following_id)
+    );
+
+    const CHUNK = 400;
+    for (let i = 0; i < hashes.length; i += CHUNK) {
+      const chunk = hashes.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT p.id, p.username, p.display_name, p.avatar_url, p.is_verified, p.is_private, p.is_online, p.phone_hash,
+                  u.status as user_status, u.is_verified as user_is_verified
+           FROM profiles p
+           LEFT JOIN users u ON u.id = p.id
+           WHERE p.phone_hash IN (${placeholders})
+             AND p.id != ?
+             AND COALESCE(u.status, 'active') NOT IN ('suspended', 'disabled', 'deactivated')`
+        )
+        .all(...chunk, viewerId) as Array<{
+          id: string;
+          username: string;
+          display_name: string;
+          avatar_url: string | null;
+          is_verified: number;
+          is_private: number;
+          is_online: number;
+          phone_hash: string;
+          user_is_verified?: number;
+        }>;
+
+      for (const r of rows) {
+        if (isBlocked(viewerId, r.id)) continue;
+        const indices = hashToInputIndices.get(r.phone_hash) || [];
+        indices.forEach((idx) => matchedInputIndices.add(idx));
+
+        const existing = matchedUsersMap.get(r.id);
+        if (existing) {
+          existing.inputIndices.push(...indices);
+        } else {
+          matchedUsersMap.set(r.id, {
+            id: r.id,
+            username: r.username,
+            display_name: r.display_name,
+            avatar_url: r.avatar_url || null,
+            is_verified: Boolean(r.user_is_verified || r.is_verified),
+            is_private: Boolean(r.is_private),
+            is_online: Boolean(r.is_online),
+            is_following: followingSet.has(r.id),
+            is_requested: outgoingSet.has(r.id),
+            inputIndices: [...indices],
+          });
+        }
+      }
+    }
+
+    return res.json({
+      matches: Array.from(matchedUsersMap.values()),
+      matchedInputIndices: Array.from(matchedInputIndices),
+    });
+  } catch {
+    return res.status(500).json({ error: 'Failed to match contacts' });
   }
 });
 

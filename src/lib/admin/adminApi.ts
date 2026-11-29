@@ -237,6 +237,15 @@ export const adminApi = {
 
   getUserDetail: (userId: string) => adminFetch<any>(`/users/${encodeURIComponent(userId)}`),
 
+  revealUserPhone: (userId: string) =>
+    adminFetch<{ success: boolean; phoneNumber: string | null }>(
+      `/users/${encodeURIComponent(userId)}/reveal-phone`,
+      {
+        method: 'POST',
+        body: '{}',
+      }
+    ),
+
   forceLogoutUser: (userId: string, reason?: string) =>
     adminFetch<{ success: boolean }>(`/users/${encodeURIComponent(userId)}/force-logout`, {
       method: 'POST',
