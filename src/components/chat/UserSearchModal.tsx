@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Search, X, MessageSquare, AtSign, User, Phone, Video } from 'lucide-react';
 import { Profile } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
+import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
 interface UserSearchModalProps {
@@ -178,9 +179,12 @@ export const UserSearchModal: React.FC<UserSearchModalProps> = ({
                       </div>
 
                       <div className="min-w-0">
-                        <h4 className="font-bold text-sm text-neutral-900 dark:text-neutral-100 truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
-                          {u.display_name}
-                        </h4>
+                        <div className="flex items-center gap-1 min-w-0">
+                          <h4 className="font-bold text-sm text-neutral-900 dark:text-neutral-100 truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                            {u.display_name}
+                          </h4>
+                          {u.is_verified && <VerifiedBadge size="xs" />}
+                        </div>
                         <p className="text-xs text-neutral-500 dark:text-neutral-400 font-mono truncate">
                           @{u.username}
                         </p>

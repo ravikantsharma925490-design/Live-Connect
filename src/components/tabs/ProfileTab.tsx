@@ -28,6 +28,8 @@ import { NotificationsModal } from '../settings/NotificationsModal';
 import { BlockedUsersModal } from '../settings/BlockedUsersModal';
 import { FollowsListModal } from '../profile/FollowsListModal';
 import { FollowStatus } from '../profile/FollowButton';
+import { getAuthHeaders } from '@/src/lib/authHeader';
+import { VerificationRequestStatus } from '@/src/types';
 
 interface ProfileTabProps {
   currentUser: Profile | null;
@@ -36,6 +38,7 @@ interface ProfileTabProps {
   onEditProfile: () => void;
   onOpenSettingsModal: () => void;
   onOpenAccountStatus?: () => void;
+  onOpenRequestVerification?: () => void;
   onOpenNotifications?: () => void;
   unreadNotificationsCount?: number;
   onSignOut: () => void;
@@ -56,6 +59,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onEditProfile,
   onOpenSettingsModal,
   onOpenAccountStatus,
+  onOpenRequestVerification,
   onOpenNotifications,
   unreadNotificationsCount = 0,
   onSignOut,
@@ -71,6 +75,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
   const [isDarkMode, setIsDarkMode] = useState<boolean>(true);
+  const [verifStatus, setVerifStatus] = useState<VerificationRequestStatus | null>(null);
 
   // Modal open states
   const [isNotifModalOpen, setIsNotifModalOpen] = useState(false);
@@ -103,6 +108,32 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
     const isDark = document.documentElement.classList.contains('dark');
     setIsDarkMode(isDark);
   }, []);
+
+  useEffect(() => {
+    if (!currentUser?.id || currentUser.is_verified) {
+      setVerifStatus(null);
+      return;
+    }
+    let cancelled = false;
+    const loadVerif = async () => {
+      try {
+        const headers = await getAuthHeaders();
+        if (!headers.Authorization) return;
+        const res = await fetch('/api/verification-request/status', { headers });
+        const json = await res.json().catch(() => null);
+        if (!cancelled && res.ok) {
+          setVerifStatus(json?.latestRequest?.status || null);
+        }
+      } catch {}
+    };
+    void loadVerif();
+    const onUpdated = () => void loadVerif();
+    window.addEventListener('liveconnect_verification_updated', onUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('liveconnect_verification_updated', onUpdated);
+    };
+  }, [currentUser?.id, currentUser?.is_verified]);
 
   const handleOpenHelpCenter = (view: 'default' | 'privacy' | 'terms' = 'default') => {
     setInitialShowPrivacy(view === 'privacy');
@@ -410,6 +441,41 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                     <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-[#0095F6] transition-colors">
                       {t('title.accountStatus', 'Account Status & Strikes')}
                     </h5>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 rtl:rotate-180 transition-transform" />
+              </button>
+            )}
+
+            {/* 4b2. Request Verification (Hidden when already verified) */}
+            {!currentUser.is_verified && onOpenRequestVerification && (
+              <button
+                onClick={onOpenRequestVerification}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/50 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5">
+                  <div className="p-2.5 rounded-2xl bg-[#0095F6]/10 flex items-center justify-center">
+                    <VerifiedBadge size="md" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-[#0095F6] transition-colors">
+                        Request Verification
+                      </h5>
+                      {verifStatus === 'pending' && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30">
+                          Pending
+                        </span>
+                      )}
+                      {verifStatus === 'rejected' && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                          Rejected
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-neutral-500">
+                      Apply for the blue verified badge on your account
+                    </p>
                   </div>
                 </div>
                 <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 rtl:rotate-180 transition-transform" />

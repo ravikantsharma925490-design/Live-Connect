@@ -363,7 +363,8 @@ service cloud.firestore {
                'family_invite', 'family_message', 'family_mention',
                'family_join_request', 'family_join_approved', 'family_join_rejected',
                'family_message_report', 'family_deleted',
-               'announcement', 'official_chat', 'support_reply'
+               'announcement', 'official_chat', 'support_reply',
+               'verification_approved', 'verification_rejected'
              ] &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
              data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
@@ -515,6 +516,27 @@ service cloud.firestore {
              data.deletedAt is timestamp;
     }
 
+    function isValidVerificationRequest(data, requestId) {
+      return data.keys().hasAll(['id', 'userId', 'fullName', 'reason', 'status', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly([
+               'id', 'userId', 'fullName', 'reason', 'link',
+               'status', 'rejectionReason', 'reviewedBy', 'reviewedAt',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.id == requestId && isValidId(data.id) &&
+             isValidId(data.userId) &&
+             data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100 &&
+             data.reason is string && data.reason.size() >= 10 && data.reason.size() <= 600 &&
+             (!('link' in data) || data.link == null ||
+              (data.link is string && data.link.size() <= 500 && data.link.matches('^https?://[^\\s]+$'))) &&
+             data.status in ['pending', 'approved', 'rejected'] &&
+             isOptionalString(data, 'rejectionReason', 500) &&
+             isOptionalString(data, 'reviewedBy', 128) &&
+             (!('reviewedAt' in data) || data.reviewedAt == null || data.reviewedAt is timestamp) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
     // ====================================================================
     // COLLECTION RULES
     // ====================================================================
@@ -556,7 +578,7 @@ service cloud.firestore {
                         incoming().id == existing().id &&
                         incoming().createdAt == existing().createdAt &&
                         incoming().updatedAt == request.time &&
-                        incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'updatedAt'])) ||
+                        incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'isVerified', 'updatedAt'])) ||
                        (isSuperAdmin() &&
                         incoming().id == existing().id &&
                         incoming().createdAt == existing().createdAt &&
@@ -597,7 +619,7 @@ service cloud.firestore {
                           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phoneNumber', 'restoredNoticePending', 'lastActiveAt', 'updatedAt'])) ||
                          (isAdmin() &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
-                            'role', 'status', 'strikeCount', 'banReason', 'ruleBroken',
+                            'role', 'isVerified', 'status', 'strikeCount', 'banReason', 'ruleBroken',
                             'banUntil', 'restrictedUntil', 'scheduledDeletionAt',
                             'restoredNoticePending', 'bannedUntil', 'updatedAt'
                           ])) ||
@@ -1312,6 +1334,35 @@ service cloud.firestore {
                        isOwner(existing().userId) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['acknowledged']);
       allow delete: if isSuperAdmin() && isValidId(warningId);
+    }
+
+    match /verification_requests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) &&
+                    (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() &&
+                     (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() && isValidId(requestId) &&
+                       isValidVerificationRequest(incoming(), requestId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'pending' &&
+                       !('rejectionReason' in incoming()) &&
+                       !('reviewedBy' in incoming()) &&
+                       !('reviewedAt' in incoming()) &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(requestId) &&
+                       isValidVerificationRequest(incoming(), requestId) &&
+                       existing().status == 'pending' &&
+                       incoming().id == existing().id &&
+                       incoming().userId == existing().userId &&
+                       incoming().fullName == existing().fullName &&
+                       incoming().reason == existing().reason &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'status', 'rejectionReason', 'reviewedBy', 'reviewedAt', 'updatedAt'
+                       ]);
+      allow delete: if isSuperAdmin() && isValidId(requestId);
     }
   }
 }

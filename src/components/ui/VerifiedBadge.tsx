@@ -1,5 +1,4 @@
 import React from 'react';
-import { BadgeCheck } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 
 interface VerifiedBadgeProps {
@@ -15,7 +14,7 @@ export const VerifiedBadge: React.FC<VerifiedBadgeProps> = ({
     size === 'xs'
       ? 'w-3.5 h-3.5'
       : size === 'md'
-        ? 'w-4.5 h-4.5'
+        ? 'w-[18px] h-[18px]'
         : 'w-4 h-4';
 
   return (
@@ -23,11 +22,26 @@ export const VerifiedBadge: React.FC<VerifiedBadgeProps> = ({
       title="Verified account"
       aria-label="Verified account"
       className={cn(
-        'inline-flex items-center justify-center shrink-0 text-sky-500 dark:text-sky-400',
+        'inline-flex items-center justify-center shrink-0 align-middle',
         className
       )}
     >
-      <BadgeCheck className={cn(sizeClass, 'fill-sky-500/15 stroke-[2.25]')} />
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        className={sizeClass}
+        aria-hidden="true"
+      >
+        <circle cx="12" cy="12" r="10.5" fill="#0095F6" />
+        <path
+          d="M8.5 12.4L10.8 14.7L15.7 9.6"
+          stroke="#FFFFFF"
+          strokeWidth="2.35"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
     </span>
   );
 };

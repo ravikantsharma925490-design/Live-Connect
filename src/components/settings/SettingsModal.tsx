@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { Profile } from '@/src/types';
+import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { deleteFirebaseAccountDataFs } from '@/src/lib/firebase/services';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -29,6 +30,7 @@ interface SettingsModalProps {
   blockedCount?: number;
   onOpenBlockedUsers?: () => void;
   onOpenAccountStatus?: () => void;
+  onOpenRequestVerification?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -39,6 +41,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   blockedCount = 0,
   onOpenBlockedUsers,
   onOpenAccountStatus,
+  onOpenRequestVerification,
 }) => {
   const { t } = useLanguage();
   // User-controlled explicit toggle states (default OFF until user turns them ON)
@@ -461,6 +464,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 truncate">
                       {t('desc.blockedUsersSub')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 rtl:rotate-180" />
+              </button>
+            </div>
+          )}
+
+          {/* Request Verification (Hidden when already verified) */}
+          {!currentUser?.is_verified && onOpenRequestVerification && (
+            <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800">
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenRequestVerification();
+                }}
+                className="w-full p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0 text-start">
+                  <div className="p-2.5 rounded-2xl shrink-0 bg-[#0095F6]/10 flex items-center justify-center">
+                    <VerifiedBadge size="md" />
+                  </div>
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                      Request Verification
+                    </h4>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 truncate">
+                      Apply for the blue verified badge on your profile
                     </p>
                   </div>
                 </div>

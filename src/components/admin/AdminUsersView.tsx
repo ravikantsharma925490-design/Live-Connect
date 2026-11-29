@@ -238,9 +238,9 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) =
           onChange={(e) => setVerifiedFilter(e.target.value)}
           className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200"
         >
-          <option value="all">All Verification</option>
-          <option value="verified">Verified Only</option>
-          <option value="unverified">Unverified Only</option>
+          <option value="all">All Users</option>
+          <option value="verified">Verified</option>
+          <option value="unverified">Unverified</option>
         </select>
       </div>
 
@@ -373,7 +373,9 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) =
                           <h4 className="text-base font-bold text-slate-900 dark:text-slate-100 truncate">
                             {detail.profile?.display_name || 'User'}
                           </h4>
-                          {detail.user?.isVerified && <VerifiedBadge size="sm" />}
+                          {Boolean(detail.user?.isVerified || detail.profile?.is_verified) && (
+                            <VerifiedBadge size="sm" />
+                          )}
                           <span
                             className={cn(
                               'px-2 py-0.5 rounded-md text-[10px] font-bold uppercase',
@@ -422,27 +424,32 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions }) =
 
                   {/* Action Buttons */}
                   <div className="flex flex-wrap gap-2">
+                    {(permissions.verificationRequests || permissions.usersManage) && (
+                      <button
+                        type="button"
+                        disabled={Boolean(busy)}
+                        onClick={handleToggleVerified}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <BadgeCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {detail.user?.isVerified || detail.profile?.is_verified
+                            ? 'Remove blue badge'
+                            : 'Give blue badge'}
+                        </span>
+                      </button>
+                    )}
+
                     {permissions.usersManage && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={Boolean(busy)}
-                          onClick={handleToggleVerified}
-                          className="px-3 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <BadgeCheck className="w-3.5 h-3.5" />
-                          <span>{detail.user?.isVerified ? 'Remove Verified' : 'Give Verified'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={Boolean(busy)}
-                          onClick={handleForceLogout}
-                          className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <LogOut className="w-3.5 h-3.5" />
-                          <span>Force Logout</span>
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        disabled={Boolean(busy)}
+                        onClick={handleForceLogout}
+                        className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Force Logout</span>
+                      </button>
                     )}
 
                     {(permissions.reports || permissions.usersManage) && (

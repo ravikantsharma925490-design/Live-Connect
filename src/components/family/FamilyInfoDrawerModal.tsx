@@ -31,6 +31,7 @@ import {
   Flag,
 } from 'lucide-react';
 import { DocumentSnapshot } from 'firebase/firestore';
+import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import {
   Conversation,
   Family,
@@ -1455,6 +1456,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
                                 {m.displayName}
                                 {isSelfMember ? ' (You)' : ''}
                               </span>
+                              {m.isVerified && <VerifiedBadge size="xs" />}
                               {m.role === 'owner' && (
                                 <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
                                   <Crown className="w-2.5 h-2.5" /> Owner

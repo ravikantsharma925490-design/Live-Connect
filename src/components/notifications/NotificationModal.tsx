@@ -15,7 +15,9 @@ import {
   Megaphone,
   LifeBuoy,
   BadgeCheck,
+  XCircle,
 } from 'lucide-react';
+import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { AppNotification, Profile } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -78,6 +80,10 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
         return <BadgeCheck className="w-4 h-4 text-sky-500" />;
       case 'support_reply':
         return <LifeBuoy className="w-4 h-4 text-emerald-500" />;
+      case 'verification_approved':
+        return <VerifiedBadge size="xs" />;
+      case 'verification_rejected':
+        return <XCircle className="w-4 h-4 text-rose-500" />;
       default:
         return <Bell className="w-4 h-4 text-neutral-400" />;
     }
@@ -178,7 +184,9 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                 >
                   {/* Actor Avatar or Icon */}
                   <div className="relative shrink-0">
-                    {notif.type === 'official_chat' ? (
+                    {notif.type === 'official_chat' ||
+                    notif.type === 'verification_approved' ||
+                    notif.type === 'verification_rejected' ? (
                       <img
                         src="/icon.svg"
                         alt="LiveConnect"

@@ -22,6 +22,7 @@ import {
   Loader2,
   ShieldCheck,
   AlertCircle,
+  CheckCircle2,
 } from 'lucide-react';
 import { auth, googleProvider } from '@/src/lib/firebase/client';
 import {
@@ -39,6 +40,7 @@ import { AdminAppealsView } from './AdminAppealsView';
 import { AdminTicketsView } from './AdminTicketsView';
 import { AdminGovernanceView } from './AdminGovernanceView';
 import { AdminOfficialChatView } from './AdminOfficialChatView';
+import { AdminVerificationRequestsView } from './AdminVerificationRequestsView';
 import { cn } from '@/src/lib/utils';
 
 type AdminTab =
@@ -48,6 +50,7 @@ type AdminTab =
   | 'families'
   | 'appeals'
   | 'tickets'
+  | 'verification_requests'
   | 'official_chat'
   | 'banned_words'
   | 'roles'
@@ -68,6 +71,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'families', label: 'Families', icon: Home, roles: ['super_admin'] },
   { id: 'appeals', label: 'Ban Appeals', icon: Scale, roles: ['super_admin', 'moderator'] },
   { id: 'tickets', label: 'Support Tickets', icon: LifeBuoy, roles: ['super_admin', 'support'] },
+  { id: 'verification_requests', label: 'Verification Requests', icon: CheckCircle2, roles: ['super_admin', 'moderator'] },
   { id: 'official_chat', label: 'Official Chat', icon: BadgeCheck, roles: ['super_admin', 'moderator'] },
   { id: 'banned_words', label: 'Banned Words', icon: ShieldBan, roles: ['super_admin'] },
   { id: 'roles', label: 'Admin Roles', icon: UserCog, roles: ['super_admin'] },
@@ -826,6 +830,7 @@ export const AdminRoot: React.FC = () => {
           {resolvedTab === 'families' && <AdminFamiliesView />}
           {resolvedTab === 'appeals' && <AdminAppealsView />}
           {resolvedTab === 'tickets' && <AdminTicketsView />}
+          {resolvedTab === 'verification_requests' && <AdminVerificationRequestsView />}
           {resolvedTab === 'official_chat' && (
             <AdminOfficialChatView
               isSuperAdmin={authState.adminRole === 'super_admin'}

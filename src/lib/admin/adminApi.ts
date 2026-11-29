@@ -1,6 +1,6 @@
 import { reauthenticateWithPopup, signInWithPopup } from 'firebase/auth';
 import { auth, googleProvider } from '@/src/lib/firebase/client';
-import type { OfficialMessage } from '@/src/types';
+import type { OfficialMessage, VerificationRequestRecord } from '@/src/types';
 
 export type AdminRole = 'super_admin' | 'moderator' | 'support';
 
@@ -18,6 +18,7 @@ export interface AdminPermissions {
   bannedWords: boolean;
   roles: boolean;
   tickets: boolean;
+  verificationRequests: boolean;
 }
 
 export interface AdminAuthState {
@@ -464,4 +465,21 @@ export const adminApi = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
+
+  getVerificationRequests: (status: 'pending' | 'approved' | 'rejected' | 'all' = 'pending') =>
+    adminFetch<{ requests: VerificationRequestRecord[] }>(
+      `/verification-requests?status=${encodeURIComponent(status)}`
+    ),
+
+  approveVerificationRequest: (requestId: string) =>
+    adminFetch<{ success: boolean; status: string; userId: string }>(
+      `/verification-requests/${encodeURIComponent(requestId)}/approve`,
+      { method: 'POST', body: '{}' }
+    ),
+
+  rejectVerificationRequest: (requestId: string, reason?: string) =>
+    adminFetch<{ success: boolean; status: string; rejectionReason: string | null }>(
+      `/verification-requests/${encodeURIComponent(requestId)}/reject`,
+      { method: 'POST', body: JSON.stringify({ reason }) }
+    ),
 };

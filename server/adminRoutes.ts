@@ -49,6 +49,7 @@ export interface AdminRouterDeps {
   verifyFirebaseClaims: (token: string) => Promise<FirebaseJwtClaims | null>;
   onStatusUpdated: (userId: string, status: AccountStatus) => void;
   invalidateTokenCachesForUser: (userId: string) => void;
+  refreshProfileCache?: (userId: string) => void;
 }
 
 const ADMIN_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
@@ -81,6 +82,7 @@ function getPermissionsForRole(role: AdminPanelRole) {
       bannedWords: true,
       roles: true,
       tickets: true,
+      verificationRequests: true,
     };
   }
   if (role === 'moderator') {
@@ -98,6 +100,7 @@ function getPermissionsForRole(role: AdminPanelRole) {
       bannedWords: false,
       roles: false,
       tickets: false,
+      verificationRequests: true,
     };
   }
   if (role === 'support') {
@@ -115,6 +118,7 @@ function getPermissionsForRole(role: AdminPanelRole) {
       bannedWords: false,
       roles: false,
       tickets: true,
+      verificationRequests: false,
     };
   }
   return {
@@ -131,6 +135,7 @@ function getPermissionsForRole(role: AdminPanelRole) {
     bannedWords: false,
     roles: false,
     tickets: false,
+    verificationRequests: false,
   };
 }
 
@@ -237,13 +242,14 @@ function validateAndTouchAdminSession(token: string, expectedUserId: string) {
 async function syncFirestoreSnapshotIfAvailable(idToken: string | null) {
   if (!idToken || idToken.split('.').length !== 3) return;
   try {
-    const [fsProfiles, fsFamilies, fsUserReports, fsProblemReports, fsAppeals, fsCalls] = await Promise.all([
+    const [fsProfiles, fsFamilies, fsUserReports, fsProblemReports, fsAppeals, fsCalls, fsVerifRequests] = await Promise.all([
       fsRestListCollection(idToken, 'public_profiles', 250),
       fsRestListCollection(idToken, 'families', 250),
       fsRestListCollection(idToken, 'user_reports', 200),
       fsRestListCollection(idToken, 'problem_reports', 200),
       fsRestListCollection(idToken, 'appeals', 200),
       fsRestListCollection(idToken, 'calls', 200),
+      fsRestListCollection(idToken, 'verification_requests', 250),
     ]);
 
     const nowIso = new Date().toISOString();
@@ -294,6 +300,8 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null) {
           createdAt,
           updatedAt
         );
+      } else if (d.isVerified !== undefined && !existingProf.is_verified && d.isVerified) {
+        db.prepare('UPDATE profiles SET is_verified = 1 WHERE id = ?').run(uid);
       }
     }
 
@@ -430,6 +438,29 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null) {
         typeof d.createdAt === 'string' ? d.createdAt : nowIso,
         typeof d.answeredAt === 'string' ? d.answeredAt : null,
         typeof d.endedAt === 'string' ? d.endedAt : null,
+        typeof d.createdAt === 'string' ? d.createdAt : nowIso,
+        typeof d.updatedAt === 'string' ? d.updatedAt : nowIso
+      );
+    }
+
+    for (const vr of fsVerifRequests) {
+      const d = vr.data;
+      const vrid = String(d.id || vr.id);
+      if (!vrid || !d.userId) continue;
+      db.prepare(`
+        INSERT OR IGNORE INTO verification_requests (
+          id, user_id, full_name, reason, link, status, rejection_reason, reviewed_by, reviewed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        vrid,
+        String(d.userId),
+        String(d.fullName || ''),
+        String(d.reason || ''),
+        d.link || null,
+        String(d.status || 'pending'),
+        d.rejectionReason || null,
+        d.reviewedBy || null,
+        typeof d.reviewedAt === 'string' ? d.reviewedAt : null,
         typeof d.createdAt === 'string' ? d.createdAt : nowIso,
         typeof d.updatedAt === 'string' ? d.updatedAt : nowIso
       );
@@ -958,16 +989,32 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
             String(r.id || '').toLowerCase().includes(q)
           );
         })
-        .map((r) => ({
-          ...r,
-          admin_role: resolveEffectiveAdminRole(r),
-          is_verified: Boolean(r.is_verified),
-          strike_count: Number(r.strike_count || 0),
-          warnings_count: Number(r.warnings_count || 0),
-          families_count: Number(r.families_count || 0),
-          rule_label: formatRuleLabel(r.rule_broken),
-          is_online: Boolean(r.is_online) && !isAccountHiddenStatus(r.status),
-        }));
+        .map((r) => {
+          const effectiveRole = resolveEffectiveAdminRole(r);
+          const verified = Boolean(r.is_verified);
+          const warningsCount = Number(r.warnings_count || 0);
+          const familiesCount = Number(r.families_count || 0);
+          const lastActiveAt = r.last_active_at || r.last_seen || r.updated_at;
+          return {
+            ...r,
+            admin_role: effectiveRole,
+            adminRole: effectiveRole,
+            is_verified: verified,
+            isVerified: verified,
+            displayName: r.display_name || r.username || 'User',
+            avatarUrl: r.avatar_url || null,
+            strike_count: Number(r.strike_count || 0),
+            strikeCount: Number(r.strike_count || 0),
+            warnings_count: warningsCount,
+            warningsCount,
+            families_count: familiesCount,
+            familiesCount,
+            rule_label: formatRuleLabel(r.rule_broken),
+            is_online: Boolean(r.is_online) && !isAccountHiddenStatus(r.status),
+            createdAt: r.created_at,
+            lastActiveAt,
+          };
+        });
 
       return res.json({ users: filtered });
     } catch (err: any) {
@@ -1014,13 +1061,24 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
         .all(userId) as any[];
 
+      const effectiveRole = resolveEffectiveAdminRole(userRow);
+      const isVerified = Boolean(userRow.is_verified || profile?.is_verified);
+      const lastActiveAt = userRow.last_active_at || profile?.last_seen || userRow.updated_at;
+
       return res.json({
         user: {
           ...userRow,
           pin_hash: undefined,
-          admin_role: resolveEffectiveAdminRole(userRow),
-          is_verified: Boolean(userRow.is_verified),
-          last_active_at: userRow.last_active_at || profile?.last_seen || userRow.updated_at,
+          admin_role: effectiveRole,
+          adminRole: effectiveRole,
+          is_verified: isVerified,
+          isVerified,
+          displayName: profile?.display_name || profile?.username || userRow.email,
+          avatarUrl: profile?.avatar_url || null,
+          strikeCount: Number(userRow.strike_count || 0),
+          last_active_at: lastActiveAt,
+          lastActiveAt,
+          createdAt: userRow.created_at,
         },
         profile,
         bans: bans.map((b) => ({
@@ -1029,9 +1087,21 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           is_active: Boolean(b.is_active),
           rule_label: formatRuleLabel(b.rule_broken),
         })),
-        warnings,
+        warnings: warnings.map((w) => ({
+          ...w,
+          strikeNumber: w.strike_number,
+          ruleBroken: w.rule_broken,
+          createdAt: w.created_at,
+        })),
         warningsCount: warnings.length,
-        familiesJoined,
+        familiesJoined: familiesJoined.map((f) => ({
+          ...f,
+          familyId: f.id,
+          familyName: f.name,
+          photoUrl: f.photo_url,
+          memberCount: Number(f.member_count || 0),
+          joinedAt: f.joined_at,
+        })),
         appeals,
         reports,
         tickets,
@@ -1082,8 +1152,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
     }
   });
 
-  // Grant / Remove Verified Badge (Super Admin only)
-  router.post('/users/:userId/verify', requireRoles('super_admin'), async (req, res) => {
+  // Grant / Remove Verified Badge (Super Admin & Moderator)
+  router.post('/users/:userId/verify', requireRoles('super_admin', 'moderator'), async (req, res) => {
     try {
       const adminId = (req as any).adminUserId as string;
       const idToken = (req as any).firebaseIdToken as string | null;
@@ -1101,19 +1171,28 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         nowIso,
         userId
       );
+      deps.refreshProfileCache?.(userId);
 
-      await fsRestSetOrPatchDoc(
-        idToken,
-        `public_profiles/${userId}`,
-        { isVerified: nextVerified, updatedAt: nowIso },
-        { updateMask: ['isVerified', 'updatedAt'] }
-      );
+      await Promise.all([
+        fsRestSetOrPatchDoc(
+          idToken,
+          `public_profiles/${userId}`,
+          { isVerified: nextVerified },
+          { updateMask: ['isVerified'], serverTimestampKeys: ['updatedAt'] }
+        ),
+        fsRestSetOrPatchDoc(
+          idToken,
+          `users/${userId}/private/info`,
+          { isVerified: nextVerified },
+          { updateMask: ['isVerified'], serverTimestampKeys: ['updatedAt'] }
+        ),
+      ]);
 
       writeAuditLog({
         adminId,
         targetUserId: userId,
         action: nextVerified ? 'grant_verified_badge' : 'revoke_verified_badge',
-        reason: nextVerified ? 'Granted verified badge' : 'Removed verified badge',
+        reason: nextVerified ? 'Granted blue verified badge' : 'Removed blue verified badge',
       });
 
       return res.json({ success: true, isVerified: nextVerified });
@@ -2774,6 +2853,259 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       return res.json({ success: true, status });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to update ticket status' });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // FEATURE: VERIFICATION REQUESTS (Super Admin & Moderator)
+  // ------------------------------------------------------------------
+  async function pushVerificationNotification(params: {
+    userId: string;
+    type: 'verification_approved' | 'verification_rejected';
+    title: string;
+    message: string;
+    requestId: string;
+    idToken: string | null;
+  }) {
+    const notifId = generateId();
+    const nowIso = new Date().toISOString();
+    const actorPayload = {
+      id: 'official_liveconnect',
+      username: 'liveconnect',
+      display_name: 'LiveConnect',
+      avatar_url: '/icon.svg',
+      is_verified: true,
+    };
+
+    try {
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at)
+        VALUES (?, ?, 'official_liveconnect', ?, ?, ?, ?, ?, 0, ?)
+      `).run(
+        notifId,
+        params.userId,
+        params.type,
+        params.title,
+        params.message,
+        params.requestId,
+        JSON.stringify(actorPayload),
+        nowIso
+      );
+    } catch {}
+
+    await fsRestSetOrPatchDoc(
+      params.idToken,
+      `users/${params.userId}/notifications/${notifId}`,
+      {
+        id: notifId,
+        userId: params.userId,
+        actorId: 'official_liveconnect',
+        actorDisplayName: 'LiveConnect',
+        actorUsername: 'liveconnect',
+        actorAvatarUrl: '/icon.svg',
+        type: params.type,
+        title: params.title,
+        message: params.message,
+        referenceId: params.requestId,
+        isRead: false,
+      },
+      { serverTimestampKeys: ['createdAt'] }
+    ).catch(() => false);
+  }
+
+  router.get('/verification-requests', requireRoles('super_admin', 'moderator'), async (req, res) => {
+    try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      await syncFirestoreSnapshotIfAvailable(idToken);
+
+      const statusFilter = String(req.query.status || 'pending').trim().toLowerCase();
+      const whereClause =
+        statusFilter !== 'all' && ['pending', 'approved', 'rejected'].includes(statusFilter)
+          ? 'WHERE vr.status = ?'
+          : '';
+      const params = whereClause ? [statusFilter] : [];
+
+      const rows = db
+        .prepare(`
+          SELECT vr.*,
+                 u.email as user_email, u.status as user_status, u.is_verified as user_is_verified,
+                 p.username as user_username, p.display_name as user_display_name, p.avatar_url as user_avatar_url
+          FROM verification_requests vr
+          LEFT JOIN users u ON u.id = vr.user_id
+          LEFT JOIN profiles p ON p.id = vr.user_id
+          ${whereClause}
+          ORDER BY vr.created_at DESC
+          LIMIT 250
+        `)
+        .all(...params) as any[];
+
+      const requests = rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        fullName: r.full_name,
+        reason: r.reason,
+        link: r.link || null,
+        status: r.status,
+        rejectionReason: r.rejection_reason || null,
+        reviewedBy: r.reviewed_by || null,
+        reviewedAt: r.reviewed_at || null,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        user: {
+          id: r.user_id,
+          email: r.user_email || null,
+          username: r.user_username || 'user',
+          displayName: r.user_display_name || r.full_name || 'User',
+          avatarUrl: r.user_avatar_url || null,
+          status: r.user_status || 'active',
+          isVerified: Boolean(r.user_is_verified),
+        },
+      }));
+
+      return res.json({ requests });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load verification requests' });
+    }
+  });
+
+  router.post('/verification-requests/:requestId/approve', requireRoles('super_admin', 'moderator'), async (req, res) => {
+    try {
+      const adminId = (req as any).adminUserId as string;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const { requestId } = req.params;
+
+      const reqRow = db.prepare('SELECT * FROM verification_requests WHERE id = ? LIMIT 1').get(requestId) as any;
+      if (!reqRow) return res.status(404).json({ error: 'Verification request not found' });
+      if (reqRow.status !== 'pending') {
+        return res.status(409).json({ error: `Request is already ${reqRow.status}.` });
+      }
+
+      const targetUser = findUserById(reqRow.user_id);
+      if (!targetUser) return res.status(404).json({ error: 'Applicant user not found' });
+
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        UPDATE verification_requests
+        SET status = 'approved', rejection_reason = NULL, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(adminId, nowIso, nowIso, requestId);
+
+      db.prepare('UPDATE users SET is_verified = 1, updated_at = ? WHERE id = ?').run(nowIso, reqRow.user_id);
+      db.prepare('UPDATE profiles SET is_verified = 1, updated_at = ? WHERE id = ?').run(nowIso, reqRow.user_id);
+      deps.refreshProfileCache?.(reqRow.user_id);
+
+      await Promise.all([
+        fsRestSetOrPatchDoc(
+          idToken,
+          `verification_requests/${requestId}`,
+          {
+            status: 'approved',
+            rejectionReason: null,
+            reviewedBy: adminId,
+          },
+          {
+            updateMask: ['status', 'rejectionReason', 'reviewedBy'],
+            serverTimestampKeys: ['reviewedAt', 'updatedAt'],
+          }
+        ),
+        fsRestSetOrPatchDoc(
+          idToken,
+          `public_profiles/${reqRow.user_id}`,
+          { isVerified: true },
+          { updateMask: ['isVerified'], serverTimestampKeys: ['updatedAt'] }
+        ),
+        fsRestSetOrPatchDoc(
+          idToken,
+          `users/${reqRow.user_id}/private/info`,
+          { isVerified: true },
+          { updateMask: ['isVerified'], serverTimestampKeys: ['updatedAt'] }
+        ),
+      ]);
+
+      await pushVerificationNotification({
+        userId: reqRow.user_id,
+        type: 'verification_approved',
+        title: 'Verification Approved',
+        message: 'Congratulations! Your account has been verified and your blue badge is now visible across LiveConnect.',
+        requestId,
+        idToken,
+      });
+
+      writeAuditLog({
+        adminId,
+        targetUserId: reqRow.user_id,
+        action: 'verification_request_approved',
+        reason: `Approved verification request from ${reqRow.full_name}`,
+        details: { requestId, fullName: reqRow.full_name },
+      });
+
+      return res.json({ success: true, status: 'approved', userId: reqRow.user_id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to approve verification request' });
+    }
+  });
+
+  router.post('/verification-requests/:requestId/reject', requireRoles('super_admin', 'moderator'), async (req, res) => {
+    try {
+      const adminId = (req as any).adminUserId as string;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const { requestId } = req.params;
+      const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
+
+      const reqRow = db.prepare('SELECT * FROM verification_requests WHERE id = ? LIMIT 1').get(requestId) as any;
+      if (!reqRow) return res.status(404).json({ error: 'Verification request not found' });
+      if (reqRow.status !== 'pending') {
+        return res.status(409).json({ error: `Request is already ${reqRow.status}.` });
+      }
+
+      const nowIso = new Date().toISOString();
+      const rejectionReason = rawReason || null;
+
+      db.prepare(`
+        UPDATE verification_requests
+        SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(rejectionReason, adminId, nowIso, nowIso, requestId);
+
+      await fsRestSetOrPatchDoc(
+        idToken,
+        `verification_requests/${requestId}`,
+        {
+          status: 'rejected',
+          rejectionReason,
+          reviewedBy: adminId,
+        },
+        {
+          updateMask: ['status', 'rejectionReason', 'reviewedBy'],
+          serverTimestampKeys: ['reviewedAt', 'updatedAt'],
+        }
+      );
+
+      const notifMsg = rejectionReason
+        ? `Your verification request was not approved. Reason: ${rejectionReason}. You can apply again after 14 days.`
+        : 'Your verification request was not approved at this time. You can apply again after 14 days.';
+
+      await pushVerificationNotification({
+        userId: reqRow.user_id,
+        type: 'verification_rejected',
+        title: 'Verification Request Update',
+        message: notifMsg,
+        requestId,
+        idToken,
+      });
+
+      writeAuditLog({
+        adminId,
+        targetUserId: reqRow.user_id,
+        action: 'verification_request_rejected',
+        reason: rejectionReason || `Rejected verification request from ${reqRow.full_name}`,
+        details: { requestId, fullName: reqRow.full_name, rejectionReason },
+      });
+
+      return res.json({ success: true, status: 'rejected', rejectionReason });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to reject verification request' });
     }
   });
 

@@ -92,6 +92,7 @@ function formatMemberRow(row: any, hidePresence: boolean) {
     displayName: row.live_display_name || row.display_name || row.username || 'User',
     username: row.live_username || row.username || 'user',
     avatarUrl: row.live_avatar_url !== undefined ? row.live_avatar_url : row.avatar_url || null,
+    isVerified: Boolean(row.live_is_verified),
     isOnline: hidePresence ? false : Boolean(row.live_is_online),
     lastSeen: hidePresence ? null : row.live_last_seen || null,
     joinedAt: row.joined_at,
@@ -187,6 +188,7 @@ function formatMessageRow(row: any, seenCountMap?: Map<string, number>) {
     senderName: row.sender_name,
     senderUsername: row.sender_username || null,
     senderAvatar: row.sender_avatar || null,
+    senderVerified: Boolean(row.live_sender_verified),
     senderRole: row.sender_role || 'member',
     senderRelationTag: row.sender_relation_tag || null,
     type: row.type,
@@ -902,9 +904,11 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         rows = db
           .prepare(`
             SELECT fm.*, p.display_name as live_display_name, p.username as live_username,
-                   p.avatar_url as live_avatar_url, p.is_online as live_is_online, p.last_seen as live_last_seen
+                   p.avatar_url as live_avatar_url, p.is_online as live_is_online, p.last_seen as live_last_seen,
+                   COALESCE(u.is_verified, p.is_verified, 0) as live_is_verified
             FROM family_members fm
             LEFT JOIN profiles p ON p.id = fm.user_id
+            LEFT JOIN users u ON u.id = fm.user_id
             WHERE fm.family_id = ? AND fm.status = ?
               AND (LOWER(COALESCE(p.display_name, fm.display_name)) LIKE ?
                    OR LOWER(COALESCE(p.username, fm.username)) LIKE ?
@@ -923,9 +927,11 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         rows = db
           .prepare(`
             SELECT fm.*, p.display_name as live_display_name, p.username as live_username,
-                   p.avatar_url as live_avatar_url, p.is_online as live_is_online, p.last_seen as live_last_seen
+                   p.avatar_url as live_avatar_url, p.is_online as live_is_online, p.last_seen as live_last_seen,
+                   COALESCE(u.is_verified, p.is_verified, 0) as live_is_verified
             FROM family_members fm
             LEFT JOIN profiles p ON p.id = fm.user_id
+            LEFT JOIN users u ON u.id = fm.user_id
             WHERE fm.family_id = ? AND fm.status = ?
             ORDER BY
               CASE fm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
@@ -1605,18 +1611,24 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const before = typeof req.query.before === 'string' && req.query.before.trim() ? req.query.before.trim() : null;
       const clearedAt = mem.cleared_at || null;
 
-      let query = 'SELECT * FROM family_messages WHERE family_id = ?';
+      let query = `
+        SELECT fm_msg.*, COALESCE(u.is_verified, p.is_verified, 0) as live_sender_verified
+        FROM family_messages fm_msg
+        LEFT JOIN users u ON u.id = fm_msg.sender_id
+        LEFT JOIN profiles p ON p.id = fm_msg.sender_id
+        WHERE fm_msg.family_id = ?
+      `;
       const params: any[] = [familyId];
 
       if (clearedAt) {
-        query += ' AND created_at > ?';
+        query += ' AND fm_msg.created_at > ?';
         params.push(clearedAt);
       }
       if (before) {
-        query += ' AND created_at < ?';
+        query += ' AND fm_msg.created_at < ?';
         params.push(before);
       }
-      query += ' ORDER BY created_at DESC LIMIT ?';
+      query += ' ORDER BY fm_msg.created_at DESC LIMIT ?';
       params.push(limit);
 
       const rows = (db.prepare(query).all(...params) as any[]).reverse();
@@ -1821,9 +1833,14 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         throw err;
       }
 
-      const inserted = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msgId);
+      const inserted = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msgId) as any;
       recordActivityEvent({ eventType: 'family_msg_sent', userId, familyId });
-      return res.json({ message: formatMessageRow(inserted) });
+      return res.json({
+        message: formatMessageRow({
+          ...inserted,
+          live_sender_verified: profile?.is_verified ? 1 : 0,
+        }),
+      });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to send message' });
     }

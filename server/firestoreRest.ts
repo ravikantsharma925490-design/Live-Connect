@@ -137,19 +137,50 @@ export async function fsRestSetOrPatchDoc(
   idToken: string | null | undefined,
   docPath: string,
   fieldsObj: Record<string, any>,
-  options?: { updateMask?: string[]; timestampKeys?: string[] }
+  options?: { updateMask?: string[]; timestampKeys?: string[]; serverTimestampKeys?: string[] }
 ): Promise<boolean> {
+  const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!base || !idToken || idToken.split('.').length !== 3) return false;
+  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return false;
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
+    const serverTsSet = new Set(options?.serverTimestampKeys || []);
     const tsSet = new Set(options?.timestampKeys || ['createdAt', 'updatedAt', 'lastSeen', 'respondedAt']);
     const fields: Record<string, any> = {};
     for (const [k, v] of Object.entries(fieldsObj)) {
-      if (v !== undefined) {
+      if (v !== undefined && !serverTsSet.has(k)) {
         fields[k] = toFsValue(v, tsSet, k);
       }
     }
+
+    if (serverTsSet.size > 0) {
+      const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:commit`;
+      const docPrefix = `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents`;
+      const maskFields = (options?.updateMask || []).filter((f) => !serverTsSet.has(f));
+      const writeOp: Record<string, any> = {
+        update: {
+          name: `${docPrefix}/${cleanPath}`,
+          fields,
+        },
+        updateTransforms: Array.from(serverTsSet).map((fieldPath) => ({
+          fieldPath,
+          setToServerValue: 'REQUEST_TIME',
+        })),
+      };
+      if (options?.updateMask?.length) {
+        writeOp.updateMask = { fieldPaths: maskFields };
+      }
+      const resp = await fetch(commitUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ writes: [writeOp] }),
+      });
+      return resp.ok;
+    }
+
     const qs = options?.updateMask?.length
       ? `?${options.updateMask.map((f) => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&')}`
       : '';

@@ -239,7 +239,9 @@ export type NotificationType =
   | 'family_deleted'
   | 'announcement'
   | 'official_chat'
-  | 'support_reply';
+  | 'support_reply'
+  | 'verification_approved'
+  | 'verification_rejected';
 
 export interface AppNotification {
   id: string;
@@ -414,6 +416,7 @@ export interface FamilyMember {
   displayName: string;
   username: string;
   avatarUrl?: string | null;
+  isVerified?: boolean;
   isOnline?: boolean;
   lastSeen?: string | null;
   joinedAt: string;
@@ -448,6 +451,7 @@ export interface FamilyMessage {
   senderUsername?: string | null;
   senderAvatar?: string | null;
   senderRole?: FamilyRole;
+  senderVerified?: boolean;
   senderRelationTag?: string | null;
   type: FamilyMessageType;
   content: string;
@@ -512,5 +516,36 @@ export interface OfficialMessage {
   updatedAt: string;
 }
 
+export type VerificationRequestStatus = 'pending' | 'approved' | 'rejected';
 
+export interface VerificationRequestRecord {
+  id: string;
+  userId: string;
+  fullName: string;
+  reason: string;
+  link?: string | null;
+  status: VerificationRequestStatus;
+  rejectionReason?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  user?: {
+    id: string;
+    email?: string | null;
+    username: string;
+    displayName: string;
+    avatarUrl?: string | null;
+    status?: AccountStatus;
+    isVerified?: boolean;
+  };
+}
 
+export interface VerificationStatusResponse {
+  isVerified: boolean;
+  canRequest: boolean;
+  blockedReason: string | null;
+  cooldownDaysRemaining: number;
+  nextEligibleAt: string | null;
+  latestRequest: VerificationRequestRecord | null;
+}

@@ -182,6 +182,7 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
         display_name: fm.senderName,
         avatar_url: fm.senderAvatar || null,
         bio: '',
+        is_verified: Boolean(fm.senderVerified),
         is_online: false,
         last_seen: fm.createdAt,
         created_at: fm.createdAt,

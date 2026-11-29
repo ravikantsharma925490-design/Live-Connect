@@ -540,6 +540,22 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_activity_events_type_created ON activity_events(event_type, created_at);
+
+  CREATE TABLE IF NOT EXISTS verification_requests (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    link TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reviewed_by TEXT,
+    rejection_reason TEXT,
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_verif_req_user ON verification_requests(user_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_verif_req_status ON verification_requests(status, created_at);
 `);
 
 export const SUPER_ADMIN_EMAIL = 'ravikantsharma92547@gmail.com';
@@ -1136,6 +1152,7 @@ export function deleteAccountCompletely(userId: string, preserveBannedIdentifier
   db.prepare('DELETE FROM deleted_conversations WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM messages WHERE sender_id = ?').run(userId);
   db.prepare('DELETE FROM appeals WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM verification_requests WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM bans WHERE user_id = ?').run(userId);
   if (!preserveBannedIdentifiers) {
     db.prepare('DELETE FROM banned_identifiers WHERE user_id = ?').run(userId);

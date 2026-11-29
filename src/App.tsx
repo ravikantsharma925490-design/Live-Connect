@@ -25,6 +25,7 @@ import { IncomingCallModal } from '@/src/components/calls/IncomingCallModal';
 import { AudioCallScreen } from '@/src/components/calls/AudioCallScreen';
 import { VideoCallScreen } from '@/src/components/calls/VideoCallScreen';
 import { ProfileModal } from '@/src/components/profile/ProfileModal';
+import { RequestVerificationModal } from '@/src/components/profile/RequestVerificationModal';
 import { SettingsModal } from '@/src/components/settings/SettingsModal';
 import { BlockedUsersModal } from '@/src/components/settings/BlockedUsersModal';
 import { NotificationModal } from '@/src/components/notifications/NotificationModal';
@@ -149,6 +150,18 @@ function LiveConnectApp() {
 
   const [isNotificationOpen, setIsNotificationOpen] = useState(false);
 
+  // Automatically refresh profile when a verification approval notification arrives
+  const seenVerificationNotifRef = React.useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const approved = notifications.find(
+      (n) => n.type === 'verification_approved' && !seenVerificationNotifRef.current.has(n.id)
+    );
+    if (approved) {
+      seenVerificationNotifRef.current.add(approved.id);
+      void refreshProfile({ silent: true });
+    }
+  }, [notifications, refreshProfile]);
+
   // Family Groups State & Realtime Hook
   const {
     memberships: familyMemberships,
@@ -223,6 +236,7 @@ function LiveConnectApp() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isBlockedModalOpen, setIsBlockedModalOpen] = useState(false);
   const [isAccountStatusOpen, setIsAccountStatusOpen] = useState(false);
+  const [isRequestVerificationOpen, setIsRequestVerificationOpen] = useState(false);
   const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
   const [reportingTarget, setReportingTarget] = useState<{
     user: Profile;
@@ -720,6 +734,7 @@ function LiveConnectApp() {
             }}
             onOpenSettingsModal={() => setIsSettingsOpen(true)}
             onOpenAccountStatus={() => setIsAccountStatusOpen(true)}
+            onOpenRequestVerification={() => setIsRequestVerificationOpen(true)}
             onOpenNotifications={() => setIsNotificationOpen(true)}
             unreadNotificationsCount={unreadNotificationsCount}
             onSignOut={signOut}
@@ -967,6 +982,16 @@ function LiveConnectApp() {
         blockedCount={socialRelations.blockedByMeSet.size}
         onOpenBlockedUsers={() => setIsBlockedModalOpen(true)}
         onOpenAccountStatus={() => setIsAccountStatusOpen(true)}
+        onOpenRequestVerification={() => setIsRequestVerificationOpen(true)}
+      />
+
+      <RequestVerificationModal
+        isOpen={isRequestVerificationOpen}
+        onClose={() => setIsRequestVerificationOpen(false)}
+        currentUser={profile}
+        onVerificationUpdated={() => {
+          void refreshProfile({ silent: true });
+        }}
       />
 
       <BlockedUsersModal

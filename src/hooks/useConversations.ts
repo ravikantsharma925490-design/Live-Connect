@@ -316,6 +316,7 @@ export function useConversations(
               prev[i].pinned_message_id === c.pinned_message_id &&
               prev[i].pinned_message?.id === c.pinned_message?.id &&
               prev[i].updated_at === c.updated_at &&
+              Boolean(prev[i].other_member?.is_verified) === Boolean(c.other_member?.is_verified) &&
               (prev[i].member_ids?.length || 0) === (c.member_ids?.length || 0)
           );
           if (isIdentical) {

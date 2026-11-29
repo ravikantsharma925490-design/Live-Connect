@@ -265,7 +265,8 @@
             "family_invite", "family_message", "family_mention",
             "family_join_request", "family_join_approved", "family_join_rejected",
             "family_message_report", "family_deleted",
-            "announcement", "official_chat", "support_reply"
+            "announcement", "official_chat", "support_reply",
+            "verification_approved", "verification_rejected"
           ]
         },
         "title": { "type": "string", "minLength": 1, "maxLength": 160 },
@@ -420,6 +421,7 @@
         "displayNameLower": { "type": "string", "maxLength": 80 },
         "username": { "type": "string", "maxLength": 32 },
         "avatarUrl": { "type": "string", "maxLength": 1024 },
+        "isVerified": { "type": "boolean" },
         "joinedAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "removedAt": { "type": "string", "format": "date-time" },
@@ -458,6 +460,7 @@
         "senderUsername": { "type": "string", "maxLength": 32 },
         "senderAvatar": { "type": "string", "maxLength": 1024 },
         "senderRole": { "type": "string", "enum": ["owner", "admin", "member"] },
+        "senderVerified": { "type": "boolean" },
         "senderRelationTag": { "type": "string", "maxLength": 32 },
         "type": { "type": "string", "enum": ["text", "image", "voice", "sticker", "system", "safe_checkin"] },
         "content": { "type": "string", "maxLength": 8000 },
@@ -704,6 +707,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "adminId", "reason", "acknowledged", "createdAt"]
+    },
+    "VerificationRequest": {
+      "title": "VerificationRequest",
+      "description": "User-submitted blue badge verification request reviewed by Super Admin or Moderators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "reason": { "type": "string", "minLength": 10, "maxLength": 600 },
+        "link": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "fullName", "reason", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -858,6 +880,10 @@
     "/user_warnings/{warningId}": {
       "schema": { "$ref": "#/entities/UserWarning" },
       "description": "In-app warnings issued to users by moderators or Super Admin."
+    },
+    "/verification_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/VerificationRequest" },
+      "description": "User verification badge requests reviewed by Super Admin or Moderators."
     }
   }
 }

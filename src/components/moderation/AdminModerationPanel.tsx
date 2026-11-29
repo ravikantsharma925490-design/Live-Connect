@@ -16,6 +16,7 @@ import {
   ExternalLink,
   Flag,
   Eye,
+  BadgeCheck,
 } from 'lucide-react';
 import {
   AccountStatus,
@@ -27,8 +28,10 @@ import {
 } from '@/src/types';
 import { cn } from '@/src/lib/utils';
 import { UserAvatar } from '../ui/UserAvatar';
+import { VerifiedBadge } from '../ui/VerifiedBadge';
 import { ModerationTemplatesModal } from './ModerationTemplatesModal';
 import { getAuthHeaders } from '@/src/lib/authHeader';
+import { getStoredAdminSessionToken } from '@/src/lib/admin/adminApi';
 import { getReportCategoryMeta } from '@/src/lib/reportCategories';
 
 interface AdminModerationPanelProps {
@@ -51,6 +54,8 @@ interface AdminUserRow {
   username?: string;
   display_name?: string;
   avatar_url?: string | null;
+  is_verified?: boolean;
+  isVerified?: boolean;
   is_online?: boolean;
   created_at?: string;
 }
@@ -82,6 +87,7 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
   const [activeTab, setActiveTab] = useState<'users' | 'reports' | 'appeals' | 'logs'>('users');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [verifiedFilter, setVerifiedFilter] = useState<'all' | 'verified' | 'unverified'>('all');
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [userDetail, setUserDetail] = useState<AdminUserDetail | null>(null);
@@ -104,8 +110,17 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
   const [appealNotes, setAppealNotes] = useState<Record<string, string>>({});
   const [isTemplatesOpen, setIsTemplatesOpen] = useState(false);
 
-  const fetchUsers = useCallback(async () => {
+  const getAdminHeaders = useCallback(async () => {
     const authHeaders = await getAuthHeaders();
+    const pinToken = getStoredAdminSessionToken();
+    return {
+      ...authHeaders,
+      ...(pinToken ? { 'x-admin-session': pinToken } : {}),
+    } as Record<string, string>;
+  }, []);
+
+  const fetchUsers = useCallback(async () => {
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
     setLoading(true);
     setError(null);
@@ -113,6 +128,7 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
       const params = new URLSearchParams();
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (statusFilter !== 'all') params.set('status', statusFilter);
+      if (verifiedFilter !== 'all') params.set('verified', verifiedFilter);
       const res = await fetch(`/api/admin/users?${params.toString()}`, {
         headers: authHeaders,
       });
@@ -124,10 +140,10 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
     } finally {
       setLoading(false);
     }
-  }, [searchQuery, statusFilter]);
+  }, [getAdminHeaders, searchQuery, statusFilter, verifiedFilter]);
 
   const fetchUserDetail = useCallback(async (userId: string) => {
-    const authHeaders = await getAuthHeaders();
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
     setDetailLoading(true);
     setError(null);
@@ -143,10 +159,10 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
     } finally {
       setDetailLoading(false);
     }
-  }, []);
+  }, [getAdminHeaders]);
 
   const fetchUserReports = useCallback(async () => {
-    const authHeaders = await getAuthHeaders();
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
     setLoading(true);
     setError(null);
@@ -162,10 +178,10 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
     } finally {
       setLoading(false);
     }
-  }, [reportFilter]);
+  }, [getAdminHeaders, reportFilter]);
 
   const fetchAppeals = useCallback(async () => {
-    const authHeaders = await getAuthHeaders();
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
     setLoading(true);
     setError(null);
@@ -181,10 +197,10 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
     } finally {
       setLoading(false);
     }
-  }, [appealFilter]);
+  }, [getAdminHeaders, appealFilter]);
 
   const fetchAuditLogs = useCallback(async () => {
-    const authHeaders = await getAuthHeaders();
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
     setLoading(true);
     setError(null);
@@ -200,7 +216,7 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [getAdminHeaders]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -217,7 +233,7 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
     action: 'warn' | 'restrict' | 'suspend' | 'permanent_ban' | 'restore'
   ) => {
     if (!selectedUserId) return;
-    const authHeaders = await getAuthHeaders();
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
 
     setActionBusy(true);
@@ -251,12 +267,46 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
     }
   };
 
+  const handleToggleVerified = async () => {
+    if (!selectedUserId || !userDetail) return;
+    const authHeaders = await getAdminHeaders();
+    if (!authHeaders.Authorization) return;
+
+    const currentlyVerified = Boolean(
+      userDetail.user?.isVerified || userDetail.user?.is_verified || userDetail.profile?.is_verified
+    );
+    const nextVal = !currentlyVerified;
+
+    setActionBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(selectedUserId)}/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({ verified: nextVal }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to update blue badge');
+
+      setFeedback(nextVal ? 'Blue badge granted to user.' : 'Blue badge removed from user.');
+      await Promise.all([fetchUserDetail(selectedUserId), fetchUsers()]);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to update blue badge.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   const handleReviewUserReport = async (
     reportId: string,
     status: UserReportStatus,
     moderationAction?: 'warn' | 'suspend'
   ) => {
-    const authHeaders = await getAuthHeaders();
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
     setActionBusy(true);
     setError(null);
@@ -295,7 +345,7 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
   };
 
   const handleReviewAppeal = async (appealId: string, decision: 'approved' | 'rejected') => {
-    const authHeaders = await getAuthHeaders();
+    const authHeaders = await getAdminHeaders();
     if (!authHeaders.Authorization) return;
     setActionBusy(true);
     setError(null);
@@ -470,22 +520,41 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
                   </div>
                 </div>
 
-                <div className="flex flex-wrap gap-1.5">
-                  {STATUS_FILTER_TABS.map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setStatusFilter(st)}
-                      className={cn(
-                        'px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize cursor-pointer transition-colors',
-                        statusFilter === st
-                          ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900'
-                          : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-400'
-                      )}
-                    >
-                      {st}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {STATUS_FILTER_TABS.map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setStatusFilter(st)}
+                        className={cn(
+                          'px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize cursor-pointer transition-colors',
+                          statusFilter === st
+                            ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900'
+                            : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-400'
+                        )}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {(['all', 'verified', 'unverified'] as const).map((vf) => (
+                      <button
+                        key={vf}
+                        type="button"
+                        onClick={() => setVerifiedFilter(vf)}
+                        className={cn(
+                          'px-2 py-1 rounded-lg text-[11px] font-semibold capitalize cursor-pointer transition-colors',
+                          verifiedFilter === vf
+                            ? 'bg-[#0095F6] text-white'
+                            : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-400'
+                        )}
+                      >
+                        {vf}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {loading ? (
@@ -520,10 +589,11 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
                             className="w-10 h-10 rounded-full shrink-0"
                           />
                           <div className="min-w-0">
-                            <p className="text-xs font-bold truncate">
-                              {u.display_name || u.username || 'User'}{' '}
+                            <p className="text-xs font-bold flex items-center gap-1 min-w-0">
+                              <span className="truncate">{u.display_name || u.username || 'User'}</span>
+                              {Boolean(u.is_verified || u.isVerified) && <VerifiedBadge size="xs" />}
                               {u.role !== 'user' && (
-                                <span className="font-mono text-[10px] text-[#0095F6] uppercase">
+                                <span className="font-mono text-[10px] text-[#0095F6] uppercase shrink-0">
                                   ({u.role})
                                 </span>
                               )}
@@ -571,21 +641,48 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
                   <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-4 space-y-4">
                     <div className="flex items-center justify-between gap-3">
                       <div className="min-w-0">
-                        <h4 className="text-sm font-bold truncate">
-                          {userDetail.profile?.display_name || userDetail.user?.email}
-                        </h4>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <h4 className="text-sm font-bold truncate">
+                            {userDetail.profile?.display_name || userDetail.user?.email}
+                          </h4>
+                          {Boolean(
+                            userDetail.user?.isVerified ||
+                              userDetail.user?.is_verified ||
+                              userDetail.profile?.is_verified
+                          ) && <VerifiedBadge size="xs" />}
+                        </div>
                         <p className="text-xs text-neutral-500 truncate">
                           @{userDetail.profile?.username || 'unknown'} • {userDetail.user?.email}
                         </p>
                       </div>
                       <span
                         className={cn(
-                          'px-2.5 py-1 rounded-md text-xs font-bold capitalize',
+                          'px-2.5 py-1 rounded-md text-xs font-bold capitalize shrink-0',
                           statusTone(userDetail.user?.status)
                         )}
                       >
                         {userDetail.user?.status} ({userDetail.user?.strike_count || 0} strikes)
                       </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleToggleVerified()}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0095F6]/10 hover:bg-[#0095F6]/20 text-[#0095F6] text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <BadgeCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {Boolean(
+                            userDetail.user?.isVerified ||
+                              userDetail.user?.is_verified ||
+                              userDetail.profile?.is_verified
+                          )
+                            ? 'Remove blue badge'
+                            : 'Give blue badge'}
+                        </span>
+                      </button>
                     </div>
 
                     {userDetail.user?.role === 'admin' ? (

@@ -130,6 +130,7 @@ function mapFsMessage(id: string, d: any): FamilyMessage & { seenCount?: number 
     senderUsername: d.senderUsername || null,
     senderAvatar: d.senderAvatar || null,
     senderRole: d.senderRole || 'member',
+    senderVerified: Boolean(d.senderVerified),
     senderRelationTag: d.senderRelationTag || null,
     type: d.type || 'text',
     content: d.isDeleted ? 'This message was deleted' : d.content || '',
@@ -1010,6 +1011,7 @@ export async function listFamilyMembersPaged(params: {
         displayName: md.displayName || md.username || 'User',
         username: md.username || 'user',
         avatarUrl: md.avatarUrl || null,
+        isVerified: Boolean(md.isVerified),
         isOnline: false,
         lastSeen: null,
         joinedAt: tsToIso(md.joinedAt),
@@ -1031,17 +1033,20 @@ export async function listFamilyMembersPaged(params: {
       members = members.slice(0, pageSize);
     }
 
-    // Hydrate online status ONLY when memberCount <= 50 and targetStatus == 'active'
-    if (!hidePresence && targetStatus === 'active' && members.length > 0) {
+    // Hydrate verified badge (always) and online status (only when memberCount <= 50) for this page
+    if (targetStatus === 'active' && members.length > 0) {
       await Promise.all(
         members.map(async (m) => {
           const pSnap = await getDoc(doc(db, 'public_profiles', m.userId)).catch(() => null);
           if (pSnap?.exists()) {
             const pd = pSnap.data() as Record<string, any>;
-            m.isOnline = Boolean(pd.isOnline);
-            m.lastSeen = pd.lastSeen ? tsToIso(pd.lastSeen) : null;
+            m.isVerified = Boolean(pd.isVerified);
             m.avatarUrl = pd.avatarUrl || m.avatarUrl;
             m.displayName = pd.displayName || m.displayName;
+            if (!hidePresence) {
+              m.isOnline = Boolean(pd.isOnline);
+              m.lastSeen = pd.lastSeen ? tsToIso(pd.lastSeen) : null;
+            }
           }
         })
       );
@@ -1813,6 +1818,7 @@ export async function sendFamilyMessage(params: {
       senderUsername: params.user.username || null,
       senderAvatar: params.user.avatar_url || null,
       senderRole: params.role,
+      senderVerified: Boolean(params.user.is_verified),
       senderRelationTag: params.relationTag || null,
       type: msgType,
       content: finalContent,

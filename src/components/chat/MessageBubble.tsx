@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from
 import { Message, Profile, CallType, Conversation } from '@/src/types';
 import { cn, formatTime, formatMessagePreview } from '@/src/lib/utils';
 import { UserAvatar } from '../ui/UserAvatar';
+import { VerifiedBadge } from '../ui/VerifiedBadge';
 import {
   Check,
   CheckCheck,
@@ -1555,6 +1556,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
         <span className="text-[11.5px] font-bold text-neutral-700 dark:text-neutral-200">
           {senderDisplay}
         </span>
+        {message.sender?.is_verified && <VerifiedBadge size="xs" />}
         {senderRelationTag && (
           <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60 text-[10px] font-semibold">
             {senderRelationTag}

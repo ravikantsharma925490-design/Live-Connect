@@ -55,6 +55,7 @@ import {
 } from './server/cloudinaryService';
 import { createFamilyRouter } from './server/familyRoutes';
 import { createAdminRouter, FirebaseJwtClaims } from './server/adminRoutes';
+import { fsRestSetOrPatchDoc } from './server/firestoreRest';
 
 dotenv.config();
 if (fs.existsSync(path.join(process.cwd(), '.env.example'))) {
@@ -490,6 +491,18 @@ function syncProfileCacheAfterModeration(userId: string, status: AccountStatus) 
       ...fresh,
       status,
       is_online: isAccountHiddenStatus(status) ? false : fresh.is_online,
+    });
+  }
+}
+
+function refreshProfileCache(userId: string) {
+  const fresh = getProfileById(userId);
+  const liveUser = findUserById(userId);
+  if (fresh) {
+    serverProfilesStore.set(userId, {
+      ...fresh,
+      status: liveUser?.status || fresh.status || 'active',
+      is_verified: Boolean(liveUser?.is_verified || fresh.is_verified),
     });
   }
 }
@@ -2497,6 +2510,7 @@ app.use(
     verifyFirebaseClaims,
     onStatusUpdated: syncProfileCacheAfterModeration,
     invalidateTokenCachesForUser,
+    refreshProfileCache,
   })
 );
 
@@ -5865,6 +5879,203 @@ app.get('/api/media/file/:fileId', async (req, res) => {
     return res.end(activeBuffer);
   } catch {
     return res.status(500).send('Error serving media file');
+  }
+});
+
+const VERIFICATION_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
+const verificationRateLimitBuckets = new Map<string, number[]>();
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function verificationRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const key = String((req as any).authUserId || req.ip || 'anon');
+  const now = Date.now();
+  const windowStart = now - 15 * 60 * 1000;
+  const hits = (verificationRateLimitBuckets.get(key) || []).filter((ts) => ts > windowStart);
+  if (hits.length >= 6) {
+    return res.status(429).json({ error: 'Too many verification attempts. Please wait a few minutes.' });
+  }
+  hits.push(now);
+  verificationRateLimitBuckets.set(key, hits);
+  return next();
+}
+
+function formatVerificationRequestRow(r: any) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    userId: r.user_id,
+    fullName: r.full_name,
+    reason: r.reason,
+    link: r.link || null,
+    status: r.status as 'pending' | 'approved' | 'rejected',
+    rejectionReason: r.rejection_reason || null,
+    reviewedBy: r.reviewed_by || null,
+    reviewedAt: r.reviewed_at || null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+app.get('/api/verification-request/status', requireAuth, async (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const liveRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
+    const profile = getProfileById(userId);
+    const isVerified = Boolean(liveRow?.is_verified || profile?.is_verified);
+
+    const latestRow = db
+      .prepare('SELECT * FROM verification_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+      .get(userId) as any;
+
+    let canRequest = true;
+    let blockedReason: string | null = null;
+    let cooldownDaysRemaining = 0;
+    let nextEligibleAt: string | null = null;
+
+    if (
+      !liveRow ||
+      liveRow.status === 'suspended' ||
+      liveRow.status === 'disabled' ||
+      liveRow.status === 'deactivated'
+    ) {
+      canRequest = false;
+      blockedReason = 'Banned or suspended accounts cannot request verification.';
+    } else if (isVerified) {
+      canRequest = false;
+      blockedReason = 'Your account is already verified.';
+    } else if (latestRow?.status === 'pending') {
+      canRequest = false;
+      blockedReason = 'You already have a pending verification request under review.';
+    } else if (latestRow?.status === 'rejected') {
+      const refIso = latestRow.reviewed_at || latestRow.updated_at || latestRow.created_at;
+      const refMs = Date.parse(refIso);
+      if (Number.isFinite(refMs)) {
+        const eligibleMs = refMs + VERIFICATION_COOLDOWN_MS;
+        if (Date.now() < eligibleMs) {
+          cooldownDaysRemaining = Math.max(1, Math.ceil((eligibleMs - Date.now()) / (24 * 60 * 60 * 1000)));
+          nextEligibleAt = new Date(eligibleMs).toISOString();
+          canRequest = false;
+          blockedReason = `Your previous request was rejected. You can apply again in ${cooldownDaysRemaining} day${cooldownDaysRemaining === 1 ? '' : 's'}.`;
+        }
+      }
+    }
+
+    return res.json({
+      isVerified,
+      canRequest,
+      blockedReason,
+      cooldownDaysRemaining,
+      nextEligibleAt,
+      latestRequest: formatVerificationRequestRow(latestRow),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to check verification status' });
+  }
+});
+
+app.post('/api/verification-request', requireAuth, verificationRateLimiter, async (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const liveRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
+    const profile = getProfileById(userId);
+
+    if (
+      !liveRow ||
+      liveRow.status === 'suspended' ||
+      liveRow.status === 'disabled' ||
+      liveRow.status === 'deactivated' ||
+      findPermanentBanByIdentifier({ email: liveRow.email, phone: liveRow.phone })
+    ) {
+      return res.status(403).json({ error: 'Banned or suspended users cannot request verification.' });
+    }
+
+    if (Boolean(liveRow.is_verified || profile?.is_verified)) {
+      return res.status(400).json({ error: 'Your account is already verified.' });
+    }
+
+    const pendingRow = db
+      .prepare("SELECT id FROM verification_requests WHERE user_id = ? AND status = 'pending' LIMIT 1")
+      .get(userId) as { id: string } | undefined;
+    if (pendingRow) {
+      return res.status(409).json({ error: 'You already have a pending verification request.' });
+    }
+
+    const latestRejected = db
+      .prepare("SELECT reviewed_at, updated_at, created_at FROM verification_requests WHERE user_id = ? AND status = 'rejected' ORDER BY created_at DESC LIMIT 1")
+      .get(userId) as any;
+    if (latestRejected) {
+      const refMs = Date.parse(latestRejected.reviewed_at || latestRejected.updated_at || latestRejected.created_at);
+      if (Number.isFinite(refMs)) {
+        const eligibleMs = refMs + VERIFICATION_COOLDOWN_MS;
+        if (Date.now() < eligibleMs) {
+          const daysLeft = Math.max(1, Math.ceil((eligibleMs - Date.now()) / (24 * 60 * 60 * 1000)));
+          return res.status(429).json({
+            error: `You can apply again only after 14 days (${daysLeft} day${daysLeft === 1 ? '' : 's'} remaining).`,
+            cooldownDaysRemaining: daysLeft,
+            nextEligibleAt: new Date(eligibleMs).toISOString(),
+          });
+        }
+      }
+    }
+
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    const rawLink = typeof req.body?.link === 'string' ? req.body.link.trim() : '';
+
+    if (fullName.length < 2 || fullName.length > 100) {
+      return res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
+    }
+    if (reason.length < 10 || reason.length > 600) {
+      return res.status(400).json({ error: 'Please provide a short reason (10 to 600 characters).' });
+    }
+    if (rawLink) {
+      if (rawLink.length > 500 || !isSafeHttpUrl(rawLink)) {
+        return res.status(400).json({ error: 'Optional link must be a valid http:// or https:// URL (max 500 chars).' });
+      }
+    }
+
+    const requestId = `vreq_${generateId().replace(/-/g, '').slice(0, 20)}`;
+    const nowIso = new Date().toISOString();
+    const linkVal = rawLink || null;
+
+    db.prepare(`
+      INSERT INTO verification_requests (
+        id, user_id, full_name, reason, link, status, rejection_reason, reviewed_by, reviewed_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?)
+    `).run(requestId, userId, fullName, reason, linkVal, nowIso, nowIso);
+
+    const bearer = extractBearerToken(req);
+    if (bearer && bearer.split('.').length === 3) {
+      await fsRestSetOrPatchDoc(
+        bearer,
+        `verification_requests/${requestId}`,
+        {
+          id: requestId,
+          userId,
+          fullName,
+          reason,
+          ...(linkVal ? { link: linkVal } : {}),
+          status: 'pending',
+        },
+        { serverTimestampKeys: ['createdAt', 'updatedAt'] }
+      ).catch(() => false);
+    }
+
+    const createdRow = db.prepare('SELECT * FROM verification_requests WHERE id = ? LIMIT 1').get(requestId);
+    return res.status(201).json({
+      success: true,
+      request: formatVerificationRequestRow(createdRow),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to submit verification request' });
   }
 });
 

@@ -3,6 +3,7 @@ import { Conversation } from '@/src/types';
 import { cn, formatDate, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { Check, CheckCheck, Trash2, Phone, Video, PhoneMissed, PhoneOutgoing, PhoneIncoming, MoreVertical, X } from 'lucide-react';
 import { UserAvatar } from '@/src/components/ui/UserAvatar';
+import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
 interface ConversationItemProps {
@@ -240,7 +241,7 @@ export const ConversationItem: React.FC<ConversationItemProps> = ({
         {/* Info */}
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-1 mb-1">
-            <div className="flex items-baseline gap-1.5 min-w-0 flex-1">
+            <div className="flex items-center gap-1 min-w-0 flex-1">
               <h4
                 className={cn(
                   'font-semibold text-sm truncate',
@@ -249,6 +250,7 @@ export const ConversationItem: React.FC<ConversationItemProps> = ({
               >
                 {displayName}
               </h4>
+              {otherUser?.is_verified && <VerifiedBadge size="xs" />}
               {otherUser?.username && (
                 <span
                   className={cn(
@@ -350,9 +352,12 @@ export const ConversationItem: React.FC<ConversationItemProps> = ({
                   className="w-10 h-10 shrink-0"
                 />
                 <div className="min-w-0">
-                  <h3 className="font-semibold text-neutral-900 dark:text-neutral-100 text-sm truncate">
-                    {displayName}
-                  </h3>
+                  <div className="flex items-center gap-1 min-w-0">
+                    <h3 className="font-semibold text-neutral-900 dark:text-neutral-100 text-sm truncate">
+                      {displayName}
+                    </h3>
+                    {otherUser?.is_verified && <VerifiedBadge size="xs" />}
+                  </div>
                   <p className="text-xs text-neutral-400 truncate">
                     Conversation options
                   </p>
