@@ -20,14 +20,18 @@ import {
   fetchPublicProfileFs,
   fetchPrivateUserInfoFs,
   checkUsernameAvailabilityFs,
+  checkPhoneClaimAvailabilityFs,
   suggestUniqueUsernameFs,
   createOnboardingUserDocsFs,
   updateUserProfileDocsFs,
+  claimAndSavePrivatePhoneAgeFs,
   autoAcceptAllFollowRequestsFs,
 } from '@/src/lib/firebase/services';
 import {
   fetchSelfProfileMeta,
+  preparePhoneForSaveApi,
   completeRequiredProfileApi,
+  updatePrivatePhoneAgeApi,
   updateProfilePrivacySettingsApi,
   syncIpLocationApi,
 } from '@/src/lib/friendsApi';
@@ -293,25 +297,110 @@ export function useAuth() {
   );
 
   const loadSelfMetaAndSyncLocation = useCallback(
-    async (userId: string, token?: string | null) => {
+    async (
+      userId: string,
+      token?: string | null,
+      privInfoOverride?: {
+        email?: string | null;
+        phoneNumber?: string | null;
+        phoneHash?: string | null;
+        age?: number | null;
+      } | null,
+      publicProfOverride?: Profile | null
+    ) => {
       if (!userId) return;
       setSelfMetaLoading(true);
       try {
         const headers = buildAuthHeaders(token);
         const res = await fetchSelfProfileMeta(headers);
-        if (res?.selfMeta) {
-          setSelfMeta(res.selfMeta);
+        const activePriv =
+          privInfoOverride !== undefined
+            ? privInfoOverride
+            : isFirebaseSessionActive(userId)
+            ? await fetchPrivateUserInfoFs(userId).catch(() => null)
+            : null;
+        const activePub = publicProfOverride || profileRef.current;
+
+        let effectiveMeta: SelfProfileMeta | null = res?.selfMeta || null;
+
+        // Auto-restore SQLite from Firestore if Render restarted and wiped ephemeral SQLite
+        if (
+          effectiveMeta &&
+          !effectiveMeta.profileCompleted &&
+          activePriv?.phoneNumber &&
+          Number(activePriv?.age) >= 18
+        ) {
+          const restored = await completeRequiredProfileApi({
+            phoneNumber: activePriv.phoneNumber,
+            countryDialCode: '',
+            age: Number(activePriv.age),
+            ageConfirmed: true,
+            displayName: activePub?.display_name,
+            username: activePub?.username,
+            avatarUrl: activePub?.avatar_url,
+            gender: activePub?.gender,
+            country: activePub?.country,
+            isPrivate: activePub?.is_private,
+          }).catch(() => null);
+
+          if (restored?.success && restored.selfMeta) {
+            effectiveMeta = restored.selfMeta;
+            if (isFirebaseSessionActive(userId) && !activePriv.phoneHash && restored.phoneHash) {
+              void claimAndSavePrivatePhoneAgeFs(userId, {
+                phoneNumber: restored.phoneNumber || activePriv.phoneNumber,
+                phoneHash: restored.phoneHash,
+                age: Number(activePriv.age),
+                email: activePriv.email || activePub?.email || null,
+              }).catch(() => {});
+            }
+          }
+        }
+
+        // Backfill Firestore private/info & phone_claims if SQLite already has phone+age
+        if (
+          effectiveMeta?.profileCompleted &&
+          effectiveMeta.phoneNumber &&
+          Number(effectiveMeta.age) >= 18 &&
+          isFirebaseSessionActive(userId) &&
+          (!activePriv?.phoneNumber || !activePriv?.age || !activePriv?.phoneHash)
+        ) {
+          void claimAndSavePrivatePhoneAgeFs(userId, {
+            phoneNumber: effectiveMeta.phoneNumber,
+            phoneHash: effectiveMeta.phoneHash,
+            age: Number(effectiveMeta.age),
+            email: activePriv?.email || activePub?.email || null,
+          }).catch(() => {});
+        }
+
+        if (!effectiveMeta && activePriv?.phoneNumber && Number(activePriv?.age) >= 18) {
+          effectiveMeta = {
+            hasProfileRow: true,
+            profileCompleted: true,
+            hasPhoneNumber: true,
+            phoneNumber: activePriv.phoneNumber,
+            phoneHash: activePriv.phoneHash ?? null,
+            maskedPhone: null,
+            age: Number(activePriv.age),
+            isPrivate: Boolean(activePub?.is_private ?? false),
+            findFriendsEnabled: Boolean(activePub?.find_friends_enabled ?? true),
+            useMyLocation: Boolean(activePub?.use_my_location ?? true),
+          };
+        }
+
+        if (effectiveMeta) {
+          setSelfMeta(effectiveMeta);
           if (profileRef.current && profileRef.current.id === userId) {
             updateProfileState({
               ...profileRef.current,
-              is_private: res.selfMeta.isPrivate,
-              find_friends_enabled: res.selfMeta.findFriendsEnabled,
-              use_my_location: res.selfMeta.useMyLocation,
+              phone_number: effectiveMeta.phoneNumber ?? profileRef.current.phone_number ?? null,
+              is_private: effectiveMeta.isPrivate,
+              find_friends_enabled: effectiveMeta.findFriendsEnabled,
+              use_my_location: effectiveMeta.useMyLocation,
             });
           }
           if (
-            res.selfMeta.profileCompleted &&
-            res.selfMeta.useMyLocation &&
+            effectiveMeta.profileCompleted &&
+            effectiveMeta.useMyLocation &&
             ipSyncedUserRef.current !== userId
           ) {
             ipSyncedUserRef.current = userId;
@@ -512,7 +601,7 @@ export function useAuth() {
           setOnboardingUser(null);
           setAuthError(null);
 
-          await loadSelfMetaAndSyncLocation(fbUser.uid, token);
+          await loadSelfMetaAndSyncLocation(fbUser.uid, token, privInfo, mergedProf);
 
           updateDoc(doc(db, 'public_profiles', fbUser.uid), {
             isOnline: true,
@@ -763,7 +852,28 @@ export function useAuth() {
       ? await auth.currentUser.getIdToken().catch(() => getStoredToken())
       : getStoredToken();
 
-    // Always validate and persist required 18+ & E.164 phone on server SQLite first
+    if (isFirebaseSessionActive(targetUser.id)) {
+      const prep = await preparePhoneForSaveApi(
+        {
+          phoneNumber: details.phoneNumber,
+          countryDialCode: details.countryDialCode || '+91',
+        },
+        buildAuthHeaders(authToken)
+      );
+      if (!prep.success) {
+        throw new Error(prep.error || 'Please enter a valid unique phone number.');
+      }
+      if (prep.phoneHash) {
+        const phoneAvail = await checkPhoneClaimAvailabilityFs(prep.phoneHash, targetUser.id);
+        if (!phoneAvail.available) {
+          throw new Error(
+            phoneAvail.message || 'This phone number is already registered with another LiveConnect account.'
+          );
+        }
+      }
+    }
+
+    // Validate and persist required 18+ & E.164 phone on server SQLite
     const res = await fetch('/api/auth/complete-onboarding', {
       method: 'POST',
       headers: buildAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
@@ -795,23 +905,32 @@ export function useAuth() {
         bio: details.bio,
         gender: details.gender,
         avatarUrl: resolvedAvatar,
+        phoneNumber: data.phoneNumber || details.phoneNumber,
+        phoneHash: data.phoneHash || null,
+        age: details.age,
       });
       const fullProf: Profile = {
         ...savedProfile,
         email: targetUser.email || null,
+        phone_number: data.phoneNumber || null,
         is_private: Boolean(data.profile?.is_private ?? false),
         find_friends_enabled: true,
         use_my_location: true,
       };
       updateProfileState(fullProf);
     } else if (data.profile) {
-      updateProfileState(data.profile);
+      updateProfileState({
+        ...data.profile,
+        phone_number: data.phoneNumber || null,
+      });
     }
 
     setSelfMeta({
       hasProfileRow: true,
       profileCompleted: true,
       hasPhoneNumber: true,
+      phoneNumber: data.phoneNumber || null,
+      phoneHash: data.phoneHash || null,
       maskedPhone: null,
       age: details.age,
       isPrivate: Boolean(data.profile?.is_private ?? false),
@@ -832,6 +951,25 @@ export function useAuth() {
   }) => {
     const targetUser = user;
     if (!targetUser) throw new Error('Not signed in');
+
+    if (isFirebaseSessionActive(targetUser.id)) {
+      const prep = await preparePhoneForSaveApi({
+        phoneNumber: details.phoneNumber,
+        countryDialCode: details.countryDialCode,
+      });
+      if (!prep.success) {
+        throw new Error(prep.error || 'Please enter a valid unique phone number.');
+      }
+      if (prep.phoneHash) {
+        const phoneAvail = await checkPhoneClaimAvailabilityFs(prep.phoneHash, targetUser.id);
+        if (!phoneAvail.available) {
+          throw new Error(
+            phoneAvail.message || 'This phone number is already registered with another LiveConnect account.'
+          );
+        }
+      }
+    }
+
     const result = await completeRequiredProfileApi({
       ...details,
       displayName: profileRef.current?.display_name,
@@ -839,16 +977,29 @@ export function useAuth() {
       avatarUrl: profileRef.current?.avatar_url,
       gender: profileRef.current?.gender,
       country: profileRef.current?.country,
+      isPrivate: profileRef.current?.is_private,
     });
     if (!result.success) {
       throw new Error(result.error || 'Failed to save profile details.');
     }
+
+    if (isFirebaseSessionActive(targetUser.id)) {
+      await claimAndSavePrivatePhoneAgeFs(targetUser.id, {
+        phoneNumber: result.phoneNumber || details.phoneNumber,
+        phoneHash: result.phoneHash,
+        age: details.age,
+        previousPhoneHash: result.previousPhoneHash,
+        email: targetUser.email || null,
+      });
+    }
+
     if (result.selfMeta) {
       setSelfMeta(result.selfMeta);
     }
     if (result.profile && profileRef.current) {
       updateProfileState({
         ...profileRef.current,
+        phone_number: result.phoneNumber || profileRef.current.phone_number || null,
         is_private: result.profile.is_private,
         find_friends_enabled: result.profile.find_friends_enabled,
         use_my_location: result.profile.use_my_location,
@@ -858,6 +1009,59 @@ export function useAuth() {
       ipSyncedUserRef.current = targetUser.id;
       void syncIpLocationApi();
     }
+  };
+
+  const updatePrivateDetails = async (details: {
+    phoneNumber: string;
+    countryDialCode: string;
+    age: number;
+  }) => {
+    const targetUser = user;
+    if (!targetUser) throw new Error('Not signed in');
+
+    if (isFirebaseSessionActive(targetUser.id)) {
+      const prep = await preparePhoneForSaveApi({
+        phoneNumber: details.phoneNumber,
+        countryDialCode: details.countryDialCode,
+      });
+      if (!prep.success) {
+        throw new Error(prep.error || 'Please enter a valid unique phone number.');
+      }
+      if (prep.phoneHash) {
+        const phoneAvail = await checkPhoneClaimAvailabilityFs(prep.phoneHash, targetUser.id);
+        if (!phoneAvail.available) {
+          throw new Error(
+            phoneAvail.message || 'This phone number is already registered with another LiveConnect account.'
+          );
+        }
+      }
+    }
+
+    const result = await updatePrivatePhoneAgeApi(details);
+    if (!result.success) {
+      throw new Error(result.error || 'Failed to update phone number and age.');
+    }
+
+    if (isFirebaseSessionActive(targetUser.id)) {
+      await claimAndSavePrivatePhoneAgeFs(targetUser.id, {
+        phoneNumber: result.phoneNumber || details.phoneNumber,
+        phoneHash: result.phoneHash,
+        age: details.age,
+        previousPhoneHash: result.previousPhoneHash,
+        email: targetUser.email || null,
+      });
+    }
+
+    if (result.selfMeta) {
+      setSelfMeta(result.selfMeta);
+    }
+    if (profileRef.current) {
+      updateProfileState({
+        ...profileRef.current,
+        phone_number: result.phoneNumber || profileRef.current.phone_number || null,
+      });
+    }
+    return result;
   };
 
   const updatePrivacyAndFriendSettings = async (settings: {
@@ -1147,6 +1351,7 @@ export function useAuth() {
     acknowledgeRestored,
     completeOnboarding,
     completeRequiredProfile,
+    updatePrivateDetails,
     updatePrivacyAndFriendSettings,
     updateProfile,
     refreshProfile,

@@ -561,6 +561,8 @@ export interface SelfProfileMeta {
   hasProfileRow: boolean;
   profileCompleted: boolean;
   hasPhoneNumber: boolean;
+  phoneNumber?: string | null;
+  phoneHash?: string | null;
   maskedPhone: string | null;
   age: number | null;
   isPrivate: boolean;

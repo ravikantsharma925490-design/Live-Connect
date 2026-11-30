@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import type express from 'express';
 import geoip from 'geoip-lite';
@@ -8,6 +9,7 @@ import { db, DbProfileRow } from './db';
 // Cached ephemeral fallback secret if PHONE_HASH_SECRET is omitted in dev
 let ephemeralHashSecret: string | null = null;
 let warnedMissingSecret = false;
+let cachedClaimSecret: string | null = null;
 
 export function getPhoneHashSecret(): string {
   const configured = (process.env.PHONE_HASH_SECRET || '').trim();
@@ -22,6 +24,24 @@ export function getPhoneHashSecret(): string {
     );
   }
   return ephemeralHashSecret;
+}
+
+function getPhoneClaimSecret(): string {
+  const configured = (process.env.PHONE_HASH_SECRET || '').trim();
+  if (configured) return configured;
+  if (cachedClaimSecret) return cachedClaimSecret;
+  let projectId = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (!projectId) {
+    try {
+      const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        projectId = String(parsed?.projectId || '').trim();
+      }
+    } catch {}
+  }
+  cachedClaimSecret = `lc_phone_claim_v1:${projectId || 'liveconnect'}`;
+  return cachedClaimSecret;
 }
 
 /**
@@ -86,6 +106,16 @@ export function normalizePhoneToE164(
 export function computePhoneHash(e164Phone: string): string {
   return crypto
     .createHmac('sha256', getPhoneHashSecret())
+    .update(e164Phone)
+    .digest('hex');
+}
+
+/**
+ * Computes deterministic HMAC-SHA256 hex key for Firestore `/phone_claims/{phoneHash}` uniqueness checks.
+ */
+export function computePhoneClaimKey(e164Phone: string): string {
+  return crypto
+    .createHmac('sha256', getPhoneClaimSecret())
     .update(e164Phone)
     .digest('hex');
 }

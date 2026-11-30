@@ -152,10 +152,19 @@ service cloud.firestore {
              data.createdAt is timestamp;
     }
 
+    function isValidPhoneClaim(data, phoneHash) {
+      return data.keys().hasAll(['uid', 'phoneHash', 'createdAt']) &&
+             data.keys().hasOnly(['uid', 'phoneHash', 'createdAt']) &&
+             data.uid is string && data.uid == request.auth.uid && isValidId(data.uid) &&
+             data.phoneHash is string && data.phoneHash == phoneHash &&
+             data.phoneHash.size() >= 16 && data.phoneHash.size() <= 128 && isValidId(data.phoneHash) &&
+             data.createdAt is timestamp;
+    }
+
     function isValidPrivateUserInfo(data, userId) {
       return data.keys().hasAll(['id', 'role', 'createdAt', 'updatedAt']) &&
              data.keys().hasOnly([
-               'id', 'email', 'phoneNumber', 'role', 'adminRole', 'isVerified', 'status', 'strikeCount',
+               'id', 'email', 'phoneNumber', 'phoneHash', 'age', 'role', 'adminRole', 'isVerified', 'status', 'strikeCount',
                'banReason', 'ruleBroken', 'banUntil', 'restrictedUntil',
                'scheduledDeletionAt', 'restoredNoticePending', 'bannedUntil',
                'forceLogoutAfter', 'lastActiveAt', 'createdAt', 'updatedAt'
@@ -168,6 +177,8 @@ service cloud.firestore {
              (!('strikeCount' in data) || (data.strikeCount is int && data.strikeCount >= 0 && data.strikeCount <= 100)) &&
              isOptionalString(data, 'email', 254) &&
              isOptionalString(data, 'phoneNumber', 32) &&
+             isOptionalString(data, 'phoneHash', 128) &&
+             (!('age' in data) || data.age == null || (data.age is int && data.age >= 18 && data.age <= 120)) &&
              isOptionalString(data, 'banReason', 500) &&
              isOptionalString(data, 'ruleBroken', 200) &&
              isOptionalString(data, 'banUntil', 64) &&
@@ -620,6 +631,17 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(usernameLower) && (existing().uid == request.auth.uid || isSuperAdmin());
     }
 
+    // Unique hashed phone number claims (1 phone number = 1 account)
+    match /phone_claims/{phoneHash} {
+      allow get: if isSignedIn() && isValidId(phoneHash);
+      allow list: if false;
+      allow create: if isEmailVerified() && isValidId(phoneHash) &&
+                       isValidPhoneClaim(incoming(), phoneHash) &&
+                       incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(phoneHash) && (existing().uid == request.auth.uid || isSuperAdmin());
+    }
+
     // Strictly isolated private PII & role/ban metadata
     match /users/{userId}/private/{docId} {
       allow get: if (isOwner(userId) || isStaff()) && isValidId(userId) && isValidId(docId);
@@ -637,7 +659,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt == request.time && (
                          (isOwner(userId) && incoming().role == existing().role &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phoneNumber', 'restoredNoticePending', 'lastActiveAt', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phoneNumber', 'phoneHash', 'age', 'restoredNoticePending', 'lastActiveAt', 'updatedAt'])) ||
                          (isAdmin() &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
                             'role', 'isVerified', 'status', 'strikeCount', 'banReason', 'ruleBroken',

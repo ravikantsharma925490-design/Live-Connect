@@ -62,3 +62,34 @@ export function getDialCodeForCountryName(countryName?: string | null): string {
   );
   return match?.dialCode || '+91';
 }
+
+export function splitE164PhoneNumber(
+  rawPhone?: string | null,
+  fallbackCountryName?: string | null
+): { dialCode: string; localNumber: string } {
+  const defaultDial = getDialCodeForCountryName(fallbackCountryName);
+  if (!rawPhone || typeof rawPhone !== 'string') {
+    return { dialCode: defaultDial, localNumber: '' };
+  }
+  const clean = rawPhone.trim().replace(/\s+/g, '');
+  if (!clean) {
+    return { dialCode: defaultDial, localNumber: '' };
+  }
+  if (!clean.startsWith('+')) {
+    return { dialCode: defaultDial, localNumber: clean.replace(/\D/g, '') };
+  }
+
+  // Match longest known dial code first (+971 before +97 / +1)
+  const uniqueDialCodes = Array.from(
+    new Set(PHONE_COUNTRIES.map((c) => c.dialCode).filter(Boolean))
+  ).sort((a, b) => b.length - a.length);
+
+  for (const dc of uniqueDialCodes) {
+    if (clean.startsWith(dc)) {
+      const rest = clean.slice(dc.length).replace(/\D/g, '');
+      return { dialCode: dc, localNumber: rest };
+    }
+  }
+
+  return { dialCode: defaultDial, localNumber: clean.slice(1).replace(/\D/g, '') };
+}

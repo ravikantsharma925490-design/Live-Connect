@@ -231,6 +231,8 @@ export async function fetchMultiplePublicProfilesFs(userIds: string[]): Promise<
 export async function fetchPrivateUserInfoFs(userId: string): Promise<{
   email?: string | null;
   phoneNumber?: string | null;
+  phoneHash?: string | null;
+  age?: number | null;
   role: 'user' | 'admin';
   adminRole: 'none' | 'super_admin' | 'moderator' | 'support';
   isVerified: boolean;
@@ -247,14 +249,44 @@ export async function fetchPrivateUserInfoFs(userId: string): Promise<{
       d.adminRole === 'super_admin' || d.adminRole === 'moderator' || d.adminRole === 'support'
         ? d.adminRole
         : 'none';
+    const parsedAge = typeof d.age === 'number' && Number.isFinite(d.age) ? Math.trunc(d.age) : null;
     return {
       email: d.email ?? null,
       phoneNumber: d.phoneNumber ?? null,
+      phoneHash: d.phoneHash ?? null,
+      age: parsedAge,
       role: d.role === 'admin' ? 'admin' : 'user',
       adminRole,
       isVerified: Boolean(d.isVerified),
       forceLogoutAfter: d.forceLogoutAfter ?? null,
       bannedUntil: d.bannedUntil ?? null,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function checkPhoneClaimAvailabilityFs(
+  phoneHash: string,
+  excludeUserId?: string
+): Promise<{ available: boolean; message?: string }> {
+  const cleanHash = String(phoneHash || '').trim();
+  if (!cleanHash || cleanHash.length < 16) {
+    return { available: true };
+  }
+  const path = `phone_claims/${cleanHash}`;
+  try {
+    const res = await getDocDataWithRestFallback(path, 'phone_claims', cleanHash);
+    if (!res.exists) {
+      return { available: true };
+    }
+    const existingUid = res.data?.uid;
+    if (excludeUserId && existingUid === excludeUserId) {
+      return { available: true };
+    }
+    return {
+      available: false,
+      message: 'This phone number is already registered with another LiveConnect account.',
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
@@ -315,6 +347,9 @@ export async function createOnboardingUserDocsFs(
     gender: string;
     avatarUrl?: string;
     isPrivate?: boolean;
+    phoneNumber?: string | null;
+    phoneHash?: string | null;
+    age?: number | null;
   }
 ): Promise<Profile> {
   const cleanUsername = sanitizeUsername(details.username);
@@ -333,8 +368,14 @@ export async function createOnboardingUserDocsFs(
   const cleanGender = sanitizeOptionalStr(details.gender, FIREBASE_CONSTRAINTS.MAX_GENDER);
   const cleanCountry = sanitizeOptionalStr(details.country, FIREBASE_CONSTRAINTS.MAX_COUNTRY);
   const cleanEmail = sanitizeOptionalStr(email, FIREBASE_CONSTRAINTS.MAX_EMAIL);
+  const cleanPhone = sanitizeOptionalStr(details.phoneNumber, 32);
+  const cleanPhoneHash = sanitizeOptionalStr(details.phoneHash, 128);
+  const validAge =
+    typeof details.age === 'number' && Number.isInteger(details.age) && details.age >= 18 && details.age <= 120
+      ? details.age
+      : null;
 
-  const [existingUsernameRes, existingPublicRes, existingPrivateRes] = await Promise.all([
+  const [existingUsernameRes, existingPublicRes, existingPrivateRes, existingPhoneClaimRes] = await Promise.all([
     getDocDataWithRestFallback(`usernames/${cleanUsername}`, 'usernames', cleanUsername).catch(
       () => ({ exists: false }) as { exists: boolean; data?: Record<string, any> }
     ),
@@ -344,10 +385,19 @@ export async function createOnboardingUserDocsFs(
     getDocDataWithRestFallback(`users/${userId}/private/info`, 'users', userId, 'private', 'info').catch(
       () => ({ exists: false }) as { exists: boolean; data?: Record<string, any> }
     ),
+    cleanPhoneHash
+      ? getDocDataWithRestFallback(`phone_claims/${cleanPhoneHash}`, 'phone_claims', cleanPhoneHash).catch(
+          () => ({ exists: false }) as { exists: boolean; data?: Record<string, any> }
+        )
+      : Promise.resolve({ exists: false } as { exists: boolean; data?: Record<string, any> }),
   ]);
 
   if (existingUsernameRes.exists && existingUsernameRes.data?.uid !== userId) {
     throw new Error('This username is already taken.');
+  }
+
+  if (cleanPhoneHash && existingPhoneClaimRes.exists && existingPhoneClaimRes.data?.uid !== userId) {
+    throw new Error('This phone number is already registered with another LiveConnect account.');
   }
 
   const batch = writeBatch(db);
@@ -365,6 +415,23 @@ export async function createOnboardingUserDocsFs(
       data: {
         uid: userId,
         username: cleanUsername,
+      },
+      serverTimestampFields: ['createdAt'],
+    });
+  }
+
+  if (cleanPhoneHash && !existingPhoneClaimRes.exists) {
+    batch.set(doc(db, 'phone_claims', cleanPhoneHash), {
+      uid: userId,
+      phoneHash: cleanPhoneHash,
+      createdAt: serverTimestamp(),
+    });
+    restOps.push({
+      type: 'set',
+      path: `phone_claims/${cleanPhoneHash}`,
+      data: {
+        uid: userId,
+        phoneHash: cleanPhoneHash,
       },
       serverTimestampFields: ['createdAt'],
     });
@@ -434,50 +501,81 @@ export async function createOnboardingUserDocsFs(
   }
 
   if (existingPrivateRes.exists) {
-    batch.update(doc(db, 'users', userId, 'private', 'info'), {
+    const privPatch: Record<string, any> = {
       email: cleanEmail,
       updatedAt: serverTimestamp(),
-    });
+    };
+    const restPrivData: Record<string, unknown> = { email: cleanEmail };
+    if (cleanPhone !== null) {
+      privPatch.phoneNumber = cleanPhone;
+      restPrivData.phoneNumber = cleanPhone;
+    }
+    if (cleanPhoneHash !== null) {
+      privPatch.phoneHash = cleanPhoneHash;
+      restPrivData.phoneHash = cleanPhoneHash;
+    }
+    if (validAge !== null) {
+      privPatch.age = validAge;
+      restPrivData.age = validAge;
+    }
+    batch.update(doc(db, 'users', userId, 'private', 'info'), privPatch);
     restOps.push({
       type: 'update',
       path: `users/${userId}/private/info`,
-      data: {
-        email: cleanEmail,
-      },
+      data: restPrivData,
       serverTimestampFields: ['updatedAt'],
     });
   } else {
-    batch.set(doc(db, 'users', userId, 'private', 'info'), {
+    const privDoc: Record<string, any> = {
       id: userId,
       email: cleanEmail,
-      phoneNumber: null,
+      phoneNumber: cleanPhone,
       role: 'user',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    const restPrivDoc: Record<string, unknown> = {
+      id: userId,
+      email: cleanEmail,
+      phoneNumber: cleanPhone,
+      role: 'user',
+    };
+    if (cleanPhoneHash !== null) {
+      privDoc.phoneHash = cleanPhoneHash;
+      restPrivDoc.phoneHash = cleanPhoneHash;
+    }
+    if (validAge !== null) {
+      privDoc.age = validAge;
+      restPrivDoc.age = validAge;
+    }
+    batch.set(doc(db, 'users', userId, 'private', 'info'), privDoc);
     restOps.push({
       type: 'set',
       path: `users/${userId}/private/info`,
-      data: {
-        id: userId,
-        email: cleanEmail,
-        phoneNumber: null,
-        role: 'user',
-      },
+      data: restPrivDoc,
       serverTimestampFields: ['createdAt', 'updatedAt'],
     });
   }
 
   try {
     await batch.commit();
-  } catch (err) {
+  } catch (err: any) {
     if (isOfflineOrUnavailableError(err)) {
       try {
         await restCommitWrites(restOps);
-      } catch (restErr) {
+      } catch (restErr: any) {
+        if (String(restErr?.code || '').includes('permission-denied') && cleanPhoneHash) {
+          throw new Error('This phone number is already registered with another LiveConnect account.');
+        }
         handleFirestoreError(restErr, OperationType.WRITE, `public_profiles/${userId}`);
       }
     } else {
+      if (String(err?.code || '').includes('permission-denied') && cleanPhoneHash) {
+        const recheck = await checkPhoneClaimAvailabilityFs(cleanPhoneHash, userId).catch(() => ({ available: true }));
+        if (!recheck.available) {
+          throw new Error('This phone number is already registered with another LiveConnect account.');
+        }
+      }
       handleFirestoreError(err, OperationType.WRITE, `public_profiles/${userId}`);
     }
   }
@@ -628,6 +726,159 @@ export async function updateUserProfileDocsFs(
     throw new Error('Failed to reload updated profile.');
   }
   return refreshed;
+}
+
+export async function claimAndSavePrivatePhoneAgeFs(
+  userId: string,
+  params: {
+    phoneNumber: string;
+    phoneHash?: string | null;
+    age: number;
+    previousPhoneHash?: string | null;
+    email?: string | null;
+  }
+): Promise<void> {
+  if (!userId || !isValidFirestoreId(userId)) return;
+  const path = `users/${userId}/private/info`;
+  const cleanPhone = sanitizeOptionalStr(params.phoneNumber, 32);
+  const cleanPhoneHash = sanitizeOptionalStr(params.phoneHash, 128);
+  const validAge =
+    Number.isInteger(params.age) && params.age >= 18 && params.age <= 120 ? params.age : null;
+
+  const existingPrivateRes = await getDocDataWithRestFallback(
+    path,
+    'users',
+    userId,
+    'private',
+    'info'
+  ).catch(() => ({ exists: false }) as { exists: boolean; data?: Record<string, any> });
+
+  const oldHash = sanitizeOptionalStr(
+    params.previousPhoneHash || existingPrivateRes.data?.phoneHash || null,
+    128
+  );
+
+  const [newClaimRes, oldClaimRes] = await Promise.all([
+    cleanPhoneHash
+      ? getDocDataWithRestFallback(`phone_claims/${cleanPhoneHash}`, 'phone_claims', cleanPhoneHash).catch(
+          () => ({ exists: false }) as { exists: boolean; data?: Record<string, any> }
+        )
+      : Promise.resolve({ exists: false } as { exists: boolean; data?: Record<string, any> }),
+    oldHash && cleanPhoneHash && oldHash !== cleanPhoneHash
+      ? getDocDataWithRestFallback(`phone_claims/${oldHash}`, 'phone_claims', oldHash).catch(
+          () => ({ exists: false }) as { exists: boolean; data?: Record<string, any> }
+        )
+      : Promise.resolve({ exists: false } as { exists: boolean; data?: Record<string, any> }),
+  ]);
+
+  if (cleanPhoneHash && newClaimRes.exists && newClaimRes.data?.uid !== userId) {
+    throw new Error('This phone number is already registered with another LiveConnect account.');
+  }
+
+  const batch = writeBatch(db);
+  const restOps: RestWriteOperation[] = [];
+
+  if (oldHash && cleanPhoneHash && oldHash !== cleanPhoneHash && oldClaimRes.exists && oldClaimRes.data?.uid === userId) {
+    batch.delete(doc(db, 'phone_claims', oldHash));
+    restOps.push({
+      type: 'delete',
+      path: `phone_claims/${oldHash}`,
+    });
+  }
+
+  if (cleanPhoneHash && !newClaimRes.exists) {
+    batch.set(doc(db, 'phone_claims', cleanPhoneHash), {
+      uid: userId,
+      phoneHash: cleanPhoneHash,
+      createdAt: serverTimestamp(),
+    });
+    restOps.push({
+      type: 'set',
+      path: `phone_claims/${cleanPhoneHash}`,
+      data: {
+        uid: userId,
+        phoneHash: cleanPhoneHash,
+      },
+      serverTimestampFields: ['createdAt'],
+    });
+  }
+
+  if (existingPrivateRes.exists) {
+    const privPatch: Record<string, any> = {
+      phoneNumber: cleanPhone,
+      updatedAt: serverTimestamp(),
+    };
+    const restPrivData: Record<string, unknown> = { phoneNumber: cleanPhone };
+    if (cleanPhoneHash) {
+      privPatch.phoneHash = cleanPhoneHash;
+      restPrivData.phoneHash = cleanPhoneHash;
+    }
+    if (validAge !== null) {
+      privPatch.age = validAge;
+      restPrivData.age = validAge;
+    }
+    batch.update(doc(db, 'users', userId, 'private', 'info'), privPatch);
+    restOps.push({
+      type: 'update',
+      path,
+      data: restPrivData,
+      serverTimestampFields: ['updatedAt'],
+    });
+  } else {
+    const cleanEmail = sanitizeOptionalStr(params.email, FIREBASE_CONSTRAINTS.MAX_EMAIL);
+    const privDoc: Record<string, any> = {
+      id: userId,
+      email: cleanEmail,
+      phoneNumber: cleanPhone,
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    const restPrivDoc: Record<string, unknown> = {
+      id: userId,
+      email: cleanEmail,
+      phoneNumber: cleanPhone,
+      role: 'user',
+    };
+    if (cleanPhoneHash) {
+      privDoc.phoneHash = cleanPhoneHash;
+      restPrivDoc.phoneHash = cleanPhoneHash;
+    }
+    if (validAge !== null) {
+      privDoc.age = validAge;
+      restPrivDoc.age = validAge;
+    }
+    batch.set(doc(db, 'users', userId, 'private', 'info'), privDoc);
+    restOps.push({
+      type: 'set',
+      path,
+      data: restPrivDoc,
+      serverTimestampFields: ['createdAt', 'updatedAt'],
+    });
+  }
+
+  try {
+    await batch.commit();
+  } catch (err: any) {
+    if (isOfflineOrUnavailableError(err)) {
+      try {
+        await restCommitWrites(restOps);
+      } catch (restErr: any) {
+        if (String(restErr?.code || '').includes('permission-denied') && cleanPhoneHash) {
+          throw new Error('This phone number is already registered with another LiveConnect account.');
+        }
+        handleFirestoreError(restErr, OperationType.WRITE, path);
+      }
+    } else {
+      if (String(err?.code || '').includes('permission-denied') && cleanPhoneHash) {
+        const recheck = await checkPhoneClaimAvailabilityFs(cleanPhoneHash, userId).catch(() => ({ available: true }));
+        if (!recheck.available) {
+          throw new Error('This phone number is already registered with another LiveConnect account.');
+        }
+      }
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  }
 }
 
 export async function fetchBlockedUserIdsFs(userId: string): Promise<{
@@ -1949,12 +2200,19 @@ export async function fetchMyUserReportsFs(reporterId: string): Promise<any[]> {
 export async function deleteFirebaseAccountDataFs(userId: string): Promise<void> {
   const path = `public_profiles/${userId}`;
   try {
-    const profSnap = await getDoc(doc(db, 'public_profiles', userId)).catch(() => null);
+    const [profSnap, privSnap] = await Promise.all([
+      getDoc(doc(db, 'public_profiles', userId)).catch(() => null),
+      getDoc(doc(db, 'users', userId, 'private', 'info')).catch(() => null),
+    ]);
     const username = profSnap?.data()?.username;
+    const phoneHash = privSnap?.data()?.phoneHash;
 
     const batch = writeBatch(db);
     if (username) {
       batch.delete(doc(db, 'usernames', username));
+    }
+    if (phoneHash) {
+      batch.delete(doc(db, 'phone_claims', String(phoneHash)));
     }
     batch.delete(doc(db, 'public_profiles', userId));
     batch.delete(doc(db, 'users', userId, 'private', 'info'));

@@ -33,6 +33,17 @@
       },
       "required": ["uid", "username", "createdAt"]
     },
+    "PhoneClaim": {
+      "title": "PhoneClaim",
+      "description": "Enforces globally unique hashed phone numbers mapped to owner UID (1 phone number = 1 account).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phoneHash": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "phoneHash", "createdAt"]
+    },
     "PrivateUserInfo": {
       "title": "PrivateUserInfo",
       "description": "Strictly isolated PII and account role/moderation metadata accessible only to owner and admins.",
@@ -41,6 +52,8 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "maxLength": 254 },
         "phoneNumber": { "type": "string", "maxLength": 32 },
+        "phoneHash": { "type": "string", "maxLength": 128 },
+        "age": { "type": "number" },
         "role": { "type": "string", "enum": ["user", "moderator", "admin"] },
         "adminRole": { "type": "string", "enum": ["none", "super_admin", "moderator", "support"] },
         "isVerified": { "type": "boolean" },
@@ -755,6 +768,10 @@
     "/usernames/{usernameLower}": {
       "schema": { "$ref": "#/entities/UsernameClaim" },
       "description": "Unique lowercase username claims."
+    },
+    "/phone_claims/{phoneHash}": {
+      "schema": { "$ref": "#/entities/PhoneClaim" },
+      "description": "Unique hashed phone number claims enforcing one account per phone number."
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/PrivateUserInfo" },

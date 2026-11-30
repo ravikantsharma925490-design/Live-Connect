@@ -88,6 +88,7 @@ function LiveConnectApp() {
     needsCompleteProfile,
     selfMeta,
     completeRequiredProfile,
+    updatePrivateDetails,
     updatePrivacyAndFriendSettings,
     updateProfile,
     refreshProfile,
@@ -937,6 +938,7 @@ function LiveConnectApp() {
         isOpen={isProfileOpen}
         currentUser={profile}
         viewingProfile={viewingProfile}
+        selfMeta={selfMeta}
         onClose={() => {
           setIsProfileOpen(false);
           setViewingProfile(null);
@@ -944,6 +946,7 @@ function LiveConnectApp() {
         onUpdateProfile={async (updates) => {
           return await updateProfile(updates);
         }}
+        onUpdatePrivateDetails={updatePrivateDetails}
         onStartChat={async (targetId, targetProfile) => {
           setIsProfileOpen(false);
           setViewingProfile(null);

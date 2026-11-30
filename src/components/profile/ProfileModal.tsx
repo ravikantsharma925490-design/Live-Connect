@@ -26,10 +26,11 @@ import {
   Flag,
   Lock,
 } from 'lucide-react';
-import { Profile, UserRelationStatus } from '@/src/types';
+import { Profile, SelfProfileMeta, UserRelationStatus } from '@/src/types';
 import { cn, getAvatarColor, getInitials, formatJoinedYear } from '@/src/lib/utils';
 import { checkUsernameAvailability } from '@/src/hooks/useAuth';
 import { WORLD_COUNTRIES } from '@/src/lib/worldData';
+import { PHONE_COUNTRIES, splitE164PhoneNumber } from '@/src/lib/phoneCountries';
 import { FollowButton, FollowStatus } from './FollowButton';
 import { FollowsListModal } from './FollowsListModal';
 import {
@@ -46,8 +47,14 @@ interface ProfileModalProps {
   isOpen: boolean;
   currentUser: Profile | null;
   viewingProfile?: Profile | null;
+  selfMeta?: SelfProfileMeta | null;
   onClose: () => void;
   onUpdateProfile: (updates: Partial<Profile>) => Promise<any>;
+  onUpdatePrivateDetails?: (details: {
+    phoneNumber: string;
+    countryDialCode: string;
+    age: number;
+  }) => Promise<any>;
   relationStatus?: UserRelationStatus;
   getFollowStatus?: (userId: string) => FollowStatus;
   onFollow?: (target: Profile | string) => Promise<boolean | void>;
@@ -82,8 +89,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   isOpen,
   currentUser,
   viewingProfile,
+  selfMeta,
   onClose,
   onUpdateProfile,
+  onUpdatePrivateDetails,
   relationStatus,
   getFollowStatus,
   onFollow,
@@ -113,6 +122,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [gender, setGender] = useState<string>(currentUser?.gender || '');
   const [country, setCountry] = useState<string>(currentUser?.country || '');
   const [avatarUrl, setAvatarUrl] = useState(currentUser?.avatar_url || '');
+  const [phoneDialCode, setPhoneDialCode] = useState('+91');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [age, setAge] = useState('');
   const [usernameStatus, setUsernameStatus] = useState<
     'idle' | 'checking' | 'available' | 'taken' | 'invalid'
   >('idle');
@@ -312,10 +324,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setGender(currentUser.gender || '');
       setCountry(currentUser.country || '');
       setAvatarUrl(currentUser.avatar_url || '');
+      const splitPhone = splitE164PhoneNumber(
+        selfMeta?.phoneNumber || currentUser.phone_number,
+        currentUser.country
+      );
+      setPhoneDialCode(splitPhone.dialCode);
+      setPhoneNumber(splitPhone.localNumber);
+      setAge(selfMeta?.age ? String(selfMeta.age) : '');
       setErrorMessage(null);
     }
     prevOpenRef.current = isOpen;
-  }, [currentUser?.id, isEditingSelf, isOpen]);
+  }, [currentUser?.id, isEditingSelf, isOpen, selfMeta?.phoneNumber, selfMeta?.age]);
 
   if (!isOpen || !targetUser) return null;
 
@@ -334,6 +353,23 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       return;
     }
 
+    const phoneDigits = phoneNumber.replace(/\D/g, '');
+    if (onUpdatePrivateDetails) {
+      if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+        setErrorMessage('Please enter a valid phone number.');
+        return;
+      }
+      const parsedAge = Number(age);
+      if (!age.trim() || !Number.isFinite(parsedAge) || !Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+        setErrorMessage('Please enter a valid age.');
+        return;
+      }
+      if (parsedAge < 18) {
+        setErrorMessage('LiveConnect is only for people aged 18 and above');
+        return;
+      }
+    }
+
     setSaving(true);
     setErrorMessage(null);
 
@@ -345,6 +381,27 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         setErrorMessage(wordCheck.errorMessage || 'Your profile text contains a restricted word.');
         setSaving(false);
         return;
+      }
+
+      if (onUpdatePrivateDetails) {
+        const parsedAge = Number(age);
+        const existingSplit = splitE164PhoneNumber(
+          selfMeta?.phoneNumber || currentUser?.phone_number,
+          currentUser?.country
+        );
+        const phoneChanged =
+          phoneDialCode !== existingSplit.dialCode ||
+          phoneDigits !== existingSplit.localNumber ||
+          !selfMeta?.phoneNumber;
+        const ageChanged = parsedAge !== Number(selfMeta?.age || 0);
+
+        if (phoneChanged || ageChanged) {
+          await onUpdatePrivateDetails({
+            phoneNumber: phoneNumber.trim(),
+            countryDialCode: phoneDialCode,
+            age: parsedAge,
+          });
+        }
       }
 
       const safeAvatarUrl =
@@ -788,6 +845,74 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Private Phone Number & Age (Owner Edit Only) */}
+              {onUpdatePrivateDetails && (
+                <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-neutral-700 dark:text-neutral-300 flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-blue-500" />
+                      <span>Private Details (Only visible to you)</span>
+                    </span>
+                    <span className="text-[10px] text-neutral-400">1 number = 1 account</span>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5">
+                      Phone Number <span className="text-rose-500">*</span>
+                    </label>
+                    <div className="flex gap-2">
+                      <div className="relative w-28 shrink-0">
+                        <select
+                          aria-label="Country dial code"
+                          value={phoneDialCode}
+                          onChange={(e) => setPhoneDialCode(e.target.value)}
+                          className="w-full ps-3 pe-6 py-2.5 rounded-2xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 appearance-none cursor-pointer"
+                        >
+                          {PHONE_COUNTRIES.map((c) => (
+                            <option key={`${c.code}-${c.dialCode}`} value={c.dialCode}>
+                              {c.flag} {c.dialCode}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown className="w-3.5 h-3.5 text-neutral-400 absolute end-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      </div>
+                      <div className="relative flex-1">
+                        <Phone className="w-4 h-4 text-neutral-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="tel"
+                          required
+                          value={phoneNumber}
+                          onChange={(e) => setPhoneNumber(e.target.value)}
+                          placeholder="9876543210"
+                          className="w-full ps-10 pe-3.5 py-2.5 text-sm rounded-2xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5">
+                      Age (18+) <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min={1}
+                      max={120}
+                      value={age}
+                      onChange={(e) => setAge(e.target.value)}
+                      placeholder="18 or older"
+                      className="w-full px-3.5 py-2.5 text-sm rounded-2xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    {age.trim() !== '' && Number.isFinite(Number(age)) && Number(age) < 18 && (
+                      <p className="text-xs text-rose-500 font-semibold mt-1">
+                        LiveConnect is only for people aged 18 and above
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Bio / Status */}
               <div>

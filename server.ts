@@ -26,6 +26,7 @@ import {
   findUserById,
   getProfileById,
   getProfileByUsername,
+  findOtherUserByPhone,
   upsertProfile,
   deleteAccountCompletely,
   getAppSetting,
@@ -59,6 +60,7 @@ import { fsRestSetOrPatchDoc } from './server/firestoreRest';
 import {
   normalizePhoneToE164,
   computePhoneHash,
+  computePhoneClaimKey,
   maskPhoneNumber,
   lookupIpGeo,
   lookupNearestCityOffline,
@@ -1798,26 +1800,46 @@ app.post('/api/auth/complete-onboarding', async (req, res) => {
 
     const userRow = findUserById(targetUserId);
     const phoneHash = computePhoneHash(e164Phone);
+    const phoneClaimKey = computePhoneClaimKey(e164Phone);
+    const existingPhoneOwner = findOtherUserByPhone(phoneHash, e164Phone, targetUserId);
+    if (existingPhoneOwner) {
+      return res.status(409).json({
+        error: 'This phone number is already registered with another LiveConnect account.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+    }
+
     const ipGeo = lookupIpGeo(req);
 
-    const profile = upsertProfile({
-      id: targetUserId,
-      username: cleanUsername,
-      display_name: (displayName || cleanUsername).trim(),
-      country: country || ipGeo?.country || 'India',
-      bio: bio || 'Hey there! I am using LiveConnect.',
-      gender: gender || null,
-      avatar_url: avatarUrl || null,
-      email: userRow?.email || null,
-      phone_number: e164Phone,
-      phone_hash: phoneHash,
-      age: parsedAge,
-      city: ipGeo?.city || null,
-      region: ipGeo?.region || null,
-      location_source: ipGeo?.city || ipGeo?.region ? 'ip' : null,
-      use_my_location: 1,
-      is_online: true,
-    });
+    let profile;
+    try {
+      profile = upsertProfile({
+        id: targetUserId,
+        username: cleanUsername,
+        display_name: (displayName || cleanUsername).trim(),
+        country: country || ipGeo?.country || 'India',
+        bio: bio || 'Hey there! I am using LiveConnect.',
+        gender: gender || null,
+        avatar_url: avatarUrl || null,
+        email: userRow?.email || null,
+        phone_number: e164Phone,
+        phone_hash: phoneHash,
+        age: parsedAge,
+        city: ipGeo?.city || null,
+        region: ipGeo?.region || null,
+        location_source: ipGeo?.city || ipGeo?.region ? 'ip' : null,
+        use_my_location: 1,
+        is_online: true,
+      });
+    } catch (dbErr: any) {
+      if (String(dbErr?.message || '').toUpperCase().includes('UNIQUE')) {
+        return res.status(409).json({
+          error: 'This phone number is already registered with another LiveConnect account.',
+          code: 'PHONE_ALREADY_IN_USE',
+        });
+      }
+      throw dbErr;
+    }
 
     if (userRow) {
       let existingMeta: any = {};
@@ -1839,7 +1861,13 @@ app.post('/api/auth/complete-onboarding', async (req, res) => {
     serverProfilesStore.set(targetUserId, profile);
     registeredUsernames.set(cleanUsername, targetUserId);
 
-    return res.json({ success: true, profile });
+    return res.json({
+      success: true,
+      profile,
+      phoneNumber: e164Phone,
+      phoneHash: phoneClaimKey,
+      age: parsedAge,
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to save onboarding profile' });
   }
@@ -1936,6 +1964,8 @@ app.get('/api/profile/self', requireAuth, (req, res) => {
         hasProfileRow: Boolean(raw),
         profileCompleted,
         hasPhoneNumber,
+        phoneNumber: raw?.phone_number || null,
+        phoneHash: raw?.phone_number ? computePhoneClaimKey(raw.phone_number) : null,
         maskedPhone: maskPhoneNumber(raw?.phone_number),
         age: raw?.age ?? null,
         isPrivate: Boolean(raw?.is_private),
@@ -1945,6 +1975,43 @@ app.get('/api/profile/self', requireAuth, (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to load profile status' });
+  }
+});
+
+app.post('/api/profile/prepare-phone', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const { phoneNumber, countryDialCode } = req.body || {};
+
+    const e164Phone = normalizePhoneToE164(phoneNumber, countryDialCode || '+91');
+    if (!e164Phone) {
+      return res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+    }
+
+    const permanentPhoneBan = findPermanentBanByIdentifier({ phone: e164Phone });
+    if (permanentPhoneBan && permanentPhoneBan.user_id !== userId) {
+      return res.status(403).json({
+        error: 'This phone number is associated with a permanently disabled account.',
+        code: 'PERMANENT_BAN_BLOCK',
+      });
+    }
+
+    const phoneHash = computePhoneHash(e164Phone);
+    const existingPhoneOwner = findOtherUserByPhone(phoneHash, e164Phone, userId);
+    if (existingPhoneOwner) {
+      return res.status(409).json({
+        error: 'This phone number is already registered with another LiveConnect account.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+    }
+
+    return res.json({
+      success: true,
+      phoneNumber: e164Phone,
+      phoneHash: computePhoneClaimKey(e164Phone),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to validate phone number' });
   }
 });
 
@@ -1962,6 +2029,7 @@ app.post('/api/profile/complete-required', requireAuth, (req, res) => {
       avatarUrl,
       gender,
       country,
+      isPrivate,
     } = req.body || {};
 
     const parsedAge = Number(age);
@@ -1988,11 +2056,21 @@ app.post('/api/profile/complete-required', requireAuth, (req, res) => {
       });
     }
 
+    const phoneHash = computePhoneHash(e164Phone);
+    const phoneClaimKey = computePhoneClaimKey(e164Phone);
+    const existingPhoneOwner = findOtherUserByPhone(phoneHash, e164Phone, userId);
+    if (existingPhoneOwner) {
+      return res.status(409).json({
+        error: 'This phone number is already registered with another LiveConnect account.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+    }
+
     const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
       | DbProfileRow
       | undefined;
+    const previousPhoneHash = raw?.phone_number ? computePhoneClaimKey(raw.phone_number) : null;
     const ipGeo = !raw?.city && !raw?.region ? lookupIpGeo(req) : null;
-    const phoneHash = computePhoneHash(e164Phone);
 
     const fallbackUsername =
       raw?.username ||
@@ -2008,22 +2086,34 @@ app.post('/api/profile/complete-required', requireAuth, (req, res) => {
       }
     }
 
-    const updated = upsertProfile({
-      id: userId,
-      username: safeUsername,
-      display_name: raw?.display_name || displayName || safeUsername,
-      avatar_url: raw?.avatar_url !== undefined ? raw.avatar_url : avatarUrl ?? null,
-      gender: raw?.gender ?? gender ?? null,
-      country: raw?.country || country || ipGeo?.country || 'India',
-      email: raw?.email ?? userRow?.email ?? null,
-      phone_number: e164Phone,
-      phone_hash: phoneHash,
-      age: parsedAge,
-      city: raw?.city ?? ipGeo?.city ?? null,
-      region: raw?.region ?? ipGeo?.region ?? null,
-      location_source: raw?.location_source ?? (ipGeo?.city || ipGeo?.region ? 'ip' : null),
-      use_my_location: raw?.use_my_location ?? 1,
-    });
+    let updated;
+    try {
+      updated = upsertProfile({
+        id: userId,
+        username: safeUsername,
+        display_name: raw?.display_name || displayName || safeUsername,
+        avatar_url: raw?.avatar_url !== undefined ? raw.avatar_url : avatarUrl ?? null,
+        gender: raw?.gender ?? gender ?? null,
+        country: raw?.country || country || ipGeo?.country || 'India',
+        email: raw?.email ?? userRow?.email ?? null,
+        phone_number: e164Phone,
+        phone_hash: phoneHash,
+        age: parsedAge,
+        is_private: isPrivate !== undefined ? Boolean(isPrivate) : raw?.is_private,
+        city: raw?.city ?? ipGeo?.city ?? null,
+        region: raw?.region ?? ipGeo?.region ?? null,
+        location_source: raw?.location_source ?? (ipGeo?.city || ipGeo?.region ? 'ip' : null),
+        use_my_location: raw?.use_my_location ?? 1,
+      });
+    } catch (dbErr: any) {
+      if (String(dbErr?.message || '').toUpperCase().includes('UNIQUE')) {
+        return res.status(409).json({
+          error: 'This phone number is already registered with another LiveConnect account.',
+          code: 'PHONE_ALREADY_IN_USE',
+        });
+      }
+      throw dbErr;
+    }
 
     serverProfilesStore.set(userId, updated);
     if (updated.username) registeredUsernames.set(updated.username.toLowerCase(), userId);
@@ -2031,10 +2121,15 @@ app.post('/api/profile/complete-required', requireAuth, (req, res) => {
     return res.json({
       success: true,
       profile: updated,
+      phoneNumber: e164Phone,
+      phoneHash: phoneClaimKey,
+      previousPhoneHash,
       selfMeta: {
         hasProfileRow: true,
         profileCompleted: true,
         hasPhoneNumber: true,
+        phoneNumber: e164Phone,
+        phoneHash: phoneClaimKey,
         maskedPhone: maskPhoneNumber(e164Phone),
         age: parsedAge,
         isPrivate: Boolean(updated.is_private),
@@ -2044,6 +2139,109 @@ app.post('/api/profile/complete-required', requireAuth, (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to complete profile' });
+  }
+});
+
+app.post('/api/profile/update-private', requireAuth, (req, res) => {
+  try {
+    const userId = (req as any).authUserId as string;
+    const userRow = (req as any).authUserRow as DbUserRow | undefined;
+    const { phoneNumber, countryDialCode, age } = req.body || {};
+
+    const parsedAge = Number(age);
+    if (!Number.isFinite(parsedAge) || !Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+      return res.status(400).json({ error: 'Please enter a valid age.' });
+    }
+    if (parsedAge < 18) {
+      return res.status(400).json({ error: 'LiveConnect is only for people aged 18 and above' });
+    }
+
+    const e164Phone = normalizePhoneToE164(phoneNumber, countryDialCode || '+91');
+    if (!e164Phone) {
+      return res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+    }
+
+    const permanentPhoneBan = findPermanentBanByIdentifier({ phone: e164Phone });
+    if (permanentPhoneBan && permanentPhoneBan.user_id !== userId) {
+      return res.status(403).json({
+        error: 'This phone number is associated with a permanently disabled account.',
+        code: 'PERMANENT_BAN_BLOCK',
+      });
+    }
+
+    const phoneHash = computePhoneHash(e164Phone);
+    const phoneClaimKey = computePhoneClaimKey(e164Phone);
+    const existingPhoneOwner = findOtherUserByPhone(phoneHash, e164Phone, userId);
+    if (existingPhoneOwner) {
+      return res.status(409).json({
+        error: 'This phone number is already registered with another LiveConnect account.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+    }
+
+    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+      | DbProfileRow
+      | undefined;
+    const previousPhoneHash = raw?.phone_number ? computePhoneClaimKey(raw.phone_number) : null;
+
+    const fallbackUsername =
+      raw?.username ||
+      (String(userRow?.email?.split('@')[0] || `user_${userId.slice(0, 8)}`)
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '') || `user_${userId.slice(0, 6)}`);
+
+    let safeUsername = fallbackUsername;
+    if (!raw) {
+      let suffix = 1;
+      while (getProfileByUsername(safeUsername)) {
+        safeUsername = `${fallbackUsername}_${suffix++}`;
+      }
+    }
+
+    let updated;
+    try {
+      updated = upsertProfile({
+        id: userId,
+        username: safeUsername,
+        display_name: raw?.display_name || safeUsername,
+        email: raw?.email ?? userRow?.email ?? null,
+        phone_number: e164Phone,
+        phone_hash: phoneHash,
+        age: parsedAge,
+      });
+    } catch (dbErr: any) {
+      if (String(dbErr?.message || '').toUpperCase().includes('UNIQUE')) {
+        return res.status(409).json({
+          error: 'This phone number is already registered with another LiveConnect account.',
+          code: 'PHONE_ALREADY_IN_USE',
+        });
+      }
+      throw dbErr;
+    }
+
+    serverProfilesStore.set(userId, updated);
+
+    return res.json({
+      success: true,
+      profile: updated,
+      phoneNumber: e164Phone,
+      phoneHash: phoneClaimKey,
+      previousPhoneHash,
+      selfMeta: {
+        hasProfileRow: true,
+        profileCompleted: true,
+        hasPhoneNumber: true,
+        phoneNumber: e164Phone,
+        phoneHash: phoneClaimKey,
+        maskedPhone: maskPhoneNumber(e164Phone),
+        age: parsedAge,
+        isPrivate: Boolean(updated.is_private),
+        findFriendsEnabled: raw ? Boolean(raw.find_friends_enabled ?? 1) : true,
+        useMyLocation: raw ? Boolean(raw.use_my_location ?? 1) : true,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update phone and age details' });
   }
 });
 

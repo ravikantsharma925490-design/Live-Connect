@@ -644,6 +644,28 @@ db.exec(`
     WHERE LOWER(email) = 'ravikantsharma92547@gmail.com';
 `);
 
+// Enforce 1 phone number = 1 account in SQLite (safe dedupe on legacy rows first)
+try {
+  db.exec(`
+    UPDATE profiles
+    SET phone_hash = NULL, phone_number = NULL
+    WHERE phone_number IS NOT NULL AND phone_number != ''
+      AND id NOT IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (PARTITION BY phone_number ORDER BY updated_at DESC, created_at DESC) as rn
+          FROM profiles
+          WHERE phone_number IS NOT NULL AND phone_number != ''
+        ) WHERE rn = 1
+      );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_phone_hash_unique
+      ON profiles(phone_hash)
+      WHERE phone_hash IS NOT NULL AND phone_hash != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_phone_number_unique
+      ON profiles(phone_number)
+      WHERE phone_number IS NOT NULL AND phone_number != '';
+  `);
+} catch {}
+
 // Seed default app_settings if missing
 const initSettingStmt = db.prepare(
   'INSERT OR IGNORE INTO app_settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)'
@@ -981,6 +1003,33 @@ export function getProfileByUsername(username: string) {
     .prepare('SELECT * FROM profiles WHERE LOWER(username) = LOWER(?) LIMIT 1')
     .get(username.trim()) as unknown as DbProfileRow | undefined;
   return formatProfile(row);
+}
+
+export function findOtherUserByPhone(
+  phoneHash: string | null | undefined,
+  e164Phone: string | null | undefined,
+  excludeUserId: string
+): { id: string; username: string } | null {
+  const cleanHash = typeof phoneHash === 'string' ? phoneHash.trim() : '';
+  const cleanPhone = typeof e164Phone === 'string' ? e164Phone.trim() : '';
+  if (!cleanHash && !cleanPhone) return null;
+
+  if (cleanHash && cleanPhone) {
+    const row = db
+      .prepare('SELECT id, username FROM profiles WHERE id != ? AND (phone_hash = ? OR phone_number = ?) LIMIT 1')
+      .get(excludeUserId, cleanHash, cleanPhone) as { id: string; username: string } | undefined;
+    return row || null;
+  }
+  if (cleanHash) {
+    const row = db
+      .prepare('SELECT id, username FROM profiles WHERE id != ? AND phone_hash = ? LIMIT 1')
+      .get(excludeUserId, cleanHash) as { id: string; username: string } | undefined;
+    return row || null;
+  }
+  const row = db
+    .prepare('SELECT id, username FROM profiles WHERE id != ? AND phone_number = ? LIMIT 1')
+    .get(excludeUserId, cleanPhone) as { id: string; username: string } | undefined;
+  return row || null;
 }
 
 export function upsertProfile(data: {

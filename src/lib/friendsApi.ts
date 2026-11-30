@@ -30,6 +30,30 @@ export async function fetchSelfProfileMeta(
   return data;
 }
 
+export async function preparePhoneForSaveApi(
+  payload: { phoneNumber: string; countryDialCode?: string },
+  explicitAuthHeaders?: Record<string, string>
+): Promise<{ success: boolean; phoneNumber?: string; phoneHash?: string; error?: string }> {
+  const authHeaders = explicitAuthHeaders || (await getAuthHeaders());
+  const res = await fetch('/api/profile/prepare-phone', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    return { success: false, error: data?.error || 'Invalid or duplicate phone number.' };
+  }
+  return {
+    success: true,
+    phoneNumber: data.phoneNumber,
+    phoneHash: data.phoneHash,
+  };
+}
+
 export async function completeRequiredProfileApi(payload: {
   phoneNumber: string;
   countryDialCode: string;
@@ -40,7 +64,16 @@ export async function completeRequiredProfileApi(payload: {
   avatarUrl?: string | null;
   gender?: string | null;
   country?: string | null;
-}): Promise<{ success: boolean; profile?: Profile; selfMeta?: SelfProfileMeta; error?: string }> {
+  isPrivate?: boolean;
+}): Promise<{
+  success: boolean;
+  profile?: Profile;
+  selfMeta?: SelfProfileMeta;
+  phoneNumber?: string;
+  phoneHash?: string;
+  previousPhoneHash?: string | null;
+  error?: string;
+}> {
   const authHeaders = await getAuthHeaders();
   const res = await fetch('/api/profile/complete-required', {
     method: 'POST',
@@ -58,6 +91,45 @@ export async function completeRequiredProfileApi(payload: {
     success: true,
     profile: data.profile,
     selfMeta: data.selfMeta,
+    phoneNumber: data.phoneNumber,
+    phoneHash: data.phoneHash,
+    previousPhoneHash: data.previousPhoneHash ?? null,
+  };
+}
+
+export async function updatePrivatePhoneAgeApi(payload: {
+  phoneNumber: string;
+  countryDialCode: string;
+  age: number;
+}): Promise<{
+  success: boolean;
+  profile?: Profile;
+  selfMeta?: SelfProfileMeta;
+  phoneNumber?: string;
+  phoneHash?: string;
+  previousPhoneHash?: string | null;
+  error?: string;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch('/api/profile/update-private', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    return { success: false, error: data?.error || 'Failed to update phone number and age.' };
+  }
+  return {
+    success: true,
+    profile: data.profile,
+    selfMeta: data.selfMeta,
+    phoneNumber: data.phoneNumber,
+    phoneHash: data.phoneHash,
+    previousPhoneHash: data.previousPhoneHash ?? null,
   };
 }
 
