@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { SplashScreen } from '@/src/components/ui/SplashScreen';
 import { useAuth } from '@/src/hooks/useAuth';
 import { usePresence } from '@/src/hooks/usePresence';
@@ -51,6 +51,7 @@ import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { sendMessageToFirestoreFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { isFamilyMembershipMuted } from '@/src/lib/family/constants';
+import { isConversationMuted } from '@/src/lib/conversationState';
 import { Profile, Message, UserReportSource } from '@/src/types';
 
 // Ensures the cinematic launch animation plays strictly once on cold app launch
@@ -147,14 +148,21 @@ function LiveConnectApp() {
   // Social Relations (Follow, Follow-Back, Mutual, Block/Unblock)
   const socialRelations = useSocialRelations(readyProfile);
 
-  // Real-time In-App Notifications (excluding blocked actors)
+  // Late-bound conversation mute check so useNotifications suppresses sound/push for muted chats
+  const isConvMutedRef = useRef<(conversationId: string) => boolean>(() => false);
+  const checkConversationMuted = useCallback(
+    (conversationId: string) => isConvMutedRef.current(conversationId),
+    []
+  );
+
+  // Real-time In-App Notifications (excluding blocked actors & muted conversations)
   const {
     notifications,
     unreadCount: unreadNotificationsCount,
     markAsRead: markNotificationAsRead,
     markAllAsRead: markAllNotificationsAsRead,
     deleteNotification,
-  } = useNotifications(readyUserId, socialRelations.isBlocked);
+  } = useNotifications(readyUserId, socialRelations.isBlocked, checkConversationMuted);
 
   const [isNotificationOpen, setIsNotificationOpen] = useState(false);
 
@@ -203,8 +211,17 @@ function LiveConnectApp() {
     searchUsers,
     startConversation,
     deleteConversation,
+    pinConversations,
+    muteConversations,
+    clearConversations,
+    batchDeleteConversations,
     markConversationAsRead,
   } = useConversations(readyUserId, activeTab, readyProfile);
+
+  isConvMutedRef.current = (conversationId: string) => {
+    const conv = conversations.find((c) => c.id === conversationId);
+    return isConversationMuted(conv);
+  };
 
   const officialChat = useOfficialChat(readyUserId);
 
@@ -667,6 +684,11 @@ function LiveConnectApp() {
               setIsProfileOpen(true);
             }}
             onDeleteConversation={deleteConversation}
+            onPinConversations={pinConversations}
+            onMuteConversations={muteConversations}
+            onClearConversations={clearConversations}
+            onBatchDeleteConversations={batchDeleteConversations}
+            onBlockUser={socialRelations.blockUser}
             isUserOnline={isUserOnline}
             getUserLastSeen={getUserLastSeen}
             getRelationStatus={socialRelations.getRelationStatus}

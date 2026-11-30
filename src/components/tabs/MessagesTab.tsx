@@ -1,7 +1,20 @@
-import React, { useState } from 'react';
-import { Search, MessageSquarePlus, Trash2, Pin, UserPlus } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import {
+  Search,
+  MessageSquarePlus,
+  Trash2,
+  Pin,
+  PinOff,
+  Bell,
+  BellOff,
+  Eraser,
+  Ban,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import {
   Conversation,
+  ConversationMuteDuration,
   Profile,
   CallType,
   UserRelationStatus,
@@ -9,12 +22,18 @@ import {
   OfficialMessage,
 } from '@/src/types';
 import { ConversationItem } from '../chat/ConversationItem';
+import {
+  ConversationActionMenu,
+  ActionMenuTargetKind,
+} from '../chat/ConversationActionMenu';
 import { ChatWindow } from '../chat/ChatWindow';
 import { OfficialChatWindow } from '../chat/OfficialChatWindow';
 import { ConversationSkeleton } from '../ui/LoadingSkeleton';
 import { EmptyState } from '../ui/EmptyState';
 import { VerifiedBadge } from '../ui/VerifiedBadge';
+import { Toast } from '../ui/Toast';
 import { OFFICIAL_CHAT_ID } from '@/src/hooks/useOfficialChat';
+import { isConversationMuted } from '@/src/lib/conversationState';
 import { cn, formatDate } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
@@ -43,6 +62,23 @@ interface MessagesTabProps {
   onStartCall: (peer: Profile, type: CallType) => void;
   onOpenProfileView: (profile: Profile) => void;
   onDeleteConversation?: (conversationId: string) => void;
+  onPinConversations?: (
+    conversationIds: string[],
+    pinned: boolean
+  ) => Promise<{
+    ok: boolean;
+    pinnedIds: string[];
+    skippedCount: number;
+    maxReached: boolean;
+    message?: string;
+  }>;
+  onMuteConversations?: (
+    conversationIds: string[],
+    duration: ConversationMuteDuration
+  ) => Promise<boolean>;
+  onClearConversations?: (conversationIds: string[]) => Promise<boolean>;
+  onBatchDeleteConversations?: (conversationIds: string[]) => Promise<boolean>;
+  onBlockUser?: (peerId: string) => Promise<boolean>;
   isUserOnline: (profile?: Profile | null) => boolean;
   getUserLastSeen: (profile?: Profile | null) => string;
   getRelationStatus?: (userId: string) => UserRelationStatus;
@@ -54,6 +90,26 @@ interface MessagesTabProps {
     reportedMessage?: ReportedMessageContext
   ) => void;
 }
+
+type ActionMenuState =
+  | {
+      kind: 'official';
+      anchorPoint: { x: number; y: number };
+      initialView: 'menu' | 'mute';
+      conversation?: null;
+    }
+  | {
+      kind: 'direct' | 'family' | 'group';
+      conversation: Conversation;
+      anchorPoint: { x: number; y: number };
+      initialView: 'menu' | 'mute';
+    }
+  | {
+      kind: 'bulk';
+      anchorPoint: { x: number; y: number };
+      initialView: 'mute';
+      conversation?: null;
+    };
 
 export const MessagesTab: React.FC<MessagesTabProps> = ({
   conversations,
@@ -69,6 +125,11 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   onStartCall,
   onOpenProfileView,
   onDeleteConversation,
+  onPinConversations,
+  onMuteConversations,
+  onClearConversations,
+  onBatchDeleteConversations,
+  onBlockUser,
   isUserOnline,
   getUserLastSeen,
   getRelationStatus,
@@ -81,20 +142,60 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   const [convToDelete, setConvToDelete] = useState<Conversation | null>(null);
   const [confirmDeleteOfficial, setConfirmDeleteOfficial] = useState(false);
 
+  // Action menu & confirmation dialogs
+  const [actionMenu, setActionMenu] = useState<ActionMenuState | null>(null);
+  const [clearTarget, setClearTarget] = useState<
+    | { kind: 'official' }
+    | { kind: 'single'; conversation: Conversation }
+    | { kind: 'bulk'; ids: string[] }
+    | null
+  >(null);
+  const [convToBlock, setConvToBlock] = useState<Conversation | null>(null);
+  const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
+
+  // Multi-select mode state
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  // Toast feedback
+  const [toastState, setToastState] = useState<{
+    type: 'info' | 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Official chat long press refs (600ms, 8px cancel tolerance)
+  const officialPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const officialLongPressTriggeredRef = useRef(false);
+  const officialTouchLongPressAtRef = useRef(0);
+  const officialStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const historyPushedForMultiSelectRef = useRef(false);
+
+  const showToast = useCallback((type: 'info' | 'success' | 'error', message: string) => {
+    setToastState({ type, message });
+  }, []);
+
+  useEffect(() => {
+    if (!toastState) return;
+    const timer = setTimeout(() => setToastState(null), 3400);
+    return () => clearTimeout(timer);
+  }, [toastState]);
+
   const isOfficialActive = Boolean(
     activeConversationId === OFFICIAL_CHAT_ID && officialChat?.isVisible
   );
 
-  const activeConversation = conversations.find(
-    (c) =>
-      c.id === activeConversationId ||
-      (c as any).original_id === activeConversationId ||
-      c.other_member?.id === activeConversationId
-  ) || null;
+  const activeConversation =
+    conversations.find(
+      (c) =>
+        c.id === activeConversationId ||
+        (c as any).original_id === activeConversationId ||
+        c.other_member?.id === activeConversationId
+    ) || null;
   const activePeerId = activeConversation?.other_member?.id;
-  const activeRelationStatus = activePeerId && getRelationStatus ? getRelationStatus(activePeerId) : undefined;
+  const activeRelationStatus =
+    activePeerId && getRelationStatus ? getRelationStatus(activePeerId) : undefined;
 
-  // On mobile view (<768px), hide list and show chat pane when either Official Chat or a DM is open
   const hasActiveChatOnMobile = Boolean(
     isOfficialActive || (activeConversationId && activeConversation)
   );
@@ -108,17 +209,277 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
         (officialChat.lastMessage?.text || '').toLowerCase().includes(q))
   );
 
-  const filteredConversations = conversations.filter((c) => {
-    if (!q) return true;
-    const name = c.other_member?.display_name || '';
-    const uname = c.other_member?.username || '';
-    const lastContent = c.last_message?.content || '';
-    return (
-      name.toLowerCase().includes(q) ||
-      uname.toLowerCase().includes(q) ||
-      lastContent.toLowerCase().includes(q)
-    );
-  });
+  const filteredConversations = useMemo(
+    () =>
+      conversations.filter((c) => {
+        if (!q) return true;
+        const name = c.other_member?.display_name || '';
+        const uname = c.other_member?.username || '';
+        const lastContent = c.last_message?.content || '';
+        return (
+          name.toLowerCase().includes(q) ||
+          uname.toLowerCase().includes(q) ||
+          lastContent.toLowerCase().includes(q)
+        );
+      }),
+    [conversations, q]
+  );
+
+  // Eligible conversations for multi-select (excludes Official Chat)
+  const eligibleIds = useMemo(
+    () =>
+      filteredConversations
+        .filter((c) => c.id !== OFFICIAL_CHAT_ID)
+        .map((c) => c.id),
+    [filteredConversations]
+  );
+
+  const allEligibleSelected =
+    eligibleIds.length > 0 && eligibleIds.every((id) => selectedIds.has(id));
+
+  // Prune any selected IDs that are no longer in the list
+  useEffect(() => {
+    if (!multiSelectMode) return;
+    const availableSet = new Set(conversations.map((c) => c.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (availableSet.has(id) && id !== OFFICIAL_CHAT_ID) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [conversations, multiSelectMode]);
+
+  const exitMultiSelect = useCallback((fromPopState = false) => {
+    setMultiSelectMode(false);
+    setSelectedIds(new Set());
+    if (!fromPopState && historyPushedForMultiSelectRef.current) {
+      historyPushedForMultiSelectRef.current = false;
+      try {
+        if (typeof window !== 'undefined' && window.history?.state?.liveconnectMultiSelect) {
+          window.history.back();
+        }
+      } catch {
+        // ignore
+      }
+    } else if (fromPopState) {
+      historyPushedForMultiSelectRef.current = false;
+    }
+  }, []);
+
+  const enterMultiSelect = useCallback((initialSelection: string[]) => {
+    const cleanIds = initialSelection.filter((id) => id && id !== OFFICIAL_CHAT_ID);
+    setSelectedIds(new Set(cleanIds));
+    setMultiSelectMode(true);
+    if (typeof window !== 'undefined' && window.history?.pushState && !historyPushedForMultiSelectRef.current) {
+      try {
+        window.history.pushState(
+          { ...(window.history.state || {}), liveconnectMultiSelect: true },
+          ''
+        );
+        historyPushedForMultiSelectRef.current = true;
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  // Handle Escape key and browser/Android back button while in multi-select mode
+  useEffect(() => {
+    if (!multiSelectMode) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !actionMenu && !clearTarget && !bulkDeleteIds) {
+        e.preventDefault();
+        exitMultiSelect(false);
+      }
+    };
+
+    const onPopState = () => {
+      if (historyPushedForMultiSelectRef.current) {
+        exitMultiSelect(true);
+      }
+    };
+
+    const onCordovaBack = (e: Event) => {
+      e.preventDefault();
+      exitMultiSelect(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('popstate', onPopState);
+    document.addEventListener('backbutton', onCordovaBack);
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('popstate', onPopState);
+      document.removeEventListener('backbutton', onCordovaBack);
+    };
+  }, [multiSelectMode, actionMenu, clearTarget, bulkDeleteIds, exitMultiSelect]);
+
+  useEffect(() => {
+    return () => {
+      if (officialPressTimerRef.current) {
+        clearTimeout(officialPressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const toggleConversationSelected = (convId: string) => {
+    if (convId === OFFICIAL_CHAT_ID) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(convId)) {
+        next.delete(convId);
+      } else {
+        next.add(convId);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllEligible = () => {
+    if (allEligibleSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(eligibleIds));
+    }
+  };
+
+  // Official chat long press handlers
+  const clearOfficialPressTimer = () => {
+    if (officialPressTimerRef.current) {
+      clearTimeout(officialPressTimerRef.current);
+      officialPressTimerRef.current = null;
+    }
+    officialStartPosRef.current = null;
+  };
+
+  const startOfficialPress = (x: number, y: number, isTouch: boolean) => {
+    if (multiSelectMode) return;
+    officialLongPressTriggeredRef.current = false;
+    officialStartPosRef.current = { x, y };
+    if (officialPressTimerRef.current) clearTimeout(officialPressTimerRef.current);
+    officialPressTimerRef.current = setTimeout(() => {
+      officialLongPressTriggeredRef.current = true;
+      if (isTouch) officialTouchLongPressAtRef.current = Date.now();
+      officialPressTimerRef.current = null;
+      try {
+        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          navigator.vibrate?.(40);
+        }
+      } catch {
+        // ignore
+      }
+      setActionMenu({
+        kind: 'official',
+        anchorPoint: { x, y },
+        initialView: 'menu',
+        conversation: null,
+      });
+    }, 600);
+  };
+
+  // Action handlers
+  const handlePinToggleIds = async (ids: string[], nextPinned: boolean) => {
+    if (!onPinConversations || ids.length === 0) return;
+    const res = await onPinConversations(ids, nextPinned);
+    if (!res.ok && res.maxReached) {
+      showToast('error', t('desc.maxPinnedChats', 'You can pin up to 3 chats'));
+      return;
+    }
+    if (res.ok && res.maxReached && res.skippedCount > 0 && res.pinnedIds.length > 0) {
+      showToast(
+        'info',
+        t('desc.bulkPinnedSummary', 'Pinned {pinned} chat(s). You can pin up to 3 chats.', {
+          pinned: res.pinnedIds.length,
+        })
+      );
+    }
+    if (multiSelectMode) {
+      exitMultiSelect(false);
+    }
+  };
+
+  const handleMuteIds = async (ids: string[], duration: ConversationMuteDuration) => {
+    if (!onMuteConversations || ids.length === 0) return;
+    const ok = await onMuteConversations(ids, duration);
+    if (ok) {
+      showToast(
+        'info',
+        duration === 'off'
+          ? t('desc.chatUnmuted', 'Notifications unmuted')
+          : t('desc.chatMuted', 'Notifications muted')
+      );
+    }
+    if (multiSelectMode) {
+      exitMultiSelect(false);
+    }
+  };
+
+  const confirmClearAction = async () => {
+    if (!clearTarget || busyAction) return;
+    setBusyAction(true);
+    try {
+      if (clearTarget.kind === 'official') {
+        if (officialChat) {
+          await officialChat.onClearChatForMe();
+          showToast('success', t('desc.chatCleared', 'Chat cleared'));
+        }
+      } else if (clearTarget.kind === 'single') {
+        if (onClearConversations) {
+          await onClearConversations([clearTarget.conversation.id]);
+          showToast('success', t('desc.chatCleared', 'Chat cleared'));
+        }
+      } else if (clearTarget.kind === 'bulk') {
+        if (onClearConversations && clearTarget.ids.length > 0) {
+          await onClearConversations(clearTarget.ids);
+          showToast('success', t('desc.chatCleared', 'Chat cleared'));
+        }
+        exitMultiSelect(false);
+      }
+    } finally {
+      setBusyAction(false);
+      setClearTarget(null);
+    }
+  };
+
+  const confirmBlockAction = async () => {
+    if (!convToBlock?.other_member?.id || !onBlockUser || busyAction) return;
+    setBusyAction(true);
+    try {
+      await onBlockUser(convToBlock.other_member.id);
+      if (activeConversationId === convToBlock.id) {
+        onSelectConversation(null);
+      }
+    } finally {
+      setBusyAction(false);
+      setConvToBlock(null);
+    }
+  };
+
+  const confirmBulkDeleteAction = async () => {
+    if (!bulkDeleteIds || bulkDeleteIds.length === 0 || busyAction) return;
+    setBusyAction(true);
+    try {
+      if (onBatchDeleteConversations) {
+        await onBatchDeleteConversations(bulkDeleteIds);
+      } else if (onDeleteConversation) {
+        for (const id of bulkDeleteIds) {
+          onDeleteConversation(id);
+        }
+      }
+      exitMultiSelect(false);
+    } finally {
+      setBusyAction(false);
+      setBulkDeleteIds(null);
+    }
+  };
 
   const confirmDelete = () => {
     if (convToDelete && onDeleteConversation) {
@@ -136,6 +497,22 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
     }
   };
 
+  // Multi-select aggregate state for Pin & Mute buttons
+  const selectedConvs = useMemo(
+    () => conversations.filter((c) => selectedIds.has(c.id)),
+    [conversations, selectedIds]
+  );
+  const allSelectedPinned =
+    selectedConvs.length > 0 && selectedConvs.every((c) => Boolean(c.is_pinned));
+  const allSelectedMuted =
+    selectedConvs.length > 0 && selectedConvs.every((c) => isConversationMuted(c));
+
+  const getRowTargetKind = (conv: Conversation): ActionMenuTargetKind => {
+    if (conv.type === 'family') return 'family';
+    if (conv.type === 'group') return 'group';
+    return 'direct';
+  };
+
   const officialPreviewText = (() => {
     const last = officialChat?.lastMessage;
     if (!last) return 'Official updates from LiveConnect';
@@ -146,7 +523,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
 
   return (
     <div className="flex-1 flex h-full overflow-hidden relative">
-      {/* Delete Conversation Confirmation Modal */}
+      {/* Delete Conversation Confirmation Modal (Single) */}
       {convToDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
           <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
@@ -159,22 +536,158 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                 {t('desc.deleteConversationTitle', 'Delete Conversation?')}
               </h3>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                {convToDelete.other_member?.display_name || convToDelete.other_member?.username || 'User'}
+                {convToDelete.other_member?.display_name ||
+                  convToDelete.other_member?.username ||
+                  'User'}
               </p>
             </div>
 
             <div className="grid grid-cols-2 gap-2 pt-2">
               <button
+                type="button"
                 onClick={() => setConvToDelete(null)}
-                className="py-2.5 px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 font-semibold text-xs text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+                className="py-2.5 px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 font-semibold text-xs text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
               >
                 {t('action.cancel', 'Cancel')}
               </button>
               <button
+                type="button"
                 onClick={confirmDelete}
-                className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 transition-all active:scale-95"
+                className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 transition-all active:scale-95 cursor-pointer"
               >
                 {t('action.delete', 'Delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Delete Conversations Confirmation Modal */}
+      {bulkDeleteIds && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
+              <Trash2 className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1">
+              <h3 className="text-base font-bold text-neutral-900 dark:text-neutral-100">
+                {t('desc.bulkDeleteTitle', 'Delete {count} chats?', {
+                  count: bulkDeleteIds.length,
+                })}
+              </h3>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                {t(
+                  'desc.clearChatConfirm',
+                  'This clears messages for you only. New messages sent later will appear normally.'
+                )}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-2">
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => setBulkDeleteIds(null)}
+                className="py-2.5 px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 font-semibold text-xs text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+              >
+                {t('action.cancel', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={confirmBulkDeleteAction}
+                className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 transition-all active:scale-95 cursor-pointer disabled:opacity-60"
+              >
+                {t('action.delete', 'Delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clear Chat Confirmation Modal (Single, Official, or Bulk) */}
+      {clearTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 flex items-center justify-center mx-auto">
+              <Eraser className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-base font-bold text-neutral-900 dark:text-neutral-100">
+                {clearTarget.kind === 'bulk'
+                  ? t('desc.bulkClearTitle', 'Clear {count} chats?', {
+                      count: clearTarget.ids.length,
+                    })
+                  : t('desc.clearChatTitle', 'Clear Chat?')}
+              </h3>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                {t(
+                  'desc.clearChatConfirm',
+                  'This clears messages for you only. New messages sent later will appear normally.'
+                )}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => setClearTarget(null)}
+                className="py-2.5 px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 font-semibold text-xs text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+              >
+                {t('action.cancel', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={confirmClearAction}
+                className="py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-500/20 transition-all active:scale-95 cursor-pointer disabled:opacity-60"
+              >
+                {t('action.clearChat', 'Clear Chat')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Block User Confirmation Modal */}
+      {convToBlock && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+              <Ban className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-base font-bold text-neutral-900 dark:text-neutral-100">
+                {t('desc.blockUserConfirmTitle', 'Block this user?')}
+              </h3>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                {t(
+                  'desc.blockUserConfirmDesc',
+                  'Block this user? They will not be able to message you.'
+                )}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => setConvToBlock(null)}
+                className="py-2.5 px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 font-semibold text-xs text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+              >
+                {t('action.cancel', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={confirmBlockAction}
+                className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 transition-all active:scale-95 cursor-pointer disabled:opacity-60"
+              >
+                {t('action.block', 'Block')}
               </button>
             </div>
           </div>
@@ -218,50 +731,224 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
         </div>
       )}
 
+      {/* Long Press / Context Menu */}
+      {actionMenu && (
+        <ConversationActionMenu
+          isOpen
+          initialView={actionMenu.initialView}
+          targetKind={actionMenu.kind}
+          conversation={actionMenu.conversation}
+          anchorPoint={actionMenu.anchorPoint}
+          selectedCount={selectedIds.size}
+          onClose={() => setActionMenu(null)}
+          onPinToggle={
+            actionMenu.kind !== 'official' && actionMenu.kind !== 'bulk' && actionMenu.conversation
+              ? () => {
+                  const conv = actionMenu.conversation;
+                  void handlePinToggleIds([conv.id], !conv.is_pinned);
+                }
+              : undefined
+          }
+          onMuteSelect={(duration) => {
+            if (actionMenu.kind === 'bulk') {
+              void handleMuteIds(Array.from(selectedIds), duration);
+            } else if (actionMenu.conversation) {
+              void handleMuteIds([actionMenu.conversation.id], duration);
+            }
+          }}
+          onUnmute={
+            actionMenu.kind !== 'official' && actionMenu.kind !== 'bulk' && actionMenu.conversation
+              ? () => {
+                  void handleMuteIds([actionMenu.conversation.id], 'off');
+                }
+              : undefined
+          }
+          onClearChat={() => {
+            if (actionMenu.kind === 'official') {
+              setClearTarget({ kind: 'official' });
+            } else if (actionMenu.conversation) {
+              setClearTarget({ kind: 'single', conversation: actionMenu.conversation });
+            }
+          }}
+          onSelectAll={
+            actionMenu.kind !== 'official' && actionMenu.kind !== 'bulk'
+              ? () => enterMultiSelect(eligibleIds)
+              : undefined
+          }
+          onBlock={
+            actionMenu.kind === 'direct' && actionMenu.conversation?.other_member?.id
+              ? () => setConvToBlock(actionMenu.conversation)
+              : undefined
+          }
+          onDelete={() => {
+            if (actionMenu.kind === 'official') {
+              setConfirmDeleteOfficial(true);
+            } else if (actionMenu.kind === 'direct' && actionMenu.conversation) {
+              setConvToDelete(actionMenu.conversation);
+            }
+          }}
+        />
+      )}
+
       {/* Conversation List Column */}
       <div
         className={`${
           hasActiveChatOnMobile ? 'hidden md:flex' : 'flex'
         } flex-col w-full md:w-80 lg:w-96 h-full bg-white dark:bg-neutral-900 border-e border-neutral-200 dark:border-neutral-800 shrink-0`}
       >
-        {/* Messages Header */}
-        <div className="p-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
-          <div>
-            <h2 className="text-xl font-extrabold text-neutral-900 dark:text-neutral-100 tracking-tight">
-              {t('title.messages', 'Messages')}
-            </h2>
-            <p className="text-xs text-neutral-500 font-medium">
-              {conversations.length} • {t('nav.messages', 'Messages')}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {onOpenAddFriends && (
+        {/* Header: Standard vs Multi-Select Action Bar */}
+        {multiSelectMode ? (
+          <div className="p-3.5 border-b border-neutral-200 dark:border-neutral-800 bg-blue-50/70 dark:bg-blue-950/20 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
-                onClick={onOpenAddFriends}
-                title="Add Friends"
-                aria-label="Add Friends"
-                className="relative p-2.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 transition-all hover:scale-105 active:scale-95 cursor-pointer"
+                onClick={() => exitMultiSelect(false)}
+                aria-label={t('action.close', 'Close')}
+                className="p-2 rounded-xl text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
               >
-                <UserPlus className="w-4 h-4" />
-                {incomingRequestsCount > 0 && (
-                  <span className="absolute -top-1 -end-1 min-w-4 h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums shadow-xs">
-                    {incomingRequestsCount > 99 ? '99+' : incomingRequestsCount}
-                  </span>
+                <X className="w-4 h-4" />
+              </button>
+              <span className="text-sm font-bold text-neutral-900 dark:text-neutral-100 truncate tabular-nums">
+                {t('desc.selectedCount', '{count} selected', { count: selectedIds.size })}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={toggleSelectAllEligible}
+                className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-100/70 dark:hover:bg-blue-900/40 transition-colors cursor-pointer"
+              >
+                {allEligibleSelected
+                  ? t('action.deselectAll', 'Deselect all')
+                  : t('action.selectAll', 'Select all')}
+              </button>
+
+              <button
+                type="button"
+                disabled={selectedIds.size === 0}
+                onClick={() =>
+                  void handlePinToggleIds(Array.from<string>(selectedIds), !allSelectedPinned)
+                }
+                title={
+                  allSelectedPinned
+                    ? t('action.unpinChat', 'Unpin')
+                    : t('action.pinChat', 'Pin')
+                }
+                aria-label={
+                  allSelectedPinned
+                    ? t('action.unpinChat', 'Unpin')
+                    : t('action.pinChat', 'Pin')
+                }
+                className="p-2 rounded-xl text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                {allSelectedPinned ? (
+                  <PinOff className="w-4 h-4" />
+                ) : (
+                  <Pin className="w-4 h-4" />
                 )}
               </button>
-            )}
-            <button
-              onClick={onOpenSearch}
-              title={t('action.newChat', 'New Chat')}
-              className="p-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-500/20 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-xs font-semibold"
-            >
-              <MessageSquarePlus className="w-4 h-4" />
-              <span>{t('action.newChat', 'New Chat')}</span>
-            </button>
+
+              <button
+                type="button"
+                disabled={selectedIds.size === 0}
+                onClick={(e) => {
+                  const ids = Array.from<string>(selectedIds);
+                  if (allSelectedMuted) {
+                    void handleMuteIds(ids, 'off');
+                  } else {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setActionMenu({
+                      kind: 'bulk',
+                      initialView: 'mute',
+                      anchorPoint: { x: rect.left, y: rect.bottom + 6 },
+                      conversation: null,
+                    });
+                  }
+                }}
+                title={
+                  allSelectedMuted
+                    ? t('action.unmute', 'Unmute')
+                    : t('action.mute', 'Mute')
+                }
+                aria-label={
+                  allSelectedMuted
+                    ? t('action.unmute', 'Unmute')
+                    : t('action.mute', 'Mute')
+                }
+                className="p-2 rounded-xl text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                {allSelectedMuted ? (
+                  <Bell className="w-4 h-4" />
+                ) : (
+                  <BellOff className="w-4 h-4" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={selectedIds.size === 0}
+                onClick={() =>
+                  setClearTarget({ kind: 'bulk', ids: Array.from<string>(selectedIds) })
+                }
+                title={t('action.clearChat', 'Clear Chat')}
+                aria-label={t('action.clearChat', 'Clear Chat')}
+                className="p-2 rounded-xl text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Eraser className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                disabled={selectedIds.size === 0}
+                onClick={() => setBulkDeleteIds(Array.from<string>(selectedIds))}
+                title={t('action.delete', 'Delete')}
+                aria-label={t('action.delete', 'Delete')}
+                className="p-2 rounded-xl text-red-600 dark:text-red-400 hover:bg-red-100/70 dark:hover:bg-red-950/50 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="p-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
+            <div>
+              <h2 className="text-xl font-extrabold text-neutral-900 dark:text-neutral-100 tracking-tight">
+                {t('title.messages', 'Messages')}
+              </h2>
+              <p className="text-xs text-neutral-500 font-medium">
+                {conversations.length} • {t('nav.messages', 'Messages')}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {onOpenAddFriends && (
+                <button
+                  type="button"
+                  onClick={onOpenAddFriends}
+                  title="Add Friends"
+                  aria-label="Add Friends"
+                  className="relative p-2.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 transition-all hover:scale-105 active:scale-95 cursor-pointer"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  {incomingRequestsCount > 0 && (
+                    <span className="absolute -top-1 -end-1 min-w-4 h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums shadow-xs">
+                      {incomingRequestsCount > 99 ? '99+' : incomingRequestsCount}
+                    </span>
+                  )}
+                </button>
+              )}
+              <button
+                onClick={onOpenSearch}
+                title={t('action.newChat', 'New Chat')}
+                className="p-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-500/20 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
+              >
+                <MessageSquarePlus className="w-4 h-4" />
+                <span>{t('action.newChat', 'New Chat')}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Search Filter Input */}
         <div className="px-4 py-2.5">
@@ -279,25 +966,68 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
 
         {/* Conversation Items List */}
         <div className="flex-1 overflow-y-auto px-2 py-1 pb-24 md:pb-4 space-y-1">
-          {/* Pinned Verified Official LiveConnect Chat */}
+          {/* Pinned Verified Official LiveConnect Chat (excluded from multi-select) */}
           {showPinnedOfficialRow && officialChat && (
             <div
               role="button"
               tabIndex={0}
-              onClick={() => onSelectConversation(OFFICIAL_CHAT_ID)}
+              onClick={(e) => {
+                if (officialLongPressTriggeredRef.current) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  officialLongPressTriggeredRef.current = false;
+                  return;
+                }
+                if (multiSelectMode) return;
+                onSelectConversation(OFFICIAL_CHAT_ID);
+              }}
               onKeyDown={(e) => {
+                if (multiSelectMode) return;
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   onSelectConversation(OFFICIAL_CHAT_ID);
                 }
               }}
+              onTouchStart={(e) => {
+                if (e.touches.length === 1) {
+                  startOfficialPress(e.touches[0].clientX, e.touches[0].clientY, true);
+                }
+              }}
+              onTouchMove={(e) => {
+                if (!officialStartPosRef.current || !e.touches[0]) return;
+                const dx = Math.abs(e.touches[0].clientX - officialStartPosRef.current.x);
+                const dy = Math.abs(e.touches[0].clientY - officialStartPosRef.current.y);
+                if (dx > 8 || dy > 8) clearOfficialPressTimer();
+              }}
+              onTouchEnd={clearOfficialPressTimer}
+              onTouchCancel={clearOfficialPressTimer}
+              onMouseDown={(e) => {
+                if (e.button === 0) startOfficialPress(e.clientX, e.clientY, false);
+              }}
+              onMouseMove={(e) => {
+                if (!officialStartPosRef.current) return;
+                const dx = Math.abs(e.clientX - officialStartPosRef.current.x);
+                const dy = Math.abs(e.clientY - officialStartPosRef.current.y);
+                if (dx > 8 || dy > 8) clearOfficialPressTimer();
+              }}
+              onMouseUp={clearOfficialPressTimer}
+              onMouseLeave={clearOfficialPressTimer}
               onContextMenu={(e) => {
                 e.preventDefault();
-                setConfirmDeleteOfficial(true);
+                clearOfficialPressTimer();
+                if (Date.now() - officialTouchLongPressAtRef.current < 800) return;
+                if (multiSelectMode) return;
+                setActionMenu({
+                  kind: 'official',
+                  anchorPoint: { x: e.clientX, y: e.clientY },
+                  initialView: 'menu',
+                  conversation: null,
+                });
               }}
               className={cn(
-                'w-full text-start p-3 rounded-2xl flex items-center gap-3 transition-all relative group cursor-pointer select-none border',
-                isOfficialActive
+                'w-full text-start p-3 rounded-2xl flex items-center gap-3 transition-all relative group select-none border',
+                multiSelectMode ? 'opacity-60 cursor-default' : 'cursor-pointer',
+                isOfficialActive && !multiSelectMode
                   ? 'bg-blue-600 text-white border-blue-500 shadow-md shadow-blue-500/10'
                   : 'bg-sky-50/70 dark:bg-sky-950/20 hover:bg-sky-100/70 dark:hover:bg-sky-950/35 border-sky-200/70 dark:border-sky-800/40 text-neutral-900 dark:text-neutral-100'
               )}
@@ -312,7 +1042,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                   title="Pinned"
                   className={cn(
                     'absolute -bottom-1 -end-1 w-5 h-5 rounded-full flex items-center justify-center border shadow-xs',
-                    isOfficialActive
+                    isOfficialActive && !multiSelectMode
                       ? 'bg-white text-blue-600 border-blue-600'
                       : 'bg-white dark:bg-neutral-900 text-sky-600 dark:text-sky-400 border-sky-200 dark:border-sky-800'
                   )}
@@ -327,21 +1057,23 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                     <h4
                       className={cn(
                         'font-bold text-sm truncate',
-                        isOfficialActive ? 'text-white' : 'text-neutral-900 dark:text-neutral-100'
+                        isOfficialActive && !multiSelectMode
+                          ? 'text-white'
+                          : 'text-neutral-900 dark:text-neutral-100'
                       )}
                     >
                       LiveConnect
                     </h4>
                     <VerifiedBadge
                       size="xs"
-                      className={isOfficialActive ? 'text-white' : undefined}
+                      className={isOfficialActive && !multiSelectMode ? 'text-white' : undefined}
                     />
                   </div>
                   {officialChat.lastMessage?.createdAt && (
                     <span
                       className={cn(
                         'text-[11px] shrink-0 font-medium tabular-nums',
-                        isOfficialActive ? 'text-blue-100' : 'text-neutral-400'
+                        isOfficialActive && !multiSelectMode ? 'text-blue-100' : 'text-neutral-400'
                       )}
                     >
                       {formatDate(officialChat.lastMessage.createdAt)}
@@ -353,30 +1085,36 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                   <p
                     className={cn(
                       'text-xs truncate flex-1 min-w-0',
-                      isOfficialActive ? 'text-blue-100' : 'text-neutral-600 dark:text-neutral-400'
+                      isOfficialActive && !multiSelectMode
+                        ? 'text-blue-100'
+                        : 'text-neutral-600 dark:text-neutral-400'
                     )}
                   >
                     {officialPreviewText}
                   </p>
 
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setConfirmDeleteOfficial(true);
-                    }}
-                    title="Delete Official Chat for me"
-                    className={cn(
-                      'hidden sm:flex opacity-0 group-hover:opacity-100 p-1.5 rounded-xl transition-all shrink-0 cursor-pointer',
-                      isOfficialActive
-                        ? 'hover:bg-blue-700 text-white'
-                        : 'hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400 text-neutral-400'
-                    )}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {!multiSelectMode && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setConfirmDeleteOfficial(true);
+                      }}
+                      title="Delete Official Chat for me"
+                      className={cn(
+                        'hidden sm:flex opacity-0 group-hover:opacity-100 p-1.5 rounded-xl transition-all shrink-0 cursor-pointer',
+                        isOfficialActive
+                          ? 'hover:bg-blue-700 text-white'
+                          : 'hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400 text-neutral-400'
+                      )}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
 
-                  {!isOfficialActive && officialChat.unreadCount > 0 && (
+                  {!(isOfficialActive && !multiSelectMode) && officialChat.unreadCount > 0 && (
                     <span className="shrink-0 px-2 py-0.5 text-[11px] font-bold rounded-full min-w-[20px] text-center shadow-sm bg-blue-600 text-white tabular-nums">
                       {officialChat.unreadCount > 99 ? '99+' : officialChat.unreadCount}
                     </span>
@@ -396,8 +1134,19 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                 isSelected={conv.id === activeConversationId}
                 isOnline={isUserOnline(conv.other_member)}
                 currentUserId={currentUser?.id}
+                isMultiSelectMode={multiSelectMode}
+                isChecked={selectedIds.has(conv.id)}
+                onToggleSelect={() => toggleConversationSelected(conv.id)}
                 onSelect={() => onSelectConversation(conv.id)}
                 onDelete={() => setConvToDelete(conv)}
+                onOpenActionMenu={(targetConv, point) =>
+                  setActionMenu({
+                    kind: getRowTargetKind(targetConv) as 'direct' | 'family' | 'group',
+                    conversation: targetConv,
+                    anchorPoint: point,
+                    initialView: 'menu',
+                  })
+                }
               />
             ))
           ) : conversations.length === 0 ? (
@@ -451,7 +1200,14 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
           />
         )}
       </div>
+
+      {toastState && (
+        <Toast
+          type={toastState.type}
+          message={toastState.message}
+          onClose={() => setToastState(null)}
+        />
+      )}
     </div>
   );
 };
-

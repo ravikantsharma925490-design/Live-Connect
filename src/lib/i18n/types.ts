@@ -68,6 +68,11 @@ export type TranslationKeys = {
   'action.remove': string;
   'action.random': string;
   'action.callOtherDevice': string;
+  'action.pinChat'?: string;
+  'action.unpinChat'?: string;
+  'action.clearChat'?: string;
+  'action.selectAll'?: string;
+  'action.deselectAll'?: string;
 
   // Screen Titles & Headers
   'title.messages': string;
@@ -127,6 +132,23 @@ export type TranslationKeys = {
   'desc.deleteConversationTitle': string;
   'desc.clearMessagesTitle': string;
   'desc.clearAllCallsTitle': string;
+  'desc.clearChatTitle'?: string;
+  'desc.clearChatConfirm'?: string;
+  'desc.blockUserConfirmTitle'?: string;
+  'desc.blockUserConfirmDesc'?: string;
+  'desc.maxPinnedChats'?: string;
+  'desc.bulkPinnedSummary'?: string;
+  'desc.bulkDeleteTitle'?: string;
+  'desc.bulkClearTitle'?: string;
+  'desc.muteNotificationsTitle'?: string;
+  'desc.selectedCount'?: string;
+  'desc.chatMuted'?: string;
+  'desc.chatUnmuted'?: string;
+  'desc.chatCleared'?: string;
+  'mute.1h'?: string;
+  'mute.8h'?: string;
+  'mute.1w'?: string;
+  'mute.always'?: string;
 
   // Labels & Categories
   'label.followers': string;
@@ -249,6 +271,11 @@ export const EN_DICT: TranslationKeys = {
   'action.remove': 'Remove',
   'action.random': 'Random',
   'action.callOtherDevice': 'Call Other Device',
+  'action.pinChat': 'Pin',
+  'action.unpinChat': 'Unpin',
+  'action.clearChat': 'Clear Chat',
+  'action.selectAll': 'Select all',
+  'action.deselectAll': 'Deselect all',
   'title.messages': 'Messages',
   'title.callsAndContacts': 'Calls & Contacts',
   'title.callHistory': 'Call History',
@@ -304,6 +331,23 @@ export const EN_DICT: TranslationKeys = {
   'desc.deleteConversationTitle': 'Delete Conversation?',
   'desc.clearMessagesTitle': 'Clear All Messages?',
   'desc.clearAllCallsTitle': 'Clear All Calls?',
+  'desc.clearChatTitle': 'Clear Chat?',
+  'desc.clearChatConfirm': 'This clears messages for you only. New messages sent later will appear normally.',
+  'desc.blockUserConfirmTitle': 'Block this user?',
+  'desc.blockUserConfirmDesc': 'Block this user? They will not be able to message you.',
+  'desc.maxPinnedChats': 'You can pin up to 3 chats',
+  'desc.bulkPinnedSummary': 'Pinned {pinned} chat(s). You can pin up to 3 chats.',
+  'desc.bulkDeleteTitle': 'Delete {count} chats?',
+  'desc.bulkClearTitle': 'Clear {count} chats?',
+  'desc.muteNotificationsTitle': 'Mute notifications',
+  'desc.selectedCount': '{count} selected',
+  'desc.chatMuted': 'Notifications muted',
+  'desc.chatUnmuted': 'Notifications unmuted',
+  'desc.chatCleared': 'Chat cleared',
+  'mute.1h': '1 hour',
+  'mute.8h': '8 hours',
+  'mute.1w': '1 week',
+  'mute.always': 'Always',
   'label.followers': 'Followers',
   'label.following': 'Following',
   'label.chat': 'Chat',

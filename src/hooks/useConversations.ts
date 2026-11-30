@@ -9,7 +9,7 @@ import {
   limit,
   onSnapshot,
 } from 'firebase/firestore';
-import { Conversation, Profile, Message } from '@/src/types';
+import { Conversation, ConversationMuteDuration, Profile, Message } from '@/src/types';
 import { notificationService } from '@/src/lib/notification-service';
 import {
   db,
@@ -25,9 +25,19 @@ import {
   searchPublicProfilesFs,
   createOrGetDirectConversationFs,
   markMessagesAsReadFs,
+  updateInboxPinBatchFs,
+  updateInboxMuteBatchFs,
+  clearUserInboxBatchFs,
+  deleteUserInboxBatchFs,
 } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getDeterministicDirectConvId } from '@/src/lib/utils';
+import {
+  MAX_PINNED_CHATS,
+  computeConvMuteValuesClient,
+  isConversationMuted,
+  sortConversations,
+} from '@/src/lib/conversationState';
 
 export { getDeterministicDirectConvId };
 
@@ -227,6 +237,17 @@ export function cleanAndDeduplicateConversations(convs: Conversation[], userId?:
         const newestUpdatedAt =
           cTime >= existingTime ? c.updated_at || existing.updated_at : existing.updated_at || c.updated_at;
 
+        const mergedPinned = c.is_pinned !== undefined ? c.is_pinned : existing.is_pinned;
+        const mergedPinnedAt = mergedPinned ? c.pinned_at || existing.pinned_at || null : null;
+        const mergedMutedAlways = c.is_muted_always !== undefined ? c.is_muted_always : existing.is_muted_always;
+        const mergedMutedUntil = c.muted_until !== undefined ? c.muted_until : existing.muted_until;
+        const mergedClearedAt = c.cleared_at || existing.cleared_at || null;
+        const mergedClearedMs = mergedClearedAt ? new Date(mergedClearedAt).getTime() : 0;
+        const filteredLastMsg =
+          newestLastMsg && (!mergedClearedMs || new Date(newestLastMsg.created_at || 0).getTime() > mergedClearedMs)
+            ? newestLastMsg
+            : undefined;
+
         directByOtherId.set(otherMemberId, {
           ...existing,
           ...c,
@@ -235,19 +256,21 @@ export function cleanAndDeduplicateConversations(convs: Conversation[], userId?:
           canonical_id: canonicalId,
           alias_ids: combinedAliases,
           other_member: c.other_member || existing.other_member,
-          last_message: newestLastMsg,
+          last_message: filteredLastMsg,
           updated_at: newestUpdatedAt,
-          unread_count: Math.max(existing.unread_count || 0, c.unread_count || 0),
+          unread_count: filteredLastMsg ? Math.max(existing.unread_count || 0, c.unread_count || 0) : 0,
+          is_pinned: mergedPinned,
+          pinned_at: mergedPinnedAt,
+          is_muted_always: mergedMutedAlways,
+          muted_until: mergedMutedUntil,
+          is_muted: isConversationMuted({ is_muted_always: mergedMutedAlways, muted_until: mergedMutedUntil }),
+          cleared_at: mergedClearedAt,
         } as any);
       }
     }
   }
 
-  return Array.from(directByOtherId.values()).sort((a, b) => {
-    const timeA = Math.max(new Date(a.updated_at || 0).getTime(), new Date(a.last_message?.created_at || 0).getTime());
-    const timeB = Math.max(new Date(b.updated_at || 0).getTime(), new Date(b.last_message?.created_at || 0).getTime());
-    return timeB - timeA;
-  });
+  return sortConversations(Array.from(directByOtherId.values()));
 }
 
 function saveLocalConversations(userId: string | undefined, convs: Conversation[]) {
@@ -316,6 +339,12 @@ export function useConversations(
               prev[i].pinned_message_id === c.pinned_message_id &&
               prev[i].pinned_message?.id === c.pinned_message?.id &&
               prev[i].updated_at === c.updated_at &&
+              Boolean(prev[i].is_pinned) === Boolean(c.is_pinned) &&
+              (prev[i].pinned_at || null) === (c.pinned_at || null) &&
+              Boolean(prev[i].is_muted_always) === Boolean(c.is_muted_always) &&
+              (prev[i].muted_until || null) === (c.muted_until || null) &&
+              Boolean(prev[i].is_muted) === Boolean(c.is_muted) &&
+              (prev[i].cleared_at || null) === (c.cleared_at || null) &&
               Boolean(prev[i].other_member?.is_verified) === Boolean(c.other_member?.is_verified) &&
               (prev[i].member_ids?.length || 0) === (c.member_ids?.length || 0)
           );
@@ -400,7 +429,7 @@ export function useConversations(
             ) {
               if (isViewing) {
                 markConversationAsRead(c.id);
-              } else {
+              } else if (!isConversationMuted(c)) {
                 notificationService.sendNotification({
                   title: c.other_member?.display_name || 'New LiveConnect Message',
                   body: c.last_message.content || 'You have received a new message.',
@@ -429,19 +458,11 @@ export function useConversations(
           }
         });
 
-        return Array.from(combinedMap.values())
-          .map((c) => (isActivelyViewing(c.id) ? { ...c, unread_count: 0 } : c))
-          .sort((a, b) => {
-            const timeA = Math.max(
-              new Date(a.updated_at || 0).getTime(),
-              new Date(a.last_message?.created_at || 0).getTime()
-            );
-            const timeB = Math.max(
-              new Date(b.updated_at || 0).getTime(),
-              new Date(b.last_message?.created_at || 0).getTime()
-            );
-            return timeB - timeA;
-          });
+        return sortConversations(
+          Array.from(combinedMap.values()).map((c) =>
+            isActivelyViewing(c.id) ? { ...c, unread_count: 0 } : c
+          )
+        );
       });
     },
     [currentUserId, markConversationAsRead, updateConversationsState]
@@ -722,12 +743,32 @@ export function useConversations(
       };
       window.addEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
 
+      const handleLocalConvCleared = (e: any) => {
+        const ids: string[] = Array.isArray(e?.detail?.conversationIds)
+          ? e.detail.conversationIds
+          : e?.detail?.conversationId
+          ? [e.detail.conversationId]
+          : [];
+        const clearedAtIso: string = e?.detail?.clearedAt || new Date().toISOString();
+        if (!ids.length) return;
+        const idSet = new Set(ids);
+        updateConversationsState((prev) =>
+          prev.map((c) =>
+            idSet.has(c.id)
+              ? { ...c, last_message: undefined, unread_count: 0, cleared_at: clearedAtIso }
+              : c
+          )
+        );
+      };
+      window.addEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
+
       return () => {
         unsub();
         window.removeEventListener('liveconnect_conversation_message', handleLocalConvMessage);
         window.removeEventListener('liveconnect_conversation_created', handleLocalConvCreated);
         window.removeEventListener('liveconnect_messages_read_sync', handleLocalReadSync);
         window.removeEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
+        window.removeEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
       };
     }
 
@@ -764,8 +805,8 @@ export function useConversations(
               }
               return prev;
             }
-            return prev
-              .map((c) =>
+            return sortConversations(
+              prev.map((c) =>
                 c.id === newMsg.conversation_id
                   ? {
                       ...c,
@@ -779,11 +820,7 @@ export function useConversations(
                     }
                   : c
               )
-              .sort(
-                (a, b) =>
-                  Math.max(new Date(b.updated_at || 0).getTime(), new Date(b.last_message?.created_at || 0).getTime()) -
-                  Math.max(new Date(a.updated_at || 0).getTime(), new Date(a.last_message?.created_at || 0).getTime())
-              );
+            );
           });
         } else if (data.type === 'message_pinned' && data.conversationId) {
           updateConversationsState((prev) =>
@@ -854,8 +891,8 @@ export function useConversations(
           }
           return prev;
         }
-        return prev
-          .map((c) => {
+        return sortConversations(
+          prev.map((c) => {
             if (c.id === convId) {
               return {
                 ...c,
@@ -870,17 +907,7 @@ export function useConversations(
             }
             return c;
           })
-          .sort((a, b) => {
-            const timeA = Math.max(
-              new Date(a.updated_at || 0).getTime(),
-              new Date(a.last_message?.created_at || 0).getTime()
-            );
-            const timeB = Math.max(
-              new Date(b.updated_at || 0).getTime(),
-              new Date(b.last_message?.created_at || 0).getTime()
-            );
-            return timeB - timeA;
-          });
+        );
       });
     };
 
@@ -935,14 +962,34 @@ export function useConversations(
       );
     };
 
+    const handleLocalConvCleared = (e: any) => {
+      const ids: string[] = Array.isArray(e?.detail?.conversationIds)
+        ? e.detail.conversationIds
+        : e?.detail?.conversationId
+        ? [e.detail.conversationId]
+        : [];
+      const clearedAtIso: string = e?.detail?.clearedAt || new Date().toISOString();
+      if (!ids.length) return;
+      const idSet = new Set(ids);
+      updateConversationsState((prev) =>
+        prev.map((c) =>
+          idSet.has(c.id)
+            ? { ...c, last_message: undefined, unread_count: 0, cleared_at: clearedAtIso }
+            : c
+        )
+      );
+    };
+
     window.addEventListener('liveconnect_conversation_message', handleLocalConvMessage);
     window.addEventListener('liveconnect_conversation_created', handleLocalConvCreated);
     window.addEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
+    window.addEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
 
     return () => {
       window.removeEventListener('liveconnect_conversation_message', handleLocalConvMessage);
       window.removeEventListener('liveconnect_conversation_created', handleLocalConvCreated);
       window.removeEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
+      window.removeEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
       clearInterval(pollInterval);
       if (msgBusRef.current) {
         msgBusRef.current.close();
@@ -1241,6 +1288,302 @@ export function useConversations(
     }
   };
 
+  const pinConversations = useCallback(
+    async (
+      conversationIds: string[],
+      pinned: boolean
+    ): Promise<{ ok: boolean; pinnedIds: string[]; skippedCount: number; maxReached: boolean; message?: string }> => {
+      if (!currentUserId || conversationIds.length === 0) {
+        return { ok: false, pinnedIds: [], skippedCount: 0, maxReached: false };
+      }
+
+      const uniqueIds = Array.from(new Set(conversationIds.filter(Boolean)));
+      const currentList = convRef.current;
+      const otherUserIds: Record<string, string> = {};
+      uniqueIds.forEach((id) => {
+        const c = currentList.find((x) => x.id === id);
+        if (c?.other_member?.id) otherUserIds[id] = c.other_member.id;
+      });
+
+      let targetPinUpdates: Array<{ id: string; isPinned: boolean; pinnedAt: string | null }> = [];
+      let skippedCount = 0;
+
+      if (!pinned) {
+        targetPinUpdates = uniqueIds.map((id) => ({ id, isPinned: false, pinnedAt: null }));
+      } else {
+        let currentPinnedCount = currentList.filter((c) => Boolean(c.is_pinned)).length;
+        const baseTime = Date.now();
+        uniqueIds.forEach((id, idx) => {
+          const existing = currentList.find((c) => c.id === id);
+          if (existing?.is_pinned) {
+            targetPinUpdates.push({ id, isPinned: true, pinnedAt: existing.pinned_at || new Date(baseTime + idx).toISOString() });
+            return;
+          }
+          if (currentPinnedCount >= MAX_PINNED_CHATS) {
+            skippedCount++;
+            return;
+          }
+          currentPinnedCount++;
+          targetPinUpdates.push({ id, isPinned: true, pinnedAt: new Date(baseTime + idx).toISOString() });
+        });
+
+        if (targetPinUpdates.length === 0 && skippedCount > 0) {
+          return {
+            ok: false,
+            pinnedIds: [],
+            skippedCount,
+            maxReached: true,
+            message: 'You can pin up to 3 chats',
+          };
+        }
+      }
+
+      const prevSnapshot = currentList;
+      const updateMap = new Map(targetPinUpdates.map((u) => [u.id, u]));
+      updateConversationsState((prev) =>
+        sortConversations(
+          prev.map((c) => {
+            const u = updateMap.get(c.id);
+            return u ? { ...c, is_pinned: u.isPinned, pinned_at: u.pinnedAt } : c;
+          })
+        )
+      );
+
+      try {
+        const authHeaders = await getAuthHeaders();
+        const isSingle = uniqueIds.length === 1;
+        const endpoint = isSingle ? '/api/conversations/pin-chat' : '/api/conversations/batch/pin';
+        const payload = isSingle
+          ? { conversationId: uniqueIds[0], pinned, otherUserId: otherUserIds[uniqueIds[0]] }
+          : { conversationIds: uniqueIds, pinned, otherUserIds };
+
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify(payload),
+        }).catch(() => null);
+
+        if (res && res.status === 400) {
+          const errJson = await res.json().catch(() => ({}));
+          if (errJson?.code === 'MAX_PINNED_REACHED') {
+            updateConversationsState(prevSnapshot);
+            return {
+              ok: false,
+              pinnedIds: [],
+              skippedCount: uniqueIds.length,
+              maxReached: true,
+              message: errJson.error || 'You can pin up to 3 chats',
+            };
+          }
+        }
+
+        if (isFirebaseSessionActive(currentUserId)) {
+          await updateInboxPinBatchFs(currentUserId, targetPinUpdates).catch(() => {});
+        }
+
+        const pinnedIds = targetPinUpdates.filter((u) => u.isPinned).map((u) => u.id);
+        return {
+          ok: true,
+          pinnedIds,
+          skippedCount,
+          maxReached: skippedCount > 0,
+        };
+      } catch (err: any) {
+        console.error('Error pinning conversations:', err?.message);
+        updateConversationsState(prevSnapshot);
+        return { ok: false, pinnedIds: [], skippedCount: 0, maxReached: false };
+      }
+    },
+    [currentUserId, updateConversationsState]
+  );
+
+  const muteConversations = useCallback(
+    async (conversationIds: string[], duration: ConversationMuteDuration): Promise<boolean> => {
+      if (!currentUserId || conversationIds.length === 0) return false;
+      const uniqueIds = Array.from(new Set(conversationIds.filter(Boolean)));
+      const currentList = convRef.current;
+      const otherUserIds: Record<string, string> = {};
+      uniqueIds.forEach((id) => {
+        const c = currentList.find((x) => x.id === id);
+        if (c?.other_member?.id) otherUserIds[id] = c.other_member.id;
+      });
+
+      const { isMutedAlways, mutedUntil } = computeConvMuteValuesClient(duration);
+      const isMuted = isMutedAlways || Boolean(mutedUntil);
+      const idSet = new Set(uniqueIds);
+
+      updateConversationsState((prev) =>
+        prev.map((c) =>
+          idSet.has(c.id)
+            ? { ...c, is_muted_always: isMutedAlways, muted_until: mutedUntil, is_muted: isMuted }
+            : c
+        )
+      );
+
+      try {
+        const authHeaders = await getAuthHeaders();
+        const isSingle = uniqueIds.length === 1;
+        const endpoint = isSingle ? '/api/conversations/mute' : '/api/conversations/batch/mute';
+        const payload = isSingle
+          ? { conversationId: uniqueIds[0], duration, otherUserId: otherUserIds[uniqueIds[0]] }
+          : { conversationIds: uniqueIds, duration, otherUserIds };
+
+        await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+
+        if (isFirebaseSessionActive(currentUserId)) {
+          await updateInboxMuteBatchFs(currentUserId, uniqueIds, isMutedAlways, mutedUntil).catch(() => {});
+        }
+        return true;
+      } catch (err: any) {
+        console.error('Error muting conversations:', err?.message);
+        return false;
+      }
+    },
+    [currentUserId, updateConversationsState]
+  );
+
+  const clearConversations = useCallback(
+    async (conversationIds: string[]): Promise<boolean> => {
+      if (!currentUserId || conversationIds.length === 0) return false;
+      const uniqueIds = Array.from(new Set(conversationIds.filter(Boolean)));
+      const currentList = convRef.current;
+      const otherUserIds: Record<string, string> = {};
+      const allCacheIds: string[] = [];
+
+      let latestTs = Date.now();
+      uniqueIds.forEach((id) => {
+        allCacheIds.push(id);
+        const c = currentList.find((x) => x.id === id);
+        if (c?.other_member?.id) {
+          otherUserIds[id] = c.other_member.id;
+          allCacheIds.push(getDeterministicDirectConvId(currentUserId, c.other_member.id));
+        }
+        if (Array.isArray((c as any)?.alias_ids)) {
+          (c as any).alias_ids.forEach((aid: string) => {
+            if (aid) allCacheIds.push(aid);
+          });
+        }
+        if (c?.last_message?.created_at) {
+          const lmMs = new Date(c.last_message.created_at).getTime();
+          if (Number.isFinite(lmMs) && lmMs >= latestTs) latestTs = lmMs + 1;
+        }
+      });
+
+      const clearedAtIso = new Date(latestTs).toISOString();
+      const idSet = new Set(uniqueIds);
+
+      if (typeof window !== 'undefined') {
+        Array.from(new Set(allCacheIds)).forEach((cid) => {
+          try {
+            localStorage.setItem(`liveconnect_cleared_at_${cid}`, clearedAtIso);
+            localStorage.removeItem(`liveconnect_msgs_${cid}`);
+          } catch {}
+        });
+        window.dispatchEvent(
+          new CustomEvent('liveconnect_conversation_cleared', {
+            detail: { conversationIds: Array.from(new Set(allCacheIds)), clearedAt: clearedAtIso },
+          })
+        );
+      }
+
+      updateConversationsState((prev) =>
+        prev.map((c) =>
+          idSet.has(c.id)
+            ? { ...c, last_message: undefined, unread_count: 0, cleared_at: clearedAtIso }
+            : c
+        )
+      );
+
+      try {
+        const authHeaders = await getAuthHeaders();
+        const isSingle = uniqueIds.length === 1;
+        const endpoint = isSingle ? '/api/conversations/clear' : '/api/conversations/batch/clear';
+        const payload = isSingle
+          ? { conversationId: uniqueIds[0], otherUserId: otherUserIds[uniqueIds[0]] }
+          : { conversationIds: uniqueIds, otherUserIds };
+
+        await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+
+        if (isFirebaseSessionActive(currentUserId)) {
+          await clearUserInboxBatchFs(currentUserId, uniqueIds, clearedAtIso).catch(() => {});
+        }
+        return true;
+      } catch (err: any) {
+        console.error('Error clearing conversations:', err?.message);
+        return false;
+      }
+    },
+    [currentUserId, updateConversationsState]
+  );
+
+  const batchDeleteConversations = useCallback(
+    async (conversationIds: string[]): Promise<boolean> => {
+      if (!currentUserId || conversationIds.length === 0) return false;
+      const uniqueIds = Array.from(new Set(conversationIds.filter(Boolean)));
+      const currentList = convRef.current;
+      const idsToDelete = new Set<string>(uniqueIds);
+
+      uniqueIds.forEach((id) => {
+        recordDeletedConvId(currentUserId, id);
+        const c = currentList.find((x) => x.id === id);
+        if (c?.other_member?.id) {
+          const canonical = getDeterministicDirectConvId(currentUserId, c.other_member.id);
+          recordDeletedConvId(currentUserId, canonical);
+          idsToDelete.add(canonical);
+        }
+        if (Array.isArray((c as any)?.alias_ids)) {
+          (c as any).alias_ids.forEach((aid: string) => {
+            if (aid) {
+              recordDeletedConvId(currentUserId, aid);
+              idsToDelete.add(aid);
+            }
+          });
+        }
+      });
+
+      updateConversationsState((prev) => prev.filter((c) => !idsToDelete.has(c.id)));
+      if (activeConvIdRef.current && idsToDelete.has(activeConvIdRef.current)) {
+        setActiveConversationId(null);
+        if (typeof window !== 'undefined') {
+          localStorage.removeItem(`liveconnect_active_conv_${currentUserId}`);
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        idsToDelete.forEach((cid) => {
+          localStorage.removeItem(`liveconnect_msgs_${cid}`);
+          localStorage.removeItem(`liveconnect_deleted_ids_${cid}`);
+        });
+      }
+
+      try {
+        const authHeaders = await getAuthHeaders();
+        await fetch('/api/conversations/batch/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ conversationIds: Array.from(idsToDelete) }),
+        }).catch(() => {});
+
+        if (isFirebaseSessionActive(currentUserId)) {
+          await deleteUserInboxBatchFs(currentUserId, Array.from(idsToDelete)).catch(() => {});
+        }
+        return true;
+      } catch (err: any) {
+        console.error('Error batch deleting conversations:', err?.message);
+        return false;
+      }
+    },
+    [currentUserId, updateConversationsState]
+  );
+
   const activeConversation = conversations.find((c) => c.id === activeConversationId) || null;
 
   const updateConversation = useCallback(
@@ -1251,9 +1594,9 @@ export function useConversations(
         if (idx !== -1) {
           const next = [...prev];
           next[idx] = { ...next[idx], ...updatedConv };
-          return next;
+          return sortConversations(next);
         }
-        return [updatedConv, ...prev];
+        return sortConversations([updatedConv, ...prev]);
       });
     },
     [updateConversationsState]
@@ -1269,6 +1612,10 @@ export function useConversations(
     searchUsers,
     startConversation,
     deleteConversation,
+    pinConversations,
+    muteConversations,
+    clearConversations,
+    batchDeleteConversations,
     markConversationAsRead,
     updateConversation,
   };

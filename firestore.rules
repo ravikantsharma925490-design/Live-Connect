@@ -267,6 +267,7 @@ service cloud.firestore {
                'name', 'description', 'avatarUrl', 'groupOwnerId', 'myRole',
                'lastMessageId', 'lastMessageContent', 'lastMessageSenderId', 'lastMessageAt',
                'unreadCount', 'isRemoved', 'removalAdminName', 'removalAdminUsername', 'removedAt',
+               'isPinned', 'pinnedAt', 'mutedUntil', 'isMutedAlways', 'clearedAt',
                'createdAt', 'updatedAt'
              ]) &&
              data.id == convId && isValidId(data.id) &&
@@ -290,6 +291,11 @@ service cloud.firestore {
              isOptionalString(data, 'removalAdminName', 80) &&
              isOptionalString(data, 'removalAdminUsername', 32) &&
              isOptionalString(data, 'removedAt', 64) &&
+             (!('isPinned' in data) || data.isPinned is bool) &&
+             isOptionalString(data, 'pinnedAt', 64) &&
+             isOptionalString(data, 'mutedUntil', 64) &&
+             (!('isMutedAlways' in data) || data.isMutedAlways is bool) &&
+             isOptionalString(data, 'clearedAt', 64) &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
@@ -832,12 +838,13 @@ service cloud.firestore {
                        incoming().ownerId == existing().ownerId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt == request.time && (
-                         // Tier 1: Inbox owner updates unreadCount, removal flags, or local summary
+                         // Tier 1: Inbox owner updates unreadCount, removal flags, pin/mute/clear state, or local summary
                          (isOwner(userId) &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
                             'unreadCount', 'lastMessageId', 'lastMessageContent', 'lastMessageSenderId',
                             'lastMessageAt', 'isRemoved', 'removalAdminName', 'removalAdminUsername', 'removedAt',
-                            'name', 'description', 'avatarUrl', 'myRole', 'otherDisplayName', 'otherUsername', 'otherAvatarUrl', 'updatedAt'
+                            'name', 'description', 'avatarUrl', 'myRole', 'otherDisplayName', 'otherUsername', 'otherAvatarUrl',
+                            'isPinned', 'pinnedAt', 'mutedUntil', 'isMutedAlways', 'clearedAt', 'updatedAt'
                           ])) ||
                          // Tier 2: Active conversation member updates peer's last message preview & unread count
                          (isConversationMember(conversationId) &&

@@ -26,12 +26,18 @@ import {
 } from '@/src/lib/firebase/client';
 import { generateUUID } from '@/src/lib/utils';
 
-export function useNotifications(currentUserId?: string, isBlocked?: (userId: string) => boolean) {
+export function useNotifications(
+  currentUserId?: string,
+  isBlocked?: (userId: string) => boolean,
+  isConversationMuted?: (conversationId: string) => boolean
+) {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const initialLoadDoneRef = useRef<boolean>(false);
   const busRef = useRef<BroadcastChannel | null>(null);
+  const isConvMutedRef = useRef(isConversationMuted);
+  isConvMutedRef.current = isConversationMuted;
 
   const fetchNotifications = useCallback(async () => {
     if (!currentUserId) {
@@ -69,7 +75,11 @@ export function useNotifications(currentUserId?: string, isBlocked?: (userId: st
 
         if (initialLoadDoneRef.current) {
           rawNotifs.forEach((notif) => {
-            if (!seenIdsRef.current.has(notif.id) && !notif.is_read) {
+            const isMutedMsg =
+              notif.type === 'message' &&
+              Boolean(notif.reference_id) &&
+              Boolean(isConvMutedRef.current?.(notif.reference_id!));
+            if (!seenIdsRef.current.has(notif.id) && !notif.is_read && !isMutedMsg) {
               notificationService.sendNotification({
                 title: notif.title || 'LiveConnect Notification',
                 body: notif.message || 'You have a new update',
@@ -142,7 +152,11 @@ export function useNotifications(currentUserId?: string, isBlocked?: (userId: st
 
           if (initialLoadDoneRef.current) {
             list.forEach((notif) => {
-              if (!seenIdsRef.current.has(notif.id) && !notif.is_read) {
+              const isMutedMsg =
+                notif.type === 'message' &&
+                Boolean(notif.reference_id) &&
+                Boolean(isConvMutedRef.current?.(notif.reference_id!));
+              if (!seenIdsRef.current.has(notif.id) && !notif.is_read && !isMutedMsg) {
                 notificationService.sendNotification({
                   title: notif.title || 'LiveConnect Notification',
                   body: notif.message || 'You have a new update',

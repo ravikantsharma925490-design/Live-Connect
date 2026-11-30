@@ -153,9 +153,13 @@ export interface Profile {
   updated_at: string;
 }
 
+export type ConversationMuteDuration = '1h' | '8h' | '1w' | 'always' | 'off';
+
 export interface Conversation {
   id: string;
-  type: 'direct';
+  type: 'direct' | 'group' | 'family';
+  name?: string | null;
+  avatar_url?: string | null;
   pinned_message_id?: string | null;
   pinned_message?: Message | null;
   created_at: string;
@@ -165,6 +169,12 @@ export interface Conversation {
   unread_count?: number;
   member_ids?: string[];
   members_meta?: Record<string, Profile>;
+  is_pinned?: boolean;
+  pinned_at?: string | null;
+  muted_until?: string | null;
+  is_muted_always?: boolean;
+  is_muted?: boolean;
+  cleared_at?: string | null;
 }
 
 export interface Message {

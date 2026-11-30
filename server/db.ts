@@ -621,6 +621,15 @@ ensureColumn('families', 'suspended_reason', 'TEXT');
 ensureColumn('families', 'suspended_at', 'TEXT');
 ensureColumn('families', 'suspended_by', 'TEXT');
 
+ensureColumn('family_members', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('family_members', 'pinned_at', 'TEXT');
+
+ensureColumn('conversation_members', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversation_members', 'pinned_at', 'TEXT');
+ensureColumn('conversation_members', 'muted_until', 'TEXT');
+ensureColumn('conversation_members', 'is_muted_always', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversation_members', 'cleared_at', 'TEXT');
+
 ensureColumn('sessions', 'token_scope', "TEXT NOT NULL DEFAULT 'full'");
 ensureColumn('sessions', 'device_id', 'TEXT');
 
@@ -638,6 +647,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_profiles_phone_hash ON profiles(phone_hash);
   CREATE INDEX IF NOT EXISTS idx_profiles_location ON profiles(country, region, city);
   CREATE INDEX IF NOT EXISTS idx_profiles_find_friends ON profiles(find_friends_enabled);
+  CREATE INDEX IF NOT EXISTS idx_conv_members_user_pinned ON conversation_members(user_id, is_pinned, pinned_at);
   UPDATE users SET status = 'suspended', ban_until = COALESCE(ban_until, banned_until)
     WHERE banned_until IS NOT NULL AND banned_until != '' AND status = 'active';
   UPDATE users SET role = 'admin', admin_role = 'super_admin'

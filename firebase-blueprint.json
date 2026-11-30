@@ -175,6 +175,11 @@
         "removalAdminName": { "type": "string", "maxLength": 80 },
         "removalAdminUsername": { "type": "string", "maxLength": 32 },
         "removedAt": { "type": "string", "maxLength": 64 },
+        "isPinned": { "type": "boolean" },
+        "pinnedAt": { "type": "string", "maxLength": 64 },
+        "mutedUntil": { "type": "string", "maxLength": 64 },
+        "isMutedAlways": { "type": "boolean" },
+        "clearedAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

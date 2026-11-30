@@ -25,54 +25,78 @@ import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback;
 public class AdMobInterstitialPlugin extends Plugin {
     private static final String TAG = "AdMobInterstitialPlugin";
     private static final String DEFAULT_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-4584671817749395/4409988993";
+    private static final String TEST_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712";
 
     private InterstitialAd mInterstitialAd = null;
     private boolean isLoading = false;
     private boolean isSdkInitialized = false;
+    private boolean isTestMode = false;
     private String lastAdUnitId = DEFAULT_INTERSTITIAL_AD_UNIT_ID;
+
+    private String resolveAdUnitId(String requestedAdUnitId) {
+        if (isTestMode) {
+            return TEST_INTERSTITIAL_AD_UNIT_ID;
+        }
+        if (requestedAdUnitId == null || requestedAdUnitId.trim().isEmpty()) {
+            return DEFAULT_INTERSTITIAL_AD_UNIT_ID;
+        }
+        return requestedAdUnitId.trim();
+    }
 
     @PluginMethod
     public void initialize(final PluginCall call) {
-        try {
-            if (isSdkInitialized) {
-                JSObject ret = new JSObject();
-                ret.put("success", true);
-                call.resolve(ret);
-                return;
-            }
+        final boolean requestedTestMode = Boolean.TRUE.equals(call.getBoolean("testMode", false));
+        if (requestedTestMode != this.isTestMode) {
+            this.isTestMode = requestedTestMode;
+            this.mInterstitialAd = null;
+            this.lastAdUnitId = resolveAdUnitId(this.lastAdUnitId);
+        }
 
-            MobileAds.initialize(getContext(), new OnInitializationCompleteListener() {
-                @Override
-                public void onInitializationComplete(@NonNull InitializationStatus initializationStatus) {
-                    isSdkInitialized = true;
-                    Log.d(TAG, "Google Mobile Ads SDK initialized successfully");
-                    // Preload first interstitial ad
-                    loadInternal(lastAdUnitId, null);
+        if (isSdkInitialized) {
+            JSObject ret = new JSObject();
+            ret.put("success", true);
+            ret.put("testMode", isTestMode);
+            call.resolve(ret);
+            return;
+        }
+
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    MobileAds.initialize(getContext(), new OnInitializationCompleteListener() {
+                        @Override
+                        public void onInitializationComplete(@NonNull InitializationStatus initializationStatus) {
+                            isSdkInitialized = true;
+                            Log.d(TAG, "Google Mobile Ads SDK initialized successfully (testMode=" + isTestMode + ")");
+                            loadInternal(resolveAdUnitId(lastAdUnitId), null);
+                            JSObject ret = new JSObject();
+                            ret.put("success", true);
+                            ret.put("testMode", isTestMode);
+                            call.resolve(ret);
+                        }
+                    });
+                } catch (Exception e) {
+                    Log.e(TAG, "Error initializing MobileAds SDK", e);
                     JSObject ret = new JSObject();
-                    ret.put("success", true);
+                    ret.put("success", false);
+                    ret.put("error", e.getMessage());
                     call.resolve(ret);
                 }
-            });
-        } catch (Exception e) {
-            Log.e(TAG, "Error initializing MobileAds SDK", e);
-            JSObject ret = new JSObject();
-            ret.put("success", false);
-            ret.put("error", e.getMessage());
-            call.resolve(ret);
-        }
+            }
+        });
     }
 
     @PluginMethod
     public void loadInterstitial(final PluginCall call) {
-        String adUnitId = call.getString("adUnitId", DEFAULT_INTERSTITIAL_AD_UNIT_ID);
-        if (adUnitId == null || adUnitId.trim().isEmpty()) {
-            adUnitId = DEFAULT_INTERSTITIAL_AD_UNIT_ID;
-        }
+        String adUnitId = resolveAdUnitId(call.getString("adUnitId", DEFAULT_INTERSTITIAL_AD_UNIT_ID));
         this.lastAdUnitId = adUnitId;
         loadInternal(adUnitId, call);
     }
 
-    private synchronized void loadInternal(final String adUnitId, final PluginCall call) {
+    private synchronized void loadInternal(final String rawAdUnitId, final PluginCall call) {
+        final String adUnitId = resolveAdUnitId(rawAdUnitId);
+
         if (mInterstitialAd != null) {
             Log.d(TAG, "Interstitial ad already ready in memory");
             if (call != null) {
@@ -159,7 +183,7 @@ public class AdMobInterstitialPlugin extends Plugin {
     public void showInterstitial(final PluginCall call) {
         if (mInterstitialAd == null) {
             Log.d(TAG, "Interstitial Ad is not ready yet, requesting background load");
-            String adUnitId = call.getString("adUnitId", lastAdUnitId);
+            String adUnitId = resolveAdUnitId(call.getString("adUnitId", lastAdUnitId));
             loadInternal(adUnitId, null);
             JSObject ret = new JSObject();
             ret.put("success", true);
@@ -169,35 +193,46 @@ public class AdMobInterstitialPlugin extends Plugin {
             return;
         }
 
+        final android.app.Activity activity = getActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            Log.w(TAG, "Activity unavailable for showing interstitial ad");
+            JSObject ret = new JSObject();
+            ret.put("success", false);
+            ret.put("shown", false);
+            ret.put("reason", "activity_unavailable");
+            call.resolve(ret);
+            return;
+        }
+
         final InterstitialAd adToShow = mInterstitialAd;
 
-        adToShow.setFullScreenContentCallback(new FullScreenContentCallback() {
-            @Override
-            public void onAdDismissedFullScreenContent() {
-                Log.d(TAG, "Interstitial Ad dismissed by user, preloading next ad");
-                mInterstitialAd = null;
-                preloadNextAd();
-            }
-
-            @Override
-            public void onAdFailedToShowFullScreenContent(AdError adError) {
-                Log.w(TAG, "Interstitial Ad failed to show: " + adError.getMessage());
-                mInterstitialAd = null;
-                preloadNextAd();
-            }
-
-            @Override
-            public void onAdShowedFullScreenContent() {
-                Log.d(TAG, "Interstitial Ad showed full screen content");
-                mInterstitialAd = null;
-            }
-        });
-
-        getActivity().runOnUiThread(new Runnable() {
+        activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    adToShow.show(getActivity());
+                    adToShow.setFullScreenContentCallback(new FullScreenContentCallback() {
+                        @Override
+                        public void onAdDismissedFullScreenContent() {
+                            Log.d(TAG, "Interstitial Ad dismissed by user, preloading next ad");
+                            mInterstitialAd = null;
+                            preloadNextAd();
+                        }
+
+                        @Override
+                        public void onAdFailedToShowFullScreenContent(@NonNull AdError adError) {
+                            Log.w(TAG, "Interstitial Ad failed to show: " + adError.getMessage());
+                            mInterstitialAd = null;
+                            preloadNextAd();
+                        }
+
+                        @Override
+                        public void onAdShowedFullScreenContent() {
+                            Log.d(TAG, "Interstitial Ad showed full screen content");
+                            mInterstitialAd = null;
+                        }
+                    });
+
+                    adToShow.show(activity);
                     JSObject ret = new JSObject();
                     ret.put("success", true);
                     ret.put("shown", true);
@@ -220,7 +255,7 @@ public class AdMobInterstitialPlugin extends Plugin {
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override
             public void run() {
-                loadInternal(lastAdUnitId, null);
+                loadInternal(resolveAdUnitId(lastAdUnitId), null);
             }
         }, 1500);
     }

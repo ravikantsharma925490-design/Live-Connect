@@ -182,6 +182,40 @@ function loadCombinedLocalMessages(candidateIds: string[]): ClientMessage[] {
   return cleanAndDeduplicateMessages(all, candidateIds[0] || null);
 }
 
+function getClearedAtKey(convId: string) {
+  return `liveconnect_cleared_at_${convId}`;
+}
+
+function getEffectiveClearedAtMs(convId: string | null, convClearedAt?: string | null, candidateIds?: string[]): number {
+  let maxMs = convClearedAt ? new Date(convClearedAt).getTime() : 0;
+  if (!Number.isFinite(maxMs)) maxMs = 0;
+  if (typeof window !== 'undefined') {
+    const ids = candidateIds && candidateIds.length > 0 ? candidateIds : convId ? [convId] : [];
+    for (const id of ids) {
+      if (!id) continue;
+      try {
+        const raw = localStorage.getItem(getClearedAtKey(id));
+        if (raw) {
+          const ts = new Date(raw).getTime();
+          if (Number.isFinite(ts) && ts > maxMs) maxMs = ts;
+        }
+      } catch {}
+    }
+  }
+  return maxMs;
+}
+
+function setLocalClearedAt(ids: string[], iso: string) {
+  if (typeof window === 'undefined') return;
+  for (const id of ids) {
+    if (!id) continue;
+    try {
+      localStorage.setItem(getClearedAtKey(id), iso);
+      localStorage.removeItem(getLocalMsgCacheKey(id));
+    } catch {}
+  }
+}
+
 function saveLocalMessages(convId: string | null, msgs: ClientMessage[]) {
   if (typeof window === 'undefined' || !convId) return;
   try {
@@ -308,7 +342,10 @@ export function useMessages(
 
     if (conversationId) {
       const candidateIds = getCandidateConvIdsRef.current();
-      const cached = loadCombinedLocalMessages(candidateIds);
+      const clearedMs = getEffectiveClearedAtMs(conversationId, conversationObjRef.current?.cleared_at, candidateIds);
+      const cached = loadCombinedLocalMessages(candidateIds).filter(
+        (m) => !clearedMs || new Date(m.created_at || 0).getTime() > clearedMs
+      );
       knownMsgIdsRef.current = new Set(cached.map((m) => m.id));
       setMessages(cached);
       if (cached.length > 0) {
@@ -331,7 +368,12 @@ export function useMessages(
           return prev;
         }
 
-        const cleanNext = cleanAndDeduplicateMessages(next, conversationId);
+        const candidateIds = getCandidateConvIdsRef.current();
+        const clearedMs = getEffectiveClearedAtMs(conversationId, conversationObjRef.current?.cleared_at, candidateIds);
+        const filteredNext = clearedMs
+          ? next.filter((m) => m.is_pending || new Date(m.created_at || 0).getTime() > clearedMs)
+          : next;
+        const cleanNext = cleanAndDeduplicateMessages(filteredNext, conversationId);
 
         if (prev.length === cleanNext.length) {
           const isIdentical = cleanNext.every(
@@ -350,7 +392,6 @@ export function useMessages(
           }
         }
 
-        const candidateIds = getCandidateConvIdsRef.current();
         candidateIds.forEach((cId) => {
           saveLocalMessages(cId, cleanNext);
         });
@@ -618,6 +659,8 @@ export function useMessages(
           let newlyReadOwnMsgIds: string[] = [];
           let lastSnapTimeMs = 0;
 
+          const candidateIds = getCandidateConvIdsRef.current();
+          const clearedMs = getEffectiveClearedAtMs(conversationId, conversationObjRef.current?.cleared_at, candidateIds);
           const remoteList: ClientMessage[] = [];
           snap.forEach((docSnap) => {
             if (deletedSet.has(docSnap.id)) return;
@@ -649,6 +692,11 @@ export function useMessages(
 
             if (mapped.sender_id === currentUserId && mapped.is_read && existing && !existing.is_read) {
               newlyReadOwnMsgIds.push(mapped.id);
+            }
+
+            const resolvedCreatedMs = new Date(mapped.created_at || 0).getTime();
+            if (clearedMs && Number.isFinite(resolvedCreatedMs) && resolvedCreatedMs <= clearedMs) {
+              return;
             }
 
             remoteList.push({
@@ -740,14 +788,45 @@ export function useMessages(
         typingUnsubs.push(unsubTyping);
       });
 
+      const handleExternalClear = (e: any) => {
+        const targetId = e?.detail?.conversationId;
+        const ids = Array.isArray(e?.detail?.conversationIds) ? e.detail.conversationIds : targetId ? [targetId] : [];
+        const currentCandidates = getCandidateConvIdsRef.current();
+        if (ids.some((id: string) => currentCandidates.includes(id))) {
+          const clearedIso = e?.detail?.clearedAt || new Date().toISOString();
+          setLocalClearedAt(currentCandidates, clearedIso);
+          updateMessagesState([]);
+        }
+      };
+      if (typeof window !== 'undefined') {
+        window.addEventListener('liveconnect_conversation_cleared', handleExternalClear);
+      }
+
       return () => {
         unsubMsgs();
         typingUnsubs.forEach((u) => u());
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('liveconnect_conversation_cleared', handleExternalClear);
+        }
         if (typingTimeoutRef.current) {
           clearTimeout(typingTimeoutRef.current);
           typingTimeoutRef.current = null;
         }
       };
+    }
+
+    const handleExternalClearNonFs = (e: any) => {
+      const targetId = e?.detail?.conversationId;
+      const ids = Array.isArray(e?.detail?.conversationIds) ? e.detail.conversationIds : targetId ? [targetId] : [];
+      const currentCandidates = getCandidateConvIdsRef.current();
+      if (ids.some((id: string) => currentCandidates.includes(id))) {
+        const clearedIso = e?.detail?.clearedAt || new Date().toISOString();
+        setLocalClearedAt(currentCandidates, clearedIso);
+        updateMessagesState([]);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('liveconnect_conversation_cleared', handleExternalClearNonFs);
     }
 
     const candidateSet = new Set(getCandidateConvIds());
@@ -938,6 +1017,9 @@ export function useMessages(
 
     return () => {
       clearInterval(pollInterval);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('liveconnect_conversation_cleared', handleExternalClearNonFs);
+      }
       if (typingTimeoutRef.current) {
         clearTimeout(typingTimeoutRef.current);
         typingTimeoutRef.current = null;
@@ -1274,33 +1356,46 @@ export function useMessages(
     [conversationId, currentUserId, updateMessagesState]
   );
 
-  // Clear all messages in the active conversation
+  // Clear all messages in the active conversation (per-user only)
   const clearAllMessages = useCallback(async (): Promise<boolean> => {
     if (!conversationId) return false;
 
     try {
+      const candidateIds = getCandidateConvIdsRef.current();
+      const tailMsg = messagesRef.current[messagesRef.current.length - 1];
+      const tailMs = tailMsg ? new Date(tailMsg.created_at || 0).getTime() : 0;
+      const nowIso = new Date(Math.max(Date.now(), Number.isFinite(tailMs) ? tailMs + 1 : 0)).toISOString();
+
       const currentIds = messagesRef.current.map((m) => m.id);
       recordMultipleDeletedMsgIds(conversationId, currentIds);
+      setLocalClearedAt(candidateIds, nowIso);
 
       updateMessagesState([]);
       if (typeof window !== 'undefined') {
-        localStorage.removeItem(getLocalMsgCacheKey(conversationId));
+        window.dispatchEvent(
+          new CustomEvent('liveconnect_conversation_cleared', {
+            detail: { conversationId, conversationIds: candidateIds, clearedAt: nowIso },
+          })
+        );
       }
 
       if (isFirebaseSessionActive(currentUserId) && currentUserId) {
-        await clearUserInboxMessagesFs(conversationId, currentUserId).catch(() => {});
-        return true;
+        await clearUserInboxMessagesFs(conversationId, currentUserId, nowIso).catch(() => {});
+      } else {
+        msgBusRef.current?.postMessage({
+          type: 'messages_cleared',
+          conversationId,
+        });
       }
 
-      msgBusRef.current?.postMessage({
-        type: 'messages_cleared',
-        conversationId,
-      });
-
-      await fetch('/api/messages/clear', {
+      const authHeaders = await getAuthHeaders().catch(() => ({}));
+      await fetch('/api/conversations/clear', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversationId }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          conversationId,
+          otherUserId: conversationObjRef.current?.other_member?.id,
+        }),
       }).catch(() => {});
 
       return true;

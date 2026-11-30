@@ -123,24 +123,41 @@ export function buildConversationFromDocs(
     };
   }
 
+  const clearedAt = typeof inboxData.clearedAt === 'string' && inboxData.clearedAt ? inboxData.clearedAt : null;
+  const isMutedAlways = Boolean(inboxData.isMutedAlways);
+  let mutedUntil = typeof inboxData.mutedUntil === 'string' && inboxData.mutedUntil ? inboxData.mutedUntil : null;
+  if (mutedUntil) {
+    const expMs = new Date(mutedUntil).getTime();
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+      mutedUntil = null;
+    }
+  }
+  const isMuted = isMutedAlways || Boolean(mutedUntil);
+  const isPinned = Boolean(inboxData.isPinned);
+  const pinnedAt = isPinned && typeof inboxData.pinnedAt === 'string' && inboxData.pinnedAt ? inboxData.pinnedAt : null;
+
   let lastMessage: Message | undefined;
   if (inboxData.lastMessageId && inboxData.lastMessageContent) {
     const lmAt = tsToIso(inboxData.lastMessageAt, updatedAt);
-    const isLastFromOwner =
-      Boolean(inboxData.lastMessageSenderId) &&
-      Boolean(inboxData.ownerId) &&
-      inboxData.lastMessageSenderId === inboxData.ownerId;
-    lastMessage = {
-      id: inboxData.lastMessageId,
-      conversation_id: convId,
-      sender_id: inboxData.lastMessageSenderId || '',
-      content: inboxData.lastMessageContent,
-      created_at: lmAt,
-      updated_at: lmAt,
-      is_read: isLastFromOwner
-        ? Boolean(lastMessageIsRead)
-        : (inboxData.unreadCount || 0) === 0,
-    };
+    const clearedMs = clearedAt ? new Date(clearedAt).getTime() : 0;
+    const lmMs = new Date(lmAt).getTime();
+    if (!clearedMs || lmMs > clearedMs) {
+      const isLastFromOwner =
+        Boolean(inboxData.lastMessageSenderId) &&
+        Boolean(inboxData.ownerId) &&
+        inboxData.lastMessageSenderId === inboxData.ownerId;
+      lastMessage = {
+        id: inboxData.lastMessageId,
+        conversation_id: convId,
+        sender_id: inboxData.lastMessageSenderId || '',
+        content: inboxData.lastMessageContent,
+        created_at: lmAt,
+        updated_at: lmAt,
+        is_read: isLastFromOwner
+          ? Boolean(lastMessageIsRead)
+          : (inboxData.unreadCount || 0) === 0,
+      };
+    }
   }
 
   return {
@@ -151,9 +168,15 @@ export function buildConversationFromDocs(
     updated_at: updatedAt,
     other_member: otherMember,
     last_message: lastMessage,
-    unread_count: typeof inboxData.unreadCount === 'number' ? inboxData.unreadCount : 0,
+    unread_count: lastMessage ? (typeof inboxData.unreadCount === 'number' ? inboxData.unreadCount : 0) : 0,
     member_ids: memberIds,
     members_meta: memberProfiles,
+    is_pinned: isPinned,
+    pinned_at: pinnedAt,
+    muted_until: mutedUntil,
+    is_muted_always: isMutedAlways,
+    is_muted: isMuted,
+    cleared_at: clearedAt,
   };
 }
 
@@ -1979,8 +2002,13 @@ export async function deleteMessageForAllFs(conversationId: string, messageId: s
   );
 }
 
-export async function clearUserInboxMessagesFs(conversationId: string, userId: string): Promise<void> {
+export async function clearUserInboxMessagesFs(
+  conversationId: string,
+  userId: string,
+  clearedAtIso?: string
+): Promise<void> {
   const path = `users/${userId}/inbox/${conversationId}/messages`;
+  const nowIso = clearedAtIso || new Date().toISOString();
   try {
     const snap = await getDocs(collection(db, 'users', userId, 'inbox', conversationId, 'messages'));
     const docs = snap.docs;
@@ -1995,10 +2023,75 @@ export async function clearUserInboxMessagesFs(conversationId: string, userId: s
       lastMessageSenderId: null,
       lastMessageAt: null,
       unreadCount: 0,
+      clearedAt: nowIso,
       updatedAt: serverTimestamp(),
     }).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function updateInboxPinBatchFs(
+  userId: string,
+  updates: Array<{ id: string; isPinned: boolean; pinnedAt: string | null }>
+): Promise<void> {
+  if (!userId || !updates.length) return;
+  for (let i = 0; i < updates.length; i += 400) {
+    const batch = writeBatch(db);
+    updates.slice(i, i + 400).forEach((item) => {
+      batch.update(doc(db, 'users', userId, 'inbox', item.id), {
+        isPinned: item.isPinned,
+        pinnedAt: item.pinnedAt,
+        updatedAt: serverTimestamp(),
+      });
+    });
+    await batch.commit().catch(() => {});
+  }
+}
+
+export async function updateInboxMuteBatchFs(
+  userId: string,
+  conversationIds: string[],
+  isMutedAlways: boolean,
+  mutedUntil: string | null
+): Promise<void> {
+  if (!userId || !conversationIds.length) return;
+  for (let i = 0; i < conversationIds.length; i += 400) {
+    const batch = writeBatch(db);
+    conversationIds.slice(i, i + 400).forEach((convId) => {
+      batch.update(doc(db, 'users', userId, 'inbox', convId), {
+        isMutedAlways,
+        mutedUntil,
+        updatedAt: serverTimestamp(),
+      });
+    });
+    await batch.commit().catch(() => {});
+  }
+}
+
+export async function clearUserInboxBatchFs(
+  userId: string,
+  conversationIds: string[],
+  clearedAtIso?: string
+): Promise<void> {
+  if (!userId || !conversationIds.length) return;
+  const ts = clearedAtIso || new Date().toISOString();
+  await Promise.all(
+    conversationIds.map((convId) => clearUserInboxMessagesFs(convId, userId, ts).catch(() => {}))
+  );
+}
+
+export async function deleteUserInboxBatchFs(
+  userId: string,
+  conversationIds: string[]
+): Promise<void> {
+  if (!userId || !conversationIds.length) return;
+  for (let i = 0; i < conversationIds.length; i += 400) {
+    const batch = writeBatch(db);
+    conversationIds.slice(i, i + 400).forEach((convId) => {
+      batch.delete(doc(db, 'users', userId, 'inbox', convId));
+    });
+    await batch.commit().catch(() => {});
   }
 }
 

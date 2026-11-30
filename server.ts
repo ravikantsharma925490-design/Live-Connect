@@ -1047,14 +1047,141 @@ function addNotification(
   };
 }
 
+const VALID_CONV_MUTE_DURATIONS = new Set(['1h', '8h', '1w', 'always', 'off']);
+const MAX_PINNED_CONVERSATIONS = 3;
+const OFFICIAL_CHAT_ID = '__liveconnect_official__';
+
+function computeConvMuteValues(duration: string): { isMutedAlways: number; mutedUntil: string | null } {
+  if (duration === 'always') return { isMutedAlways: 1, mutedUntil: null };
+  if (duration === '1h') return { isMutedAlways: 0, mutedUntil: new Date(Date.now() + 60 * 60 * 1000).toISOString() };
+  if (duration === '8h') return { isMutedAlways: 0, mutedUntil: new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString() };
+  if (duration === '1w') return { isMutedAlways: 0, mutedUntil: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString() };
+  return { isMutedAlways: 0, mutedUntil: null };
+}
+
+function getConvMemberMuteState(
+  convId: string,
+  userId: string
+): { isMutedAlways: boolean; mutedUntil: string | null; isMuted: boolean } {
+  if (!convId || !userId) return { isMutedAlways: false, mutedUntil: null, isMuted: false };
+  const row = db
+    .prepare('SELECT is_muted_always, muted_until FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
+    .get(convId, userId) as { is_muted_always?: number; muted_until?: string | null } | undefined;
+  if (!row) return { isMutedAlways: false, mutedUntil: null, isMuted: false };
+
+  const isMutedAlways = Boolean(row.is_muted_always);
+  let mutedUntil = row.muted_until || null;
+  if (mutedUntil) {
+    const expMs = new Date(mutedUntil).getTime();
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+      mutedUntil = null;
+      db.prepare('UPDATE conversation_members SET muted_until = NULL WHERE conversation_id = ? AND user_id = ?').run(
+        convId,
+        userId
+      );
+    }
+  }
+  return {
+    isMutedAlways,
+    mutedUntil,
+    isMuted: isMutedAlways || Boolean(mutedUntil),
+  };
+}
+
+function getClearedAtWatermark(convId: string): string {
+  const nowIso = new Date().toISOString();
+  const latestRow = db
+    .prepare('SELECT MAX(created_at) as max_ts FROM messages WHERE conversation_id = ?')
+    .get(convId) as { max_ts?: string | null } | undefined;
+  const maxTs = latestRow?.max_ts;
+  if (maxTs && new Date(maxTs).getTime() > new Date(nowIso).getTime()) {
+    return maxTs;
+  }
+  return nowIso;
+}
+
+function ensureConversationMemberForAction(
+  convId: string,
+  authUserId: string,
+  otherUserId?: string
+): { conversation_id: string; user_id: string; is_pinned?: number; pinned_at?: string | null; muted_until?: string | null; is_muted_always?: number; cleared_at?: string | null } | null {
+  if (!convId || !authUserId || convId === OFFICIAL_CHAT_ID) return null;
+  let memberRow = db
+    .prepare('SELECT * FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
+    .get(convId, authUserId) as any;
+  if (memberRow) return memberRow;
+
+  // Support Firebase-created deterministic direct conversations that don't yet have a local SQLite row
+  if (otherUserId && typeof otherUserId === 'string') {
+    const canonical = getDeterministicDirectConvId(authUserId, otherUserId);
+    if (canonical === convId && !isBlocked(authUserId, otherUserId) && !isTargetUserHidden(otherUserId)) {
+      const nowIso = new Date().toISOString();
+      db.prepare('INSERT OR IGNORE INTO conversations (id, type, created_at, updated_at) VALUES (?, ?, ?, ?)').run(
+        convId,
+        'direct',
+        nowIso,
+        nowIso
+      );
+      db.prepare('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(
+        convId,
+        authUserId,
+        'member',
+        nowIso
+      );
+      if (otherUserId !== authUserId) {
+        db.prepare('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(
+          convId,
+          otherUserId,
+          'member',
+          nowIso
+        );
+      }
+      memberRow = db
+        .prepare('SELECT * FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
+        .get(convId, authUserId) as any;
+      return memberRow || null;
+    }
+  }
+  return null;
+}
+
+function countUserPinnedConversations(userId: string, excludeConvId?: string): number {
+  const sql = excludeConvId
+    ? `SELECT COUNT(*) as cnt FROM conversation_members cm
+       LEFT JOIN deleted_conversations dc
+         ON dc.conversation_id = cm.conversation_id AND dc.user_id IN (?, '*')
+       WHERE cm.user_id = ? AND cm.is_pinned = 1 AND cm.conversation_id != ? AND dc.conversation_id IS NULL`
+    : `SELECT COUNT(*) as cnt FROM conversation_members cm
+       LEFT JOIN deleted_conversations dc
+         ON dc.conversation_id = cm.conversation_id AND dc.user_id IN (?, '*')
+       WHERE cm.user_id = ? AND cm.is_pinned = 1 AND dc.conversation_id IS NULL`;
+  const row = (
+    excludeConvId
+      ? db.prepare(sql).get(userId, userId, excludeConvId)
+      : db.prepare(sql).get(userId, userId)
+  ) as { cnt?: number } | undefined;
+  return Number(row?.cnt || 0);
+}
+
 // Format DB conversation row + members + last message
 function buildConversationObject(convId: string, requestingUserId?: string) {
   const convRow = db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId) as any;
   if (!convRow) return null;
 
   const memberRows = db
-    .prepare('SELECT user_id, role, joined_at FROM conversation_members WHERE conversation_id = ?')
-    .all(convId) as { user_id: string; role: string; joined_at: string }[];
+    .prepare(
+      'SELECT user_id, role, joined_at, is_pinned, pinned_at, muted_until, is_muted_always, cleared_at FROM conversation_members WHERE conversation_id = ?'
+    )
+    .all(convId) as {
+    user_id: string;
+    role: string;
+    joined_at: string;
+    is_pinned?: number;
+    pinned_at?: string | null;
+    muted_until?: string | null;
+    is_muted_always?: number;
+    cleared_at?: string | null;
+  }[];
 
   const memberIds = memberRows.map((m) => m.user_id);
   const memberRoles: Record<string, 'admin' | 'member'> = {};
@@ -1074,14 +1201,29 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
     memberIds.length > 2;
   if (isGroup) return null;
 
-  const msgRow = db
-    .prepare(
-      `SELECT m.* FROM messages m
-       LEFT JOIN deleted_messages dm ON m.id = dm.message_id
-       WHERE m.conversation_id = ? AND dm.message_id IS NULL
-       ORDER BY m.created_at DESC LIMIT 1`
-    )
-    .get(convId) as any;
+  const reqMember = requestingUserId ? memberRows.find((m) => m.user_id === requestingUserId) : undefined;
+  const clearedAt = reqMember?.cleared_at || null;
+  const muteState = requestingUserId
+    ? getConvMemberMuteState(convId, requestingUserId)
+    : { isMutedAlways: false, mutedUntil: null, isMuted: false };
+
+  const msgRow = clearedAt
+    ? (db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+           WHERE m.conversation_id = ? AND dm.message_id IS NULL AND m.created_at > ?
+           ORDER BY m.created_at DESC LIMIT 1`
+        )
+        .get(convId, clearedAt) as any)
+    : (db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+           WHERE m.conversation_id = ? AND dm.message_id IS NULL
+           ORDER BY m.created_at DESC LIMIT 1`
+        )
+        .get(convId) as any);
 
   const lastMessage = msgRow ? formatMessageRow(msgRow) : null;
 
@@ -1095,22 +1237,33 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
          LIMIT 1`
       )
       .get(convRow.pinned_message_id, convId) as any;
-    if (pinnedRow) {
+    if (pinnedRow && (!clearedAt || new Date(pinnedRow.created_at).getTime() > new Date(clearedAt).getTime())) {
       pinnedMessage = formatMessageRow(pinnedRow);
     }
   }
 
   let unreadCount = 0;
   if (requestingUserId) {
-    const unreadRow = db
-      .prepare(
-        `SELECT COUNT(*) as cnt FROM messages m
-         LEFT JOIN deleted_messages dm ON m.id = dm.message_id
-         LEFT JOIN message_reads mr ON m.id = mr.message_id AND mr.user_id = ?
-         WHERE m.conversation_id = ? AND dm.message_id IS NULL
-           AND m.sender_id != ? AND m.is_read = 0 AND mr.message_id IS NULL`
-      )
-      .get(requestingUserId, convId, requestingUserId) as { cnt: number };
+    const unreadRow = clearedAt
+      ? (db
+          .prepare(
+            `SELECT COUNT(*) as cnt FROM messages m
+             LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+             LEFT JOIN message_reads mr ON m.id = mr.message_id AND mr.user_id = ?
+             WHERE m.conversation_id = ? AND dm.message_id IS NULL
+               AND m.created_at > ?
+               AND m.sender_id != ? AND m.is_read = 0 AND mr.message_id IS NULL`
+          )
+          .get(requestingUserId, convId, clearedAt, requestingUserId) as { cnt: number })
+      : (db
+          .prepare(
+            `SELECT COUNT(*) as cnt FROM messages m
+             LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+             LEFT JOIN message_reads mr ON m.id = mr.message_id AND mr.user_id = ?
+             WHERE m.conversation_id = ? AND dm.message_id IS NULL
+               AND m.sender_id != ? AND m.is_read = 0 AND mr.message_id IS NULL`
+          )
+          .get(requestingUserId, convId, requestingUserId) as { cnt: number });
     unreadCount = Number(unreadRow?.cnt || 0);
   }
 
@@ -1149,6 +1302,12 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
     other_member: otherProfile,
     last_message: lastMessage,
     unread_count: unreadCount,
+    is_pinned: Boolean(reqMember?.is_pinned),
+    pinned_at: reqMember?.pinned_at || null,
+    muted_until: muteState.mutedUntil,
+    is_muted_always: muteState.isMutedAlways,
+    is_muted: muteState.isMuted,
+    cleared_at: clearedAt,
   };
 }
 
@@ -4725,6 +4884,12 @@ app.post('/api/notifications/create', (req, res) => {
     if (isBlocked(userId, actorId)) {
       return res.status(403).json({ error: 'Cannot notify a blocked user' });
     }
+    if (type === 'message' && referenceId) {
+      const muteState = getConvMemberMuteState(String(referenceId), String(userId));
+      if (muteState.isMuted) {
+        return res.json({ success: true, muted: true, notification: null });
+      }
+    }
     const newNotif = addNotification(userId, actorId, type, title, message, referenceId, actorMeta);
     return res.json({ success: true, notification: newNotif });
   } catch {
@@ -5226,7 +5391,17 @@ app.post('/api/conversations/list', (req, res) => {
     }
 
     const result = Array.from(directMap.values());
-    result.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+    result.sort((a, b) => {
+      const pinA = a.is_pinned ? 1 : 0;
+      const pinB = b.is_pinned ? 1 : 0;
+      if (pinA !== pinB) return pinB - pinA;
+      if (pinA === 1 && pinB === 1) {
+        const pTimeA = new Date(a.pinned_at || 0).getTime();
+        const pTimeB = new Date(b.pinned_at || 0).getTime();
+        if (pTimeA !== pTimeB) return pTimeA - pTimeB;
+      }
+      return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+    });
 
     return res.json({ conversations: result });
   } catch {
@@ -5667,15 +5842,18 @@ app.post('/api/messages/send', (req, res) => {
     else if (notifPreview.startsWith('[STICKER:')) notifPreview = 'Sent a sticker';
 
     if (targetRecipient && targetRecipient !== senderId) {
-      addNotification(
-        targetRecipient,
-        senderId,
-        'message',
-        `New message from ${senderName}`,
-        notifPreview,
-        convId,
-        senderProf
-      );
+      const recipientMute = getConvMemberMuteState(convId, targetRecipient);
+      if (!recipientMute.isMuted) {
+        addNotification(
+          targetRecipient,
+          senderId,
+          'message',
+          `New message from ${senderName}`,
+          notifPreview,
+          convId,
+          senderProf
+        );
+      }
     }
 
     const savedMsg = formatMessageRow(db.prepare('SELECT * FROM messages WHERE id = ?').get(message.id));
@@ -5688,22 +5866,31 @@ app.post('/api/messages/send', (req, res) => {
   }
 });
 
-app.post('/api/messages/list', (req, res) => {
+app.post('/api/messages/list', async (req, res) => {
   try {
     const { conversationId, candidateIds, userId } = req.body || {};
     if (!conversationId && (!Array.isArray(candidateIds) || candidateIds.length === 0)) {
       return res.status(400).json({ error: 'conversationId required' });
     }
 
+    const viewerId = (await getOptionalAuthUserId(req)) || (userId ? String(userId) : '');
     const allIds = Array.from(new Set([conversationId, ...(Array.isArray(candidateIds) ? candidateIds : [])].filter(Boolean)));
 
     const placeholders = allIds.map(() => '?').join(',');
-    if (userId) {
+    let effectiveClearedAt: string | null = null;
+    if (viewerId) {
       const memberRows = db
-        .prepare(`SELECT user_id FROM conversation_members WHERE conversation_id IN (${placeholders})`)
-        .all(...allIds) as { user_id: string }[];
-      if (memberRows.some((m) => m.user_id !== userId && isBlocked(userId, m.user_id))) {
+        .prepare(`SELECT user_id, cleared_at FROM conversation_members WHERE conversation_id IN (${placeholders})`)
+        .all(...allIds) as { user_id: string; cleared_at?: string | null }[];
+      if (memberRows.some((m) => m.user_id !== viewerId && isBlocked(viewerId, m.user_id))) {
         return res.json({ messages: [], typingUserIds: [] });
+      }
+      for (const m of memberRows) {
+        if (m.user_id === viewerId && m.cleared_at) {
+          if (!effectiveClearedAt || new Date(m.cleared_at).getTime() > new Date(effectiveClearedAt).getTime()) {
+            effectiveClearedAt = m.cleared_at;
+          }
+        }
       }
     }
 
@@ -5716,8 +5903,10 @@ app.post('/api/messages/list', (req, res) => {
       )
       .all(...allIds) as any[];
 
+    const clearedMs = effectiveClearedAt ? new Date(effectiveClearedAt).getTime() : 0;
     const messages = rows
-      .filter((r) => !userId || !isBlocked(userId, r.sender_id))
+      .filter((r) => !viewerId || !isBlocked(viewerId, r.sender_id))
+      .filter((r) => !clearedMs || new Date(r.created_at || 0).getTime() > clearedMs)
       .map(formatMessageRow)
       .filter(Boolean);
 
@@ -5810,22 +5999,33 @@ app.post('/api/messages/delete', (req, res) => {
   }
 });
 
-app.post('/api/messages/clear', (req, res) => {
+app.post('/api/messages/clear', async (req, res) => {
   try {
     let body = req.body;
     if (typeof body === 'string') {
       try { body = JSON.parse(body); } catch {}
     }
-    const { conversationId } = body || {};
+    const { conversationId, userId } = body || {};
     if (!conversationId) return res.status(400).json({ error: 'conversationId required' });
+
+    const actorId = (await getOptionalAuthUserId(req)) || (userId ? String(userId) : '');
+    const clearedAt = getClearedAtWatermark(conversationId);
+
+    if (actorId) {
+      db.prepare('UPDATE conversation_members SET cleared_at = ? WHERE conversation_id = ? AND user_id = ?').run(
+        clearedAt,
+        conversationId,
+        actorId
+      );
+      return res.json({ success: true, conversationId, clearedAt });
+    }
 
     const msgs = db.prepare('SELECT id FROM messages WHERE conversation_id = ?').all(conversationId) as { id: string }[];
     const stmt = db.prepare('INSERT OR IGNORE INTO deleted_messages (message_id, deleted_at) VALUES (?, ?)');
-    const nowIso = new Date().toISOString();
-    for (const m of msgs) stmt.run(m.id, nowIso);
+    for (const m of msgs) stmt.run(m.id, clearedAt);
     db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
 
-    return res.json({ success: true, conversationId });
+    return res.json({ success: true, conversationId, clearedAt });
   } catch {
     return res.status(500).json({ error: 'Failed to clear conversation messages' });
   }
@@ -6285,7 +6485,7 @@ app.post('/api/messages/translate', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/conversations/delete', (req, res) => {
+app.post('/api/conversations/delete', async (req, res) => {
   try {
     let body = req.body;
     if (typeof body === 'string') {
@@ -6294,10 +6494,26 @@ app.post('/api/conversations/delete', (req, res) => {
     const { conversationId, userId } = body || {};
     if (!conversationId) return res.status(400).json({ error: 'conversationId required' });
 
+    const actorId = (await getOptionalAuthUserId(req)) || (userId ? String(userId) : '');
+    const nowIso = new Date().toISOString();
+    const clearedAt = getClearedAtWatermark(conversationId);
+
+    if (actorId && actorId !== '*') {
+      db.prepare('INSERT OR REPLACE INTO deleted_conversations (user_id, conversation_id, deleted_at) VALUES (?, ?, ?)').run(
+        actorId,
+        conversationId,
+        nowIso
+      );
+      db.prepare(
+        'UPDATE conversation_members SET is_pinned = 0, pinned_at = NULL, cleared_at = ? WHERE conversation_id = ? AND user_id = ?'
+      ).run(clearedAt, conversationId, actorId);
+      return res.json({ success: true, conversationId });
+    }
+
     db.prepare('INSERT OR IGNORE INTO deleted_conversations (user_id, conversation_id, deleted_at) VALUES (?, ?, ?)').run(
-      userId || '*',
+      '*',
       conversationId,
-      new Date().toISOString()
+      nowIso
     );
     db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
     db.prepare('DELETE FROM conversation_members WHERE conversation_id = ?').run(conversationId);
@@ -6356,6 +6572,361 @@ app.post('/api/conversations/pin', requireAuth, (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to update pinned message' });
+  }
+});
+
+// Per-user Pin / Unpin Conversation in chat list (max 3 pinned)
+app.post('/api/conversations/pin-chat', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationId, pinned, otherUserId } = req.body || {};
+
+    if (!conversationId || typeof conversationId !== 'string' || conversationId === OFFICIAL_CHAT_ID) {
+      return res.status(400).json({ error: 'Valid conversationId is required.' });
+    }
+
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    const nextPinned = Boolean(pinned);
+    if (nextPinned) {
+      const currentPinnedCount = countUserPinnedConversations(authUserId, conversationId);
+      if (currentPinnedCount >= MAX_PINNED_CONVERSATIONS) {
+        return res.status(400).json({
+          error: 'You can pin up to 3 chats',
+          code: 'MAX_PINNED_REACHED',
+          maxPinned: MAX_PINNED_CONVERSATIONS,
+        });
+      }
+    }
+
+    const pinnedAt = nextPinned ? new Date().toISOString() : null;
+    db.prepare('UPDATE conversation_members SET is_pinned = ?, pinned_at = ? WHERE conversation_id = ? AND user_id = ?').run(
+      nextPinned ? 1 : 0,
+      pinnedAt,
+      conversationId,
+      authUserId
+    );
+
+    return res.json({
+      success: true,
+      conversationId,
+      isPinned: nextPinned,
+      pinnedAt,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update conversation pin state' });
+  }
+});
+
+// Per-user Mute / Unmute Conversation
+app.post('/api/conversations/mute', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationId, duration = 'off', otherUserId } = req.body || {};
+    const cleanDuration = String(duration).trim();
+
+    if (!conversationId || typeof conversationId !== 'string' || conversationId === OFFICIAL_CHAT_ID) {
+      return res.status(400).json({ error: 'Valid conversationId is required.' });
+    }
+    if (!VALID_CONV_MUTE_DURATIONS.has(cleanDuration)) {
+      return res.status(400).json({ error: 'Invalid mute duration.' });
+    }
+
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    const { isMutedAlways, mutedUntil } = computeConvMuteValues(cleanDuration);
+    db.prepare(
+      'UPDATE conversation_members SET is_muted_always = ?, muted_until = ? WHERE conversation_id = ? AND user_id = ?'
+    ).run(isMutedAlways, mutedUntil, conversationId, authUserId);
+
+    return res.json({
+      success: true,
+      conversationId,
+      isMutedAlways: Boolean(isMutedAlways),
+      mutedUntil,
+      isMuted: Boolean(isMutedAlways || mutedUntil),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update conversation mute state' });
+  }
+});
+
+// Per-user Clear Chat (hides older messages for this user only; keeps conversation in list)
+app.post('/api/conversations/clear', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationId, otherUserId } = req.body || {};
+
+    if (!conversationId || typeof conversationId !== 'string') {
+      return res.status(400).json({ error: 'conversationId is required.' });
+    }
+
+    if (conversationId === OFFICIAL_CHAT_ID) {
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO official_chat_user_state (user_id, cleared_at, last_read_at, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          cleared_at = excluded.cleared_at,
+          last_read_at = excluded.last_read_at,
+          updated_at = excluded.updated_at
+      `).run(authUserId, nowIso, nowIso, nowIso);
+      return res.json({ success: true, conversationId, clearedAt: nowIso });
+    }
+
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    const clearedAt = getClearedAtWatermark(conversationId);
+    db.prepare('UPDATE conversation_members SET cleared_at = ? WHERE conversation_id = ? AND user_id = ?').run(
+      clearedAt,
+      conversationId,
+      authUserId
+    );
+
+    return res.json({ success: true, conversationId, clearedAt });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to clear conversation' });
+  }
+});
+
+function runSqliteTx<T>(fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
+  }
+}
+
+// Batch Pin / Unpin Conversations (single request for multi-select; respects max 3 pinned limit)
+app.post('/api/conversations/batch/pin', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationIds, pinned, otherUserIds } = req.body || {};
+    if (!Array.isArray(conversationIds) || conversationIds.length === 0) {
+      return res.status(400).json({ error: 'conversationIds array is required.' });
+    }
+
+    const uniqueIds = Array.from(
+      new Set(
+        conversationIds
+          .filter((id): id is string => typeof id === 'string' && Boolean(id) && id !== OFFICIAL_CHAT_ID)
+          .slice(0, 100)
+      )
+    );
+    const otherMap = otherUserIds && typeof otherUserIds === 'object' ? (otherUserIds as Record<string, string>) : {};
+    const nextPinned = Boolean(pinned);
+
+    const outcome = runSqliteTx(() => {
+      const validIds: string[] = [];
+      for (const convId of uniqueIds) {
+        const mem = ensureConversationMemberForAction(convId, authUserId, otherMap[convId]);
+        if (mem) validIds.push(convId);
+      }
+
+      if (!nextPinned) {
+        const stmt = db.prepare('UPDATE conversation_members SET is_pinned = 0, pinned_at = NULL WHERE conversation_id = ? AND user_id = ?');
+        for (const convId of validIds) stmt.run(convId, authUserId);
+        return { pinnedIds: [] as string[], unpinnedIds: validIds, skippedIds: [] as string[], skippedCount: 0, maxReached: false };
+      }
+
+      let currentPinnedCount = countUserPinnedConversations(authUserId);
+      const pinnedIds: string[] = [];
+      const skippedIds: string[] = [];
+      const baseNow = Date.now();
+      const stmt = db.prepare('UPDATE conversation_members SET is_pinned = 1, pinned_at = ? WHERE conversation_id = ? AND user_id = ?');
+
+      for (let i = 0; i < validIds.length; i++) {
+        const convId = validIds[i];
+        const existing = db
+          .prepare('SELECT is_pinned FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
+          .get(convId, authUserId) as { is_pinned?: number } | undefined;
+        if (existing?.is_pinned) {
+          pinnedIds.push(convId);
+          continue;
+        }
+        if (currentPinnedCount >= MAX_PINNED_CONVERSATIONS) {
+          skippedIds.push(convId);
+          continue;
+        }
+        const pinnedAt = new Date(baseNow + i).toISOString();
+        stmt.run(pinnedAt, convId, authUserId);
+        currentPinnedCount++;
+        pinnedIds.push(convId);
+      }
+
+      return {
+        pinnedIds,
+        unpinnedIds: [] as string[],
+        skippedIds,
+        skippedCount: skippedIds.length,
+        maxReached: skippedIds.length > 0,
+      };
+    });
+
+    if (nextPinned && outcome.pinnedIds.length === 0 && outcome.skippedCount > 0) {
+      return res.status(400).json({
+        error: 'You can pin up to 3 chats',
+        code: 'MAX_PINNED_REACHED',
+        maxPinned: MAX_PINNED_CONVERSATIONS,
+        ...outcome,
+      });
+    }
+
+    return res.json({
+      success: true,
+      ...outcome,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to batch pin conversations' });
+  }
+});
+
+// Batch Mute / Unmute Conversations (single request for multi-select)
+app.post('/api/conversations/batch/mute', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationIds, duration = 'off', otherUserIds } = req.body || {};
+    const cleanDuration = String(duration).trim();
+
+    if (!Array.isArray(conversationIds) || conversationIds.length === 0) {
+      return res.status(400).json({ error: 'conversationIds array is required.' });
+    }
+    if (!VALID_CONV_MUTE_DURATIONS.has(cleanDuration)) {
+      return res.status(400).json({ error: 'Invalid mute duration.' });
+    }
+
+    const uniqueIds = Array.from(
+      new Set(
+        conversationIds
+          .filter((id): id is string => typeof id === 'string' && Boolean(id) && id !== OFFICIAL_CHAT_ID)
+          .slice(0, 100)
+      )
+    );
+    const otherMap = otherUserIds && typeof otherUserIds === 'object' ? (otherUserIds as Record<string, string>) : {};
+    const { isMutedAlways, mutedUntil } = computeConvMuteValues(cleanDuration);
+
+    const updatedIds: string[] = [];
+    runSqliteTx(() => {
+      const stmt = db.prepare(
+        'UPDATE conversation_members SET is_muted_always = ?, muted_until = ? WHERE conversation_id = ? AND user_id = ?'
+      );
+      for (const convId of uniqueIds) {
+        const mem = ensureConversationMemberForAction(convId, authUserId, otherMap[convId]);
+        if (!mem) continue;
+        stmt.run(isMutedAlways, mutedUntil, convId, authUserId);
+        updatedIds.push(convId);
+      }
+    });
+
+    return res.json({
+      success: true,
+      updatedIds,
+      isMutedAlways: Boolean(isMutedAlways),
+      mutedUntil,
+      isMuted: Boolean(isMutedAlways || mutedUntil),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to batch mute conversations' });
+  }
+});
+
+// Batch Clear Conversations (single request for multi-select; per-user only)
+app.post('/api/conversations/batch/clear', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationIds, otherUserIds } = req.body || {};
+    if (!Array.isArray(conversationIds) || conversationIds.length === 0) {
+      return res.status(400).json({ error: 'conversationIds array is required.' });
+    }
+
+    const uniqueIds = Array.from(
+      new Set(
+        conversationIds
+          .filter((id): id is string => typeof id === 'string' && Boolean(id) && id !== OFFICIAL_CHAT_ID)
+          .slice(0, 100)
+      )
+    );
+    const otherMap = otherUserIds && typeof otherUserIds === 'object' ? (otherUserIds as Record<string, string>) : {};
+    const clearedIds: string[] = [];
+    const clearedAtByConv: Record<string, string> = {};
+
+    runSqliteTx(() => {
+      const stmt = db.prepare('UPDATE conversation_members SET cleared_at = ? WHERE conversation_id = ? AND user_id = ?');
+      for (const convId of uniqueIds) {
+        const mem = ensureConversationMemberForAction(convId, authUserId, otherMap[convId]);
+        if (!mem) continue;
+        const watermark = getClearedAtWatermark(convId);
+        stmt.run(watermark, convId, authUserId);
+        clearedIds.push(convId);
+        clearedAtByConv[convId] = watermark;
+      }
+    });
+
+    return res.json({ success: true, clearedIds, clearedAtByConv });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to batch clear conversations' });
+  }
+});
+
+// Batch Delete Conversations (single request for multi-select; per-user only)
+app.post('/api/conversations/batch/delete', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationIds } = req.body || {};
+    if (!Array.isArray(conversationIds) || conversationIds.length === 0) {
+      return res.status(400).json({ error: 'conversationIds array is required.' });
+    }
+
+    const uniqueIds = Array.from(
+      new Set(
+        conversationIds
+          .filter((id): id is string => typeof id === 'string' && Boolean(id) && id !== OFFICIAL_CHAT_ID)
+          .slice(0, 100)
+      )
+    );
+    const nowIso = new Date().toISOString();
+    const deletedIds: string[] = [];
+
+    runSqliteTx(() => {
+      const delStmt = db.prepare(
+        'INSERT OR REPLACE INTO deleted_conversations (user_id, conversation_id, deleted_at) VALUES (?, ?, ?)'
+      );
+      const memStmt = db.prepare(
+        'UPDATE conversation_members SET is_pinned = 0, pinned_at = NULL, cleared_at = ? WHERE conversation_id = ? AND user_id = ?'
+      );
+      for (const convId of uniqueIds) {
+        const mem = db
+          .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
+          .get(convId, authUserId);
+        delStmt.run(authUserId, convId, nowIso);
+        if (mem) {
+          const watermark = getClearedAtWatermark(convId);
+          memStmt.run(watermark, convId, authUserId);
+        }
+        deletedIds.push(convId);
+      }
+    });
+
+    return res.json({ success: true, deletedIds });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to batch delete conversations' });
   }
 });
 
