@@ -791,6 +791,9 @@ function LiveConnectApp() {
               setViewingProfile(u);
               setIsProfileOpen(true);
             }}
+            isPrivate={Boolean(selfMeta?.isPrivate ?? profile?.is_private)}
+            useMyLocation={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
+            onUpdatePrivacySettings={updatePrivacyAndFriendSettings}
           />
         )}
       </main>

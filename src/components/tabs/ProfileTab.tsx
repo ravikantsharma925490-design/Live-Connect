@@ -15,6 +15,9 @@ import {
   Globe,
   ShieldCheck,
   LifeBuoy,
+  Lock,
+  MapPin,
+  Menu,
 } from 'lucide-react';
 import { Profile } from '@/src/types';
 import { cn, getAvatarColor, getInitials, formatJoinedYear } from '@/src/lib/utils';
@@ -26,9 +29,12 @@ import { HelpCenter } from '../profile/HelpCenter';
 import { COUNTRIES, GENDER_OPTIONS } from '../profile/ProfileModal';
 import { NotificationsModal } from '../settings/NotificationsModal';
 import { BlockedUsersModal } from '../settings/BlockedUsersModal';
+import { SettingsPrivacyPanel } from '../settings/SettingsPrivacyPanel';
 import { FollowsListModal } from '../profile/FollowsListModal';
 import { FollowStatus } from '../profile/FollowButton';
 import { getAuthHeaders } from '@/src/lib/authHeader';
+import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
+import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
 import { VerificationRequestStatus } from '@/src/types';
 
 interface ProfileTabProps {
@@ -51,6 +57,9 @@ interface ProfileTabProps {
   onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
   onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
   onSelectUser?: (user: Profile) => void;
+  isPrivate?: boolean;
+  useMyLocation?: boolean;
+  onUpdatePrivacySettings?: (payload: { isPrivate?: boolean; useMyLocation?: boolean }) => Promise<any>;
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({
@@ -73,16 +82,22 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onUnfollow,
   onCancelRequest,
   onSelectUser,
+  isPrivate = false,
+  useMyLocation = true,
+  onUpdatePrivacySettings,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
   const [isDarkMode, setIsDarkMode] = useState<boolean>(true);
   const [verifStatus, setVerifStatus] = useState<VerificationRequestStatus | null>(null);
+  const [savingPrivacyKey, setSavingPrivacyKey] = useState<'private' | 'location' | null>(null);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
 
   // Modal open states
   const [isNotifModalOpen, setIsNotifModalOpen] = useState(false);
   const [isBlockedModalOpen, setIsBlockedModalOpen] = useState(false);
   const [isSupportTicketsOpen, setIsSupportTicketsOpen] = useState(false);
+  const [showSettingsPrivacy, setShowSettingsPrivacy] = useState(false);
   const [showFollowsModal, setShowFollowsModal] = useState(false);
   const [followsListInitialTab, setFollowsListInitialTab] = useState<'followers' | 'following'>('followers');
 
@@ -159,16 +174,62 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   };
 
   // Theme Toggle
-  const toggleTheme = () => {
+  const setThemeExplicit = (dark: boolean) => {
     const root = document.documentElement;
-    if (root.classList.contains('dark')) {
-      root.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-      setIsDarkMode(false);
-    } else {
+    if (dark) {
       root.classList.add('dark');
       localStorage.setItem('theme', 'dark');
       setIsDarkMode(true);
+    } else {
+      root.classList.remove('dark');
+      localStorage.setItem('theme', 'light');
+      setIsDarkMode(false);
+    }
+  };
+
+  const toggleTheme = () => {
+    setThemeExplicit(!document.documentElement.classList.contains('dark'));
+  };
+
+  const handleTogglePrivateAccount = async () => {
+    if (!onUpdatePrivacySettings || savingPrivacyKey) return;
+    setPrivacyError(null);
+    setSavingPrivacyKey('private');
+    try {
+      const res = await onUpdatePrivacySettings({ isPrivate: !isPrivate });
+      if (res && res.success === false) {
+        setPrivacyError(res.error || 'Failed to update account privacy.');
+      }
+    } catch (err: any) {
+      setPrivacyError(err?.message || 'Failed to update account privacy.');
+    } finally {
+      setSavingPrivacyKey(null);
+    }
+  };
+
+  const handleToggleUseMyLocation = async () => {
+    if (!onUpdatePrivacySettings || savingPrivacyKey) return;
+    setPrivacyError(null);
+    const nextVal = !useMyLocation;
+    setSavingPrivacyKey('location');
+    try {
+      const res = await onUpdatePrivacySettings({ useMyLocation: nextVal });
+      if (res && res.success === false) {
+        setPrivacyError(res.error || 'Failed to update location setting.');
+        return;
+      }
+      if (nextVal) {
+        void getCoarseCoordinatesSafe()
+          .then((coords) => {
+            if (coords) return syncCoarseGpsLocationApi(coords.lat, coords.lng);
+            return false;
+          })
+          .catch(() => {});
+      }
+    } catch (err: any) {
+      setPrivacyError(err?.message || 'Failed to update location setting.');
+    } finally {
+      setSavingPrivacyKey(null);
     }
   };
 
@@ -186,27 +247,63 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   }
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden">
-      {/* Header */}
-      <header className="p-4 md:p-6 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between shadow-xs">
-        <div>
-          <h2 className="text-xl md:text-2xl font-extrabold text-neutral-900 dark:text-neutral-100 tracking-tight flex items-center gap-2.5">
-            <User className="w-6 h-6 text-blue-600 dark:text-blue-400" />
-            <span>{t('title.myProfile', 'My Profile')}</span>
-          </h2>
-          <p className="text-xs text-neutral-500 font-medium mt-0.5">
-            {t('desc.profileSubtitle', 'Manage your profile, notifications, and device permissions')}
-          </p>
-        </div>
+    <>
+      {showSettingsPrivacy ? (
+        <SettingsPrivacyPanel
+          isOpen={showSettingsPrivacy}
+          onClose={() => setShowSettingsPrivacy(false)}
+          currentUser={currentUser}
+          isPrivate={isPrivate}
+          useMyLocation={useMyLocation}
+          onUpdatePrivacySettings={onUpdatePrivacySettings}
+          isDarkMode={isDarkMode}
+          onSetTheme={setThemeExplicit}
+          blockedCount={Array.from(blockedUserIds || []).length}
+          verifStatus={verifStatus}
+          onOpenLanguage={openLanguageModal}
+          onOpenNotifications={() => setIsNotifModalOpen(true)}
+          onOpenPermissions={onOpenSettingsModal}
+          onOpenAccountStatus={onOpenAccountStatus}
+          onOpenRequestVerification={onOpenRequestVerification}
+          onOpenBlockedUsers={() => setIsBlockedModalOpen(true)}
+          onOpenSupportTickets={() => setIsSupportTicketsOpen(true)}
+          onOpenHelpCenter={() => handleOpenHelpCenter('default')}
+          onSignOut={onSignOut}
+        />
+      ) : (
+        <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden">
+          {/* Header */}
+          <header className="p-4 md:p-6 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between shadow-xs">
+            <div>
+              <h2 className="text-xl md:text-2xl font-extrabold text-neutral-900 dark:text-neutral-100 tracking-tight flex items-center gap-2.5">
+                <User className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+                <span>{t('title.myProfile', 'My Profile')}</span>
+              </h2>
+              <p className="text-xs text-neutral-500 font-medium mt-0.5">
+                {t('desc.profileSubtitle', 'Manage your profile, notifications, and device permissions')}
+              </p>
+            </div>
 
-        <button
-          onClick={onEditProfile}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs shadow-md shadow-blue-500/20 transition-all hover:scale-105 active:scale-95 cursor-pointer"
-        >
-          <Edit3 className="w-4 h-4" />
-          <span>{t('action.editProfile', 'Edit Profile')}</span>
-        </button>
-      </header>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={onEditProfile}
+                className="flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs shadow-md shadow-blue-500/20 transition-all hover:scale-105 active:scale-95 cursor-pointer"
+              >
+                <Edit3 className="w-4 h-4" />
+                <span>{t('action.editProfile', 'Edit Profile')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSettingsPrivacy(true)}
+                aria-label="Settings and Privacy"
+                title="Settings & Privacy"
+                className="p-2.5 rounded-2xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 transition-colors cursor-pointer"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+            </div>
+          </header>
 
       {/* Main Content Area */}
       <div className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6">
@@ -384,6 +481,115 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                 />
               </button>
             </div>
+
+            {/* 2b. Account Privacy: Public / Private */}
+            {onUpdatePrivacySettings && (
+              <>
+                <div className="p-4 md:px-6 flex items-center justify-between gap-3 hover:bg-neutral-50/50 dark:hover:bg-neutral-800/40 transition-colors">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div
+                      className={cn(
+                        'p-2.5 rounded-2xl shrink-0 transition-colors',
+                        isPrivate
+                          ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      )}
+                    >
+                      <Lock className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                          Private Account
+                        </h5>
+                        <span
+                          className={cn(
+                            'text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider',
+                            isPrivate
+                              ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
+                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                          )}
+                        >
+                          {isPrivate ? 'Private' : 'Public'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-neutral-500">
+                        {isPrivate
+                          ? 'Only approved people can follow you'
+                          : 'Public account — anyone can follow you'}
+                      </p>
+                      {privacyError && (
+                        <p className="text-xs text-red-500 mt-1 font-medium">{privacyError}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isPrivate}
+                    aria-label="Private Account"
+                    disabled={savingPrivacyKey === 'private'}
+                    onClick={handleTogglePrivateAccount}
+                    className={cn(
+                      'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
+                      isPrivate ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
+                        isPrivate ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                      )}
+                    />
+                  </button>
+                </div>
+
+                {/* 2c. Use my location */}
+                <div className="p-4 md:px-6 flex items-center justify-between gap-3 hover:bg-neutral-50/50 dark:hover:bg-neutral-800/40 transition-colors">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div
+                      className={cn(
+                        'p-2.5 rounded-2xl shrink-0 transition-colors',
+                        useMyLocation
+                          ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                          : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-500 dark:text-neutral-400'
+                      )}
+                    >
+                      <MapPin className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                        Use my location
+                      </h5>
+                      <p className="text-xs text-neutral-500">
+                        Suggest people near your approximate city/region
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={useMyLocation}
+                    aria-label="Use my location"
+                    disabled={savingPrivacyKey === 'location'}
+                    onClick={handleToggleUseMyLocation}
+                    className={cn(
+                      'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
+                      useMyLocation ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
+                        useMyLocation ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                      )}
+                    />
+                  </button>
+                </div>
+              </>
+            )}
 
             {/* 3. Notifications Modal */}
             <button
@@ -597,6 +803,8 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           </div>
         </div>
       </div>
+    </div>
+      )}
 
       {/* Notifications Modal */}
       <NotificationsModal
@@ -648,6 +856,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           followingCount={followingCount}
         />
       )}
-    </div>
+    </>
   );
 };

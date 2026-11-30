@@ -186,7 +186,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setErrorMessage(null);
     setSavingPrivacy('private');
     try {
-      await onUpdatePrivacySettings({ isPrivate: !isPrivate });
+      const res = await onUpdatePrivacySettings({ isPrivate: !isPrivate });
+      if (res && res.success === false) {
+        setErrorMessage(res.error || 'Failed to update privacy setting.');
+      }
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to update privacy setting.');
     } finally {
@@ -200,7 +203,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const nextVal = !useMyLocation;
     setSavingPrivacy('location');
     try {
-      await onUpdatePrivacySettings({ useMyLocation: nextVal });
+      const res = await onUpdatePrivacySettings({ useMyLocation: nextVal });
+      if (res && res.success === false) {
+        setErrorMessage(res.error || 'Failed to update location setting.');
+        return;
+      }
       if (nextVal) {
         void getCoarseCoordinatesSafe()
           .then((coords) => {
@@ -300,8 +307,113 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
-        {/* Permissions Switches */}
+        {/* Settings Switches */}
         <div className="p-5 md:p-6 overflow-y-auto space-y-4">
+          {/* Privacy & Discovery Switches (Top Section) */}
+          {onUpdatePrivacySettings && (
+            <div className="space-y-3 pb-2 border-b border-neutral-200 dark:border-neutral-800">
+              {/* Private Account */}
+              <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div
+                    className={cn(
+                      'p-2.5 rounded-2xl shrink-0 transition-colors',
+                      isPrivate
+                        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                        : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                    )}
+                  >
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                        Private Account
+                      </h4>
+                      <span
+                        className={cn(
+                          'text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider',
+                          isPrivate
+                            ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
+                            : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                        )}
+                      >
+                        {isPrivate ? 'Private' : 'Public'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                      {isPrivate
+                        ? 'Only approved people can follow you'
+                        : 'Public account — anyone can follow you'}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isPrivate}
+                  disabled={savingPrivacy === 'private'}
+                  onClick={handleTogglePrivateAccount}
+                  className={cn(
+                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
+                    isPrivate ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
+                      isPrivate ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                    )}
+                  />
+                </button>
+              </div>
+
+              {/* Use my location */}
+              <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div
+                    className={cn(
+                      'p-2.5 rounded-2xl shrink-0 transition-colors',
+                      useMyLocation
+                        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                        : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-400'
+                    )}
+                  >
+                    <MapPin className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                      Use my location
+                    </h4>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                      Suggest people near your approximate city/region
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={useMyLocation}
+                  disabled={savingPrivacy === 'location'}
+                  onClick={handleToggleUseMyLocation}
+                  className={cn(
+                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
+                    useMyLocation ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
+                      useMyLocation ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                    )}
+                  />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Permission 1: Microphone */}
           <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3.5 min-w-0">
@@ -452,97 +564,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
           </div>
-
-          {/* Privacy & Discovery Switches */}
-          {onUpdatePrivacySettings && (
-            <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
-              {/* Private Account */}
-              <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <div
-                    className={cn(
-                      'p-2.5 rounded-2xl shrink-0 transition-colors',
-                      isPrivate
-                        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                        : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-400'
-                    )}
-                  >
-                    <Lock className="w-5 h-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                      Private Account
-                    </h4>
-                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                      Only approved people can follow you
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={isPrivate}
-                  disabled={savingPrivacy === 'private'}
-                  onClick={handleTogglePrivateAccount}
-                  className={cn(
-                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
-                    isPrivate ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
-                      isPrivate ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
-                    )}
-                  />
-                </button>
-              </div>
-
-              {/* Use my location */}
-              <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <div
-                    className={cn(
-                      'p-2.5 rounded-2xl shrink-0 transition-colors',
-                      useMyLocation
-                        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                        : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-400'
-                    )}
-                  >
-                    <MapPin className="w-5 h-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                      Use my location
-                    </h4>
-                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                      Suggest people near your approximate city/region
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={useMyLocation}
-                  disabled={savingPrivacy === 'location'}
-                  onClick={handleToggleUseMyLocation}
-                  className={cn(
-                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
-                    useMyLocation ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
-                      useMyLocation ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
-                    )}
-                  />
-                </button>
-              </div>
-            </div>
-          )}
 
           {/* Account Status */}
           {onOpenAccountStatus && (
