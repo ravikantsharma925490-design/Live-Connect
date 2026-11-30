@@ -1,10 +1,9 @@
 import crypto from 'crypto';
+import path from 'path';
 import type express from 'express';
 import geoip from 'geoip-lite';
 import { createRequire } from 'module';
 import { db, DbProfileRow } from './db';
-
-const require = createRequire(import.meta.url);
 
 // Cached ephemeral fallback secret if PHONE_HASH_SECRET is omitted in dev
 let ephemeralHashSecret: string | null = null;
@@ -189,7 +188,11 @@ let cachedCitiesIndex: IndexedCity[] | null = null;
 function getCitiesIndex(): IndexedCity[] {
   if (cachedCitiesIndex) return cachedCitiesIndex;
   try {
-    const rawList = require('cities.json') as RawCityEntry[];
+    const loader =
+      typeof require === 'function'
+        ? require
+        : createRequire(path.join(process.cwd(), 'package.json'));
+    const rawList = loader('cities.json') as RawCityEntry[];
     cachedCitiesIndex = rawList.map((c) => ({
       name: c.name,
       lat: parseFloat(c.lat),
