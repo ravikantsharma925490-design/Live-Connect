@@ -349,7 +349,9 @@ export function useConversations(
               Boolean(prev[i].is_muted) === Boolean(c.is_muted) &&
               (prev[i].cleared_at || null) === (c.cleared_at || null) &&
               Boolean(prev[i].other_member?.is_verified) === Boolean(c.other_member?.is_verified) &&
-              (prev[i].member_ids?.length || 0) === (c.member_ids?.length || 0)
+              (prev[i].member_ids?.length || 0) === (c.member_ids?.length || 0) &&
+              (prev[i].theme_id || 'default') === (c.theme_id || 'default') &&
+              Number(prev[i].disappearing_seconds || 0) === Number(c.disappearing_seconds || 0)
           );
           if (isIdentical) {
             saveLocalConversations(currentUserId, prev);
@@ -779,6 +781,17 @@ export function useConversations(
       };
       window.addEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
 
+      const handleLocalConvTheme = (e: any) => {
+        const detail = e?.detail;
+        if (!detail?.conversationId || typeof detail?.themeId !== 'string') return;
+        updateConversationsState((prev) =>
+          prev.map((c) =>
+            c.id === detail.conversationId ? { ...c, theme_id: detail.themeId } : c
+          )
+        );
+      };
+      window.addEventListener('liveconnect_conversation_theme', handleLocalConvTheme);
+
       return () => {
         unsub();
         window.removeEventListener('liveconnect_conversation_message', handleLocalConvMessage);
@@ -786,6 +799,7 @@ export function useConversations(
         window.removeEventListener('liveconnect_messages_read_sync', handleLocalReadSync);
         window.removeEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
         window.removeEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
+        window.removeEventListener('liveconnect_conversation_theme', handleLocalConvTheme);
       };
     }
 
@@ -852,6 +866,12 @@ export function useConversations(
                     pinned_message: data.pinnedMessage || null,
                   }
                 : c
+            )
+          );
+        } else if (data.type === 'theme_updated' && data.conversationId && typeof data.themeId === 'string') {
+          updateConversationsState((prev) =>
+            prev.map((c) =>
+              c.id === data.conversationId ? { ...c, theme_id: data.themeId } : c
             )
           );
         } else {
@@ -1696,7 +1716,11 @@ export function useConversations(
   );
 
   const setChatTheme = useCallback(
-    async (conversationId: string, themeId: string): Promise<boolean> => {
+    async (
+      conversationId: string,
+      themeId: string,
+      senderProfile?: Profile | null
+    ): Promise<boolean> => {
       if (!currentUserId || !conversationId) return false;
       const targetConv = convRef.current.find((c) => c.id === conversationId);
       const prevTheme = targetConv?.theme_id || 'default';
@@ -1707,7 +1731,24 @@ export function useConversations(
 
       try {
         if (isFirebaseSessionActive(currentUserId)) {
-          await setChatThemeFs(conversationId, currentUserId, themeId);
+          const resolvedSender: Profile = senderProfile ||
+            currentUserProfile || {
+              id: currentUserId,
+              username: 'user',
+              display_name: 'User',
+              avatar_url: null,
+              bio: null,
+              is_online: true,
+              last_seen: new Date().toISOString(),
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            };
+          await setChatThemeFs({
+            conversationId,
+            senderProfile: resolvedSender,
+            receiverProfile: targetConv?.other_member,
+            themeId,
+          });
           return true;
         }
         const authHeaders = await getAuthHeaders();
@@ -1721,6 +1762,11 @@ export function useConversations(
           }),
         });
         if (!res.ok) throw new Error('Failed to update theme');
+        msgBusRef.current?.postMessage({
+          type: 'theme_updated',
+          conversationId,
+          themeId,
+        });
         return true;
       } catch (err: any) {
         console.error('Error updating chat theme:', err?.message);
@@ -1730,7 +1776,7 @@ export function useConversations(
         return false;
       }
     },
-    [currentUserId, updateConversationsState]
+    [currentUserId, currentUserProfile, updateConversationsState]
   );
 
   return {

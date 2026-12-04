@@ -40,6 +40,7 @@ import {
   UserRelationStatus,
 } from '@/src/types';
 import { generateUUID, getDeterministicDirectConvId } from '@/src/lib/utils';
+import { CHAT_THEME_MAP } from '@/src/lib/chatThemes';
 import {
   SharedMediaItem,
   SharedMediaTabType,
@@ -152,7 +153,12 @@ export function buildConversationFromDocs(
   const isPinned = Boolean(inboxData.isPinned);
   const pinnedAt = isPinned && typeof inboxData.pinnedAt === 'string' && inboxData.pinnedAt ? inboxData.pinnedAt : null;
   const disappearingSeconds = Number(convData?.disappearingSeconds || 0);
-  const themeId = typeof inboxData.themeId === 'string' && inboxData.themeId ? inboxData.themeId : 'default';
+  const themeId =
+    typeof convData?.themeId === 'string' && convData.themeId
+      ? convData.themeId
+      : typeof inboxData.themeId === 'string' && inboxData.themeId
+      ? inboxData.themeId
+      : 'default';
 
   const resolvedMeta =
     typeof lastMessageMeta === 'boolean'
@@ -2447,16 +2453,41 @@ export async function setDisappearingMessagesFs(params: {
   });
 }
 
-export async function setChatThemeFs(
-  conversationId: string,
-  userId: string,
-  themeId: string
-): Promise<void> {
-  if (!conversationId || !userId) return;
-  await updateDoc(doc(db, 'users', userId, 'inbox', conversationId), {
-    themeId: sanitizeStr(themeId, 32) || 'default',
-    updatedAt: serverTimestamp(),
-  }).catch(() => {});
+export async function setChatThemeFs(params: {
+  conversationId: string;
+  senderProfile: Profile;
+  receiverProfile?: Profile;
+  themeId: string;
+}): Promise<string> {
+  const { conversationId, senderProfile, receiverProfile, themeId } = params;
+  const cleanTheme = sanitizeStr(themeId, 32) || 'default';
+  if (!CHAT_THEME_MAP[cleanTheme]) {
+    throw new Error('Invalid chat theme ID.');
+  }
+  if (!conversationId || !senderProfile?.id) {
+    throw new Error('Conversation and user are required.');
+  }
+
+  const convRef = doc(db, 'conversations', conversationId);
+  const existingConv = await getDoc(convRef).catch(() => null);
+  if (!existingConv || !existingConv.exists()) {
+    await createOrGetDirectConversationFs(
+      conversationId,
+      senderProfile,
+      receiverProfile || senderProfile,
+      { skipRelationCheck: true }
+    );
+  }
+
+  try {
+    await updateDoc(convRef, {
+      themeId: cleanTheme,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `conversations/${conversationId}`);
+  }
+  return cleanTheme;
 }
 
 export async function deleteExpiredInboxMessagesFs(

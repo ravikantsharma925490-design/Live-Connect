@@ -1545,7 +1545,7 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
       };
   }
 
-  const rawThemeId = String(reqMember?.theme_id || 'default');
+  const rawThemeId = String(convRow.theme_id || 'default');
   const safeThemeId = VALID_CHAT_THEMES.has(rawThemeId) ? rawThemeId : 'default';
 
   return {
@@ -7197,7 +7197,7 @@ app.post('/api/conversations/disappearing', requireAuth, (req, res) => {
   }
 });
 
-// Per-user Chat Theme selection
+// Shared Chat Theme selection (updates both participants)
 app.post('/api/conversations/theme', requireAuth, (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
@@ -7216,10 +7216,10 @@ app.post('/api/conversations/theme', requireAuth, (req, res) => {
       return res.status(403).json({ error: 'You are not a member of this conversation.' });
     }
 
-    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ? AND user_id = ?').run(
+    db.prepare('UPDATE conversations SET theme_id = ? WHERE id = ?').run(cleanTheme, conversationId);
+    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ?').run(
       cleanTheme,
-      conversationId,
-      authUserId
+      conversationId
     );
 
     return res.json({

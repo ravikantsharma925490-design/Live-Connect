@@ -632,6 +632,7 @@ ensureColumn('conversation_members', 'cleared_at', 'TEXT');
 ensureColumn('conversation_members', 'theme_id', "TEXT NOT NULL DEFAULT 'default'");
 
 ensureColumn('conversations', 'disappearing_seconds', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversations', 'theme_id', "TEXT NOT NULL DEFAULT 'default'");
 ensureColumn('messages', 'expires_at', 'TEXT');
 
 ensureColumn('sessions', 'token_scope', "TEXT NOT NULL DEFAULT 'full'");

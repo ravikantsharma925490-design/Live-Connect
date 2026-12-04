@@ -234,7 +234,7 @@ service cloud.firestore {
 
     function isValidConversation(data, convId) {
       return data.keys().hasAll(['id', 'type', 'ownerId', 'memberRoles', 'createdAt', 'updatedAt']) &&
-             data.keys().hasOnly(['id', 'type', 'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'disappearingSeconds', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'type', 'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'disappearingSeconds', 'themeId', 'createdAt', 'updatedAt']) &&
              data.id == convId && isValidId(data.id) &&
              data.type in ['direct', 'group'] &&
              isOptionalString(data, 'name', 100) &&
@@ -242,6 +242,7 @@ service cloud.firestore {
              isOptionalString(data, 'avatarUrl', 1024) &&
              isOptionalString(data, 'pinnedMessageId', 128) &&
              (!('disappearingSeconds' in data) || data.disappearingSeconds == null || (data.disappearingSeconds is int && data.disappearingSeconds in [0, 86400, 604800, 7776000])) &&
+             (!('themeId' in data) || data.themeId == null || (data.themeId is string && data.themeId in ['default', 'ocean_blue', 'rose_pink', 'forest_green', 'sunset_orange', 'royal_purple', 'grad_sunset', 'grad_aurora', 'grad_cotton_candy', 'grad_midnight', 'pat_doodles', 'pat_stars_night'])) &&
              isValidId(data.ownerId) &&
              data.memberRoles is map && data.memberRoles.size() >= 1 && data.memberRoles.size() <= 50 &&
              (!('removedMembers' in data) || (data.removedMembers is map && data.removedMembers.size() <= 100)) &&
@@ -768,12 +769,12 @@ service cloud.firestore {
                          // Tier 1: Conversation admin or owner updates group info / roles / removals
                          (isConversationAdmin(conversationId) &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
-                            'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'disappearingSeconds', 'updatedAt'
+                            'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'disappearingSeconds', 'themeId', 'updatedAt'
                           ])) ||
-                         // Tier 2: Any active member updates timestamp on new message, pin, or disappearing setting
+                         // Tier 2: Any active member updates timestamp on new message, pin, disappearing setting, or shared theme
                          (isConversationMember(conversationId) &&
                           incoming().ownerId == existing().ownerId &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['pinnedMessageId', 'disappearingSeconds', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['pinnedMessageId', 'disappearingSeconds', 'themeId', 'updatedAt'])) ||
                          // Tier 3: Active member leaves group (may only remove their own UID key from memberRoles)
                          (isConversationMember(conversationId) &&
                           incoming().ownerId == existing().ownerId &&

@@ -278,7 +278,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     conversation?.theme_id,
   ]);
 
-  // Real-time Firestore listener on conversations/{id} so pin/unpin & disappearing sync immediately for both peers
+  // Real-time Firestore listener on conversations/{id} so pin/unpin, disappearing & shared theme sync immediately for both peers
   useEffect(() => {
     if (!conversation?.id || !currentUser?.id) return;
 
@@ -294,6 +294,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           if (typeof data?.disappearingSeconds === 'number') {
             setLiveDisappearingSeconds(data.disappearingSeconds);
           }
+          if (typeof data?.themeId === 'string' && data.themeId) {
+            setLiveThemeId(data.themeId);
+            window.dispatchEvent(
+              new CustomEvent('liveconnect_conversation_theme', {
+                detail: { conversationId: conversation.id, themeId: data.themeId },
+              })
+            );
+          }
         },
         () => {}
       );
@@ -307,6 +315,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         if (data?.type === 'message_pinned' && data.conversationId === conversation.id) {
           setLivePinnedMessageId(data.pinnedMessageId || null);
           setRemotePinnedFallback(data.pinnedMessage || null);
+        } else if (
+          data?.type === 'theme_updated' &&
+          data.conversationId === conversation.id &&
+          typeof data.themeId === 'string'
+        ) {
+          setLiveThemeId(data.themeId);
         }
       };
       return () => bus.close();

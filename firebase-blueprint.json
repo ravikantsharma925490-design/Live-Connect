@@ -130,6 +130,7 @@
         "removedMembers": { "type": "object" },
         "pinnedMessageId": { "type": "string", "maxLength": 128 },
         "disappearingSeconds": { "type": "number" },
+        "themeId": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
