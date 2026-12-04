@@ -30,6 +30,7 @@ import {
   upsertProfile,
   deleteAccountCompletely,
   getAppSetting,
+  setAppSetting,
   findMatchedBannedWords,
   resolveEffectiveAdminRole,
   recordActivityEvent,
@@ -174,16 +175,16 @@ async function sendOtpEmail(toEmail: string, otpCode: string) {
 <!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"></head>
-<body style="font-family: Arial, sans-serif; background-color: #f4f6f8; margin: 0; padding: 20px;">
-  <div style="max-width: 460px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 32px 24px; border: 1px solid #e2e8f0; text-align: center;">
-    <h2 style="color: #0284c7; margin-top: 0; font-size: 24px; font-weight: bold;">LiveConnect</h2>
-    <p style="color: #475569; font-size: 15px; margin-bottom: 24px;">Use the verification code below to confirm your email address.</p>
-    <div style="background-color: #f1f5f9; border: 2px dashed #0284c7; border-radius: 10px; padding: 20px; margin-bottom: 24px; display: inline-block; width: 85%;">
-      <span style="font-family: monospace; font-size: 38px; font-weight: bold; letter-spacing: 10px; color: #0f172a; display: block;">
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; background-color: #09090b; margin: 0; padding: 24px;">
+  <div style="max-width: 460px; margin: 0 auto; background: #18181b; border-radius: 16px; padding: 32px 24px; border: 1px solid #27272a; text-align: center;">
+    <h2 style="color: #38bdf8; margin-top: 0; margin-bottom: 8px; font-size: 24px; font-weight: 800;">LiveConnect</h2>
+    <p style="color: #a1a1aa; font-size: 14px; line-height: 1.5; margin: 0 0 24px 0;">Enter this 6-digit verification code to verify your email and complete creating your new account.</p>
+    <div style="background-color: #09090b; border: 1.5px solid #0284c7; border-radius: 12px; padding: 18px 20px; margin-bottom: 24px;">
+      <span style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 34px; font-weight: 800; letter-spacing: 10px; color: #f4f4f5; display: block;">
         ${formattedCode}
       </span>
     </div>
-    <p style="color: #64748b; font-size: 13px; margin: 0;">This code will expire in <strong>10 minutes</strong> and can only be used once.</p>
+    <p style="color: #71717a; font-size: 12px; line-height: 1.5; margin: 0;">This code expires in <strong style="color: #d4d4d8;">10 minutes</strong> and can only be used once. If you did not request this, you can safely ignore this email.</p>
   </div>
 </body>
 </html>`;
@@ -192,7 +193,7 @@ async function sendOtpEmail(toEmail: string, otpCode: string) {
     await transporter.sendMail({
       from: `"LiveConnect Auth" <${user}>`,
       to: toEmail,
-      subject: `${formattedCode} - LiveConnect Verification Code`,
+      subject: `${formattedCode} - Your LiveConnect Verification Code`,
       html: htmlContent,
     });
     return true;
@@ -200,6 +201,101 @@ async function sendOtpEmail(toEmail: string, otpCode: string) {
     console.warn(`[OTP Email] Error sending to ${toEmail}:`, err.message || err);
     return false;
   }
+}
+
+function isSmtpConfigured(): boolean {
+  const user = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || process.env.GMAIL_PASS || '').trim();
+  return Boolean(user && pass);
+}
+
+let cachedOtpHmacSecret: string | null = null;
+function getOtpHmacSecret(): string {
+  if (cachedOtpHmacSecret) return cachedOtpHmacSecret;
+  const fromEnv = (process.env.OTP_HMAC_SECRET || process.env.PHONE_HASH_SECRET || '').trim();
+  if (fromEnv) {
+    cachedOtpHmacSecret = fromEnv;
+    return cachedOtpHmacSecret;
+  }
+  const existing = getAppSetting('otp_hmac_secret', '');
+  if (existing && existing.length >= 32) {
+    cachedOtpHmacSecret = existing;
+    return cachedOtpHmacSecret;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  setAppSetting('otp_hmac_secret', generated, 'system');
+  cachedOtpHmacSecret = generated;
+  return cachedOtpHmacSecret;
+}
+
+function hashOtpCode(email: string, code: string): string {
+  return crypto
+    .createHmac('sha256', getOtpHmacSecret())
+    .update(`otp:${email.trim().toLowerCase()}:${code.trim()}`)
+    .digest('hex');
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function createSignedOtpProofToken(email: string, ttlMs = 30 * 60 * 1000): string {
+  const cleanEmail = email.trim().toLowerCase();
+  const payload = Buffer.from(
+    JSON.stringify({ email: cleanEmail, exp: Date.now() + ttlMs, nonce: crypto.randomBytes(8).toString('hex') }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', getOtpHmacSecret()).update(`proof:${payload}`).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySignedOtpProofToken(token: string, expectedEmail: string): boolean {
+  try {
+    if (!token || typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [payloadB64, sig] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', getOtpHmacSecret())
+      .update(`proof:${payloadB64}`)
+      .digest('base64url');
+    if (!timingSafeEqualStr(sig, expectedSig)) return false;
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      email?: string;
+      exp?: number;
+    };
+    if (!parsed.email || !parsed.exp || parsed.exp < Date.now()) return false;
+    return parsed.email === expectedEmail.trim().toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function getClientIp(req: express.Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim().slice(0, 64);
+  }
+  return (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+const otpEmailSendMap = new Map<string, { lastSentAt: number; timestamps: number[] }>();
+const otpIpSendMap = new Map<string, number[]>();
+const authRateMap = new Map<string, number[]>();
+
+function checkSlidingRateLimit(map: Map<string, number[]>, key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const prev = (map.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (prev.length >= maxRequests) {
+    map.set(key, prev);
+    return false;
+  }
+  prev.push(now);
+  map.set(key, prev);
+  return true;
 }
 
 const app = express();
@@ -1807,12 +1903,13 @@ app.post('/api/auth/create-account', async (req, res) => {
     serverProfilesStore.set(userId, profile);
     registeredUsernames.set(cleanUsername, userId);
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const codeHash = hashOtpCode(cleanEmail, code);
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
     db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?)').run(cleanEmail);
     db.prepare(
-      'INSERT INTO user_otps (id, email, otp_code, type, verified, expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)'
-    ).run(generateUUID(), cleanEmail, code, 'signup', expiresAt, nowIso);
+      'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+    ).run(generateUUID(), cleanEmail, codeHash, 'signup', expiresAt, nowIso);
 
     const emailSent = await sendOtpEmail(cleanEmail, code).catch(() => false);
 
@@ -1824,7 +1921,6 @@ app.post('/api/auth/create-account', async (req, res) => {
       userId,
       needsOtp: true,
       emailSent,
-      otpCode: code,
       session,
       user: formatAuthUser(userRow),
       profile,
@@ -1835,12 +1931,618 @@ app.post('/api/auth/create-account', async (req, res) => {
   }
 });
 
-// 5. Email/Password Login
+// 4b. Send 6-Digit Signup OTP (New Account Only)
+app.post('/api/auth/signup/send-otp', async (req, res) => {
+  try {
+    const { email } = req.body || {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+
+    const clientIp = getClientIp(req);
+    const deviceId = getRequestDeviceId(req);
+
+    const permanentBlock = findPermanentBanByIdentifier({ email: cleanEmail, deviceId });
+    if (permanentBlock) {
+      return res.status(403).json({
+        error: `Account creation is permanently blocked because this ${permanentBlock.type} is associated with a permanently disabled account.`,
+        code: 'PERMANENT_BAN_BLOCK',
+      });
+    }
+
+    if (findUserByEmail(cleanEmail)) {
+      return res.status(409).json({
+        error: 'An account already exists with this email. Please log in or use Continue with Google.',
+        code: 'EMAIL_ALREADY_EXISTS',
+      });
+    }
+
+    if (!checkSlidingRateLimit(otpIpSendMap, `otp-ip:${clientIp}`, 25, 60 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many verification requests from this network. Please try again later.' });
+    }
+
+    const now = Date.now();
+    const emailRecord = otpEmailSendMap.get(cleanEmail) || { lastSentAt: 0, timestamps: [] };
+    const elapsedSec = Math.floor((now - emailRecord.lastSentAt) / 1000);
+    if (emailRecord.lastSentAt && elapsedSec < 60) {
+      const waitSec = 60 - elapsedSec;
+      return res.status(429).json({
+        error: `Please wait ${waitSec}s before requesting another code.`,
+        retryAfterSeconds: waitSec,
+      });
+    }
+    const recentEmailSends = emailRecord.timestamps.filter((t) => now - t < 60 * 60 * 1000);
+    if (recentEmailSends.length >= 10) {
+      return res.status(429).json({ error: 'Hourly OTP limit reached for this email. Please try again later.' });
+    }
+
+    if (!isSmtpConfigured()) {
+      return res.status(503).json({
+        error: 'Email OTP service is not configured on the server yet (missing SMTP_USER / SMTP_PASS). Please configure SMTP or use Continue with Google.',
+        code: 'SMTP_NOT_CONFIGURED',
+      });
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const codeHash = hashOtpCode(cleanEmail, code);
+    const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
+    const nowIso = new Date(now).toISOString();
+
+    db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
+    db.prepare(
+      'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+    ).run(generateUUID(), cleanEmail, codeHash, 'signup', expiresAt, nowIso);
+
+    const emailSent = await sendOtpEmail(cleanEmail, code);
+    if (!emailSent) {
+      return res.status(502).json({
+        error: 'Failed to send verification email. Please verify your email address or try again.',
+      });
+    }
+
+    recentEmailSends.push(now);
+    otpEmailSendMap.set(cleanEmail, { lastSentAt: now, timestamps: recentEmailSends });
+
+    return res.json({
+      success: true,
+      cooldownSeconds: 60,
+      expiresInMinutes: 10,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to send verification code.' });
+  }
+});
+
+// 4c. Verify 6-Digit Signup OTP (New Account Only)
+app.post('/api/auth/signup/verify-otp', (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const cleanCode = String(req.body?.otpCode || '').trim();
+    if (!cleanEmail || !/^\d{6}$/.test(cleanCode)) {
+      return res.status(400).json({ error: 'Please enter a valid 6-digit verification code.' });
+    }
+
+    const clientIp = getClientIp(req);
+    if (!checkSlidingRateLimit(authRateMap, `verify-otp:${clientIp}`, 30, 15 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many verification attempts. Please try again later.' });
+    }
+
+    const row = db
+      .prepare('SELECT * FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ? ORDER BY created_at DESC LIMIT 1')
+      .get(cleanEmail, 'signup') as any;
+
+    if (!row) {
+      return res.status(400).json({ error: 'No verification code found. Please click Send OTP first.' });
+    }
+    if (row.verified) {
+      return res.status(400).json({ error: 'This code was already used. Please request a new code if needed.' });
+    }
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      return res.status(400).json({ error: 'This verification code has expired. Please request a new one.' });
+    }
+    const currentAttempts = Number(row.attempts || 0);
+    if (currentAttempts >= 5) {
+      return res.status(429).json({ error: 'Too many incorrect attempts. Please request a new 6-digit code.' });
+    }
+
+    const submittedHash = hashOtpCode(cleanEmail, cleanCode);
+    const matches = timingSafeEqualStr(String(row.otp_code), submittedHash);
+    if (!matches) {
+      const nextAttempts = currentAttempts + 1;
+      db.prepare('UPDATE user_otps SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
+      const remaining = Math.max(0, 5 - nextAttempts);
+      return res.status(400).json({
+        error: remaining > 0
+          ? `Incorrect code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+          : 'Too many incorrect attempts. Please request a new 6-digit code.',
+      });
+    }
+
+    db.prepare('UPDATE user_otps SET verified = 1 WHERE id = ?').run(row.id);
+    const otpToken = createSignedOtpProofToken(cleanEmail);
+
+    return res.json({
+      success: true,
+      verified: true,
+      otpToken,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to verify code.' });
+  }
+});
+
+// 4d. Precheck Signup Fields Before Firebase User Creation
+app.post('/api/auth/signup/precheck', (req, res) => {
+  try {
+    const {
+      email,
+      otpToken,
+      username,
+      displayName,
+      bio,
+      gender,
+      country,
+      phoneNumber,
+      countryDialCode,
+      age,
+      ageConfirmed,
+    } = req.body || {};
+
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !verifySignedOtpProofToken(String(otpToken || ''), cleanEmail)) {
+      return res.status(400).json({ error: 'Please verify your email with the 6-digit OTP first.' });
+    }
+
+    const deviceId = getRequestDeviceId(req);
+    const cleanUsername = String(username || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (cleanUsername.length < 3 || cleanUsername.length > 32) {
+      return res.status(400).json({ error: 'Username must be 3-32 characters (letters, numbers, underscores).' });
+    }
+    if (!String(displayName || '').trim()) {
+      return res.status(400).json({ error: 'Display Name is required.' });
+    }
+    if (!gender) {
+      return res.status(400).json({ error: 'Gender is required.' });
+    }
+    if (!country) {
+      return res.status(400).json({ error: 'Country is required.' });
+    }
+
+    const parsedAge = Number(age);
+    if (!Number.isFinite(parsedAge) || !Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+      return res.status(400).json({ error: 'Please enter a valid age.' });
+    }
+    if (parsedAge < 18) {
+      return res.status(400).json({ error: 'LiveConnect is only for people aged 18 and above' });
+    }
+    if (ageConfirmed !== true) {
+      return res.status(400).json({ error: 'Please confirm that you are 18 or older.' });
+    }
+
+    const e164Phone = normalizePhoneToE164(phoneNumber, countryDialCode || '+91');
+    if (!e164Phone) {
+      return res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+    }
+
+    const permanentBlock = findPermanentBanByIdentifier({
+      email: cleanEmail,
+      phone: e164Phone,
+      deviceId,
+    });
+    if (permanentBlock) {
+      return res.status(403).json({
+        error: `Account creation is permanently blocked because this ${permanentBlock.type} is associated with a permanently disabled account.`,
+        code: 'PERMANENT_BAN_BLOCK',
+      });
+    }
+
+    if (findUserByEmail(cleanEmail)) {
+      return res.status(409).json({
+        error: 'An account already exists with this email. Please log in or use Continue with Google.',
+      });
+    }
+
+    const blockedText = findMatchedBannedWords(`${displayName || ''} ${cleanUsername} ${bio || ''}`).filter(
+      (w) => w.action === 'block'
+    );
+    if (blockedText.length > 0) {
+      return res.status(400).json({ error: 'Your profile fields contain a restricted word.' });
+    }
+
+    if (getProfileByUsername(cleanUsername)) {
+      return res.status(409).json({ error: `@${cleanUsername} is already taken. Please choose another.` });
+    }
+
+    const phoneHash = computePhoneHash(e164Phone);
+    const phoneClaimKey = computePhoneClaimKey(e164Phone);
+    if (findOtherUserByPhone(phoneHash, e164Phone, '')) {
+      return res.status(409).json({
+        error: 'This phone number is already registered with another LiveConnect account.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+    }
+
+    return res.json({
+      success: true,
+      phoneNumber: e164Phone,
+      phoneHash: phoneClaimKey,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to validate signup details.' });
+  }
+});
+
+// 4e. Complete Email+OTP+Password Signup in SQLite (Synced with Firebase Auth UID)
+app.post('/api/auth/signup/complete', async (req, res) => {
+  try {
+    const token = extractBearerToken(req);
+    const claims = token ? await verifyFirebaseClaims(token) : null;
+    if (!claims?.uid) {
+      return res.status(401).json({ error: 'Valid Firebase authentication token required.' });
+    }
+
+    const {
+      email,
+      password,
+      otpToken,
+      username,
+      displayName,
+      country,
+      bio,
+      gender,
+      avatarUrl,
+      phoneNumber,
+      countryDialCode,
+      age,
+      ageConfirmed,
+    } = req.body || {};
+
+    const cleanEmail = String(claims.email || email || '').trim().toLowerCase();
+    if (!cleanEmail || !verifySignedOtpProofToken(String(otpToken || ''), cleanEmail)) {
+      return res.status(400).json({ error: 'Valid verified 6-digit email OTP proof is required.' });
+    }
+    if (!password || String(password).length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+
+    const cleanUsername = String(username || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (cleanUsername.length < 3) {
+      return res.status(400).json({ error: 'Username must be at least 3 characters.' });
+    }
+    const parsedAge = Number(age);
+    if (!Number.isFinite(parsedAge) || !Number.isInteger(parsedAge) || parsedAge < 18 || parsedAge > 120) {
+      return res.status(400).json({ error: 'LiveConnect is only for people aged 18 and above' });
+    }
+    if (ageConfirmed !== true) {
+      return res.status(400).json({ error: 'Please confirm that you are 18 or older.' });
+    }
+
+    const e164Phone = normalizePhoneToE164(phoneNumber, countryDialCode || '+91');
+    if (!e164Phone) {
+      return res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+    }
+
+    const deviceId = getRequestDeviceId(req);
+    const permanentBlock = findPermanentBanByIdentifier({ email: cleanEmail, phone: e164Phone, deviceId });
+    if (permanentBlock) {
+      return res.status(403).json({
+        error: `Account creation is permanently blocked because this ${permanentBlock.type} is associated with a permanently disabled account.`,
+        code: 'PERMANENT_BAN_BLOCK',
+      });
+    }
+
+    const taken = getProfileByUsername(cleanUsername);
+    if (taken && taken.id !== claims.uid) {
+      return res.status(409).json({ error: `@${cleanUsername} is already taken. Please choose another.` });
+    }
+
+    const phoneHash = computePhoneHash(e164Phone);
+    const phoneClaimKey = computePhoneClaimKey(e164Phone);
+    const existingPhoneOwner = findOtherUserByPhone(phoneHash, e164Phone, claims.uid);
+    if (existingPhoneOwner) {
+      return res.status(409).json({
+        error: 'This phone number is already registered with another LiveConnect account.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const isSuperAdminEmail = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(claims.emailVerified);
+    const assignedRole = isSuperAdminEmail ? 'admin' : 'user';
+    const assignedAdminRole = isSuperAdminEmail ? 'super_admin' : 'none';
+    const cleanDisplayName = String(displayName || cleanUsername).trim().slice(0, 80);
+    const ipGeo = lookupIpGeo(req);
+
+    const meta = {
+      display_name: cleanDisplayName,
+      full_name: cleanDisplayName,
+      username: cleanUsername,
+      avatar_url: avatarUrl || null,
+      country: country || ipGeo?.country || 'India',
+      gender: gender || null,
+      provider: 'password',
+    };
+
+    const existingUser = findUserById(claims.uid);
+    if (!existingUser) {
+      db.prepare(`
+        INSERT INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, last_device_id, created_at, updated_at)
+        VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        claims.uid,
+        cleanEmail,
+        hashPassword(String(password)),
+        JSON.stringify(meta),
+        assignedRole,
+        assignedAdminRole,
+        nowIso,
+        deviceId,
+        nowIso,
+        nowIso
+      );
+      recordActivityEvent({ eventType: 'user_signup', userId: claims.uid });
+    } else {
+      db.prepare(`
+        UPDATE users SET password_hash = ?, email_confirmed = 1, user_metadata = ?, last_device_id = COALESCE(?, last_device_id), updated_at = ?
+        WHERE id = ?
+      `).run(hashPassword(String(password)), JSON.stringify(meta), deviceId, nowIso, claims.uid);
+    }
+
+    let profile;
+    try {
+      profile = upsertProfile({
+        id: claims.uid,
+        username: cleanUsername,
+        display_name: cleanDisplayName,
+        country: country || ipGeo?.country || 'India',
+        bio: bio || 'Hey there! I am using LiveConnect.',
+        gender: gender || null,
+        avatar_url: avatarUrl || null,
+        email: cleanEmail,
+        phone_number: e164Phone,
+        phone_hash: phoneHash,
+        age: parsedAge,
+        city: ipGeo?.city || null,
+        region: ipGeo?.region || null,
+        location_source: ipGeo?.city || ipGeo?.region ? 'ip' : null,
+        use_my_location: 1,
+        is_online: true,
+      });
+    } catch (dbErr: any) {
+      if (String(dbErr?.message || '').toUpperCase().includes('UNIQUE')) {
+        return res.status(409).json({
+          error: 'This phone number or username is already registered with another LiveConnect account.',
+        });
+      }
+      throw dbErr;
+    }
+
+    serverProfilesStore.set(claims.uid, profile);
+    registeredUsernames.set(cleanUsername, claims.uid);
+    db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
+
+    return res.json({
+      success: true,
+      profile,
+      phoneNumber: e164Phone,
+      phoneHash: phoneClaimKey,
+      age: parsedAge,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to complete signup.' });
+  }
+});
+
+// 5. Email or Username / Password Login (Verifies via Firebase Auth REST + SQLite fallback)
+app.post('/api/auth/login-with-username', async (req, res) => {
+  try {
+    const rawIdentifier = String(req.body?.identifier || req.body?.email || '').trim();
+    const password = String(req.body?.password || '');
+    if (!rawIdentifier || !password) {
+      return res.status(400).json({ error: 'Email or username and password are required.' });
+    }
+
+    const clientIp = getClientIp(req);
+    if (!checkSlidingRateLimit(authRateMap, `login:${clientIp}`, 20, 15 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes and try again.' });
+    }
+
+    const deviceId = getRequestDeviceId(req);
+    const isEmail = rawIdentifier.includes('@');
+    let userRow: DbUserRow | undefined;
+
+    if (isEmail) {
+      userRow = findUserByEmail(rawIdentifier.toLowerCase());
+    } else {
+      const cleanUsername = rawIdentifier.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+      if (cleanUsername.length >= 3) {
+        const prof = getProfileByUsername(cleanUsername);
+        if (prof?.id) {
+          userRow = findUserById(prof.id);
+        }
+      }
+    }
+
+    if (!userRow) {
+      return res.status(401).json({ error: 'Invalid email/username or password.' });
+    }
+
+    const firebaseApiKey = getFirebaseWebApiKey();
+    let verifiedViaFirebase = false;
+    let firebaseUserNotFound = false;
+
+    if (firebaseApiKey) {
+      try {
+        const fbRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(firebaseApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: userRow.email,
+              password,
+              returnSecureToken: false,
+            }),
+          }
+        );
+        if (fbRes.ok) {
+          verifiedViaFirebase = true;
+          // Sync SQLite password hash in case user reset password via Firebase Reset Link
+          db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+            hashPassword(password),
+            new Date().toISOString(),
+            userRow.id
+          );
+        } else {
+          const errJson = (await fbRes.json().catch(() => null)) as { error?: { message?: string } } | null;
+          const fbMsg = errJson?.error?.message || '';
+          if (fbMsg.includes('EMAIL_NOT_FOUND')) {
+            firebaseUserNotFound = true;
+          } else if (fbMsg.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+            return res.status(429).json({ error: 'Too many failed login attempts. Please try again later or reset your password.' });
+          } else if (fbMsg.includes('USER_DISABLED')) {
+            return res.status(403).json({ error: 'This account has been disabled.' });
+          } else {
+            return res.status(401).json({
+              error: 'Invalid email/username or password. If you signed up with Google, use Continue with Google or Forgot Password.',
+            });
+          }
+        }
+      } catch {
+        firebaseUserNotFound = true;
+      }
+    } else {
+      firebaseUserNotFound = true;
+    }
+
+    if (!verifiedViaFirebase) {
+      if (!firebaseUserNotFound || !userRow.password_hash || !verifyPassword(password, userRow.password_hash)) {
+        return res.status(401).json({
+          error: 'Invalid email/username or password. If you signed up with Google, use Continue with Google or Forgot Password.',
+        });
+      }
+    }
+
+    userRow = (await resolveLiveUserRow(userRow.id, syncProfileCacheAfterModeration)) || userRow;
+    if (userRow.status === 'suspended' || userRow.status === 'disabled') {
+      revokeAllSessionsForUser(userRow.id);
+      const appealSession = createSessionForUser(userRow.id, 7, 'appeal_only', deviceId);
+      const latestBan = db
+        .prepare('SELECT * FROM bans WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(userRow.id) as any;
+
+      return res.status(403).json({
+        error:
+          userRow.status === 'disabled'
+            ? 'Your account has been permanently disabled.'
+            : 'Your account has been suspended.',
+        banned: true,
+        accountStatus: userRow.status,
+        banReason: userRow.ban_reason || latestBan?.reason || 'Community Guidelines violation',
+        ruleBroken: userRow.rule_broken || latestBan?.rule_broken || 'community_guidelines',
+        ruleLabel: formatRuleLabel(userRow.rule_broken || latestBan?.rule_broken),
+        banUntil: userRow.ban_until || userRow.banned_until || null,
+        bannedUntil: userRow.ban_until || userRow.banned_until || null,
+        scheduledDeletionAt: userRow.scheduled_deletion_at || null,
+        strikeCount: Number(userRow.strike_count || 0),
+        appealSession,
+        user: formatAuthUser(userRow),
+      });
+    }
+
+    if (userRow.status === 'deactivated') {
+      db.prepare("UPDATE users SET status = 'active', updated_at = ? WHERE id = ?").run(
+        new Date().toISOString(),
+        userRow.id
+      );
+      userRow = findUserById(userRow.id)!;
+    }
+
+    const session = createSessionForUser(userRow.id, 30, 'full', deviceId);
+    const profile = getProfileById(userRow.id);
+    if (profile) {
+      upsertProfile({ id: userRow.id, username: profile.username, display_name: profile.display_name, is_online: true });
+      serverProfilesStore.set(userRow.id, { ...profile, is_online: true, status: userRow.status });
+    }
+
+    return res.json({
+      success: true,
+      email: userRow.email,
+      isFirebaseAccount: verifiedViaFirebase,
+      session,
+      user: formatAuthUser(userRow),
+      profile: profile ? { ...profile, is_online: true, status: userRow.status } : null,
+      needsOnboarding: !profile,
+      restoredNoticePending: Boolean(userRow.restored_notice_pending),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to sign in.' });
+  }
+});
+
+// 5b. Forgot Password (Sends Firebase Password Reset Link via Email or Username without Enumeration)
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const rawIdentifier = String(req.body?.identifier || req.body?.email || '').trim();
+    if (!rawIdentifier) {
+      return res.status(400).json({ error: 'Please enter your email or username.' });
+    }
+
+    const clientIp = getClientIp(req);
+    if (!checkSlidingRateLimit(authRateMap, `forgot:${clientIp}`, 10, 15 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many password reset requests. Please try again later.' });
+    }
+
+    let targetEmail = '';
+    if (rawIdentifier.includes('@')) {
+      targetEmail = rawIdentifier.toLowerCase();
+    } else {
+      const cleanUsername = rawIdentifier.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+      if (cleanUsername.length >= 3) {
+        const prof = getProfileByUsername(cleanUsername);
+        if (prof?.id) {
+          const userRow = findUserById(prof.id);
+          if (userRow?.email) targetEmail = userRow.email;
+        }
+      }
+    }
+
+    const firebaseApiKey = getFirebaseWebApiKey();
+    if (targetEmail && firebaseApiKey) {
+      await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(firebaseApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            requestType: 'PASSWORD_RESET',
+            email: targetEmail,
+          }),
+        }
+      ).catch(() => null);
+    }
+
+    return res.json({
+      success: true,
+      message: 'If an account matches that email or username, a password reset link has been sent to the registered email.',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to send password reset link.' });
+  }
+});
+
+// 5c. Legacy Email/Password Login
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password are required' });
+    }
+
+    const clientIp = getClientIp(req);
+    if (!checkSlidingRateLimit(authRateMap, `login:${clientIp}`, 20, 15 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many login attempts. Please try again later.' });
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
@@ -2876,17 +3578,21 @@ app.post('/api/auth/reset-password', async (req, res) => {
       return res.status(404).json({ error: 'No account found with this email address.' });
     }
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const codeHash = hashOtpCode(cleanEmail, code);
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
     const nowIso = new Date().toISOString();
 
     db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'reset');
     db.prepare(
-      'INSERT INTO user_otps (id, email, otp_code, type, verified, expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)'
-    ).run(generateUUID(), cleanEmail, code, 'reset', expiresAt, nowIso);
+      'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+    ).run(generateUUID(), cleanEmail, codeHash, 'reset', expiresAt, nowIso);
 
     const emailSent = await sendOtpEmail(cleanEmail, code).catch(() => false);
-    return res.json({ success: true, emailSent, otpCode: emailSent ? undefined : code });
+    if (!emailSent) {
+      return res.status(503).json({ error: 'Email delivery is not configured on the server.' });
+    }
+    return res.json({ success: true, emailSent });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to send reset code' });
   }
@@ -2919,7 +3625,11 @@ app.post('/api/auth/verify-reset-password', (req, res) => {
     if (new Date(otpRow.expires_at).getTime() < Date.now()) {
       return res.status(400).json({ error: 'This code has expired. Please request a new one.' });
     }
-    if (String(otpRow.otp_code).trim() !== cleanCode) {
+    if (Number(otpRow.attempts || 0) >= 5) {
+      return res.status(429).json({ error: 'Too many incorrect attempts. Please request a new code.' });
+    }
+    if (!timingSafeEqualStr(String(otpRow.otp_code).trim(), hashOtpCode(cleanEmail, cleanCode))) {
+      db.prepare('UPDATE user_otps SET attempts = attempts + 1 WHERE id = ?').run(otpRow.id);
       return res.status(400).json({ error: 'Incorrect verification code.' });
     }
 
@@ -3055,23 +3765,34 @@ app.post('/api/auth/confirm-user', async (req, res) => {
   }
 });
 
-// 14. Send OTP & Verify OTP
+// 14. Send OTP & Verify OTP (Hardened — no OTP returned in JSON)
 app.post('/api/auth/send-otp', async (req, res) => {
   try {
     const { email, type = 'signup' } = req.body || {};
     if (!email) return res.status(400).json({ error: 'email is required' });
 
     const cleanEmail = String(email).trim().toLowerCase();
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    if (!isSmtpConfigured()) {
+      return res.status(503).json({
+        error: 'Email OTP delivery is not configured on the server.',
+        code: 'SMTP_NOT_CONFIGURED',
+      });
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const codeHash = hashOtpCode(cleanEmail, code);
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
     db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?)').run(cleanEmail);
     db.prepare(
-      'INSERT INTO user_otps (id, email, otp_code, type, verified, expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)'
-    ).run(generateUUID(), cleanEmail, code, type, expiresAt, new Date().toISOString());
+      'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+    ).run(generateUUID(), cleanEmail, codeHash, type, expiresAt, new Date().toISOString());
 
     const emailSent = await sendOtpEmail(cleanEmail, code).catch(() => false);
-    return res.json({ success: true, otpCode: code, emailSent, dbSaved: true });
+    if (!emailSent) {
+      return res.status(502).json({ error: 'Failed to send verification email.' });
+    }
+    return res.json({ success: true, emailSent: true, dbSaved: true });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to send OTP email' });
   }
@@ -3101,7 +3822,11 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     if (new Date(row.expires_at).getTime() < Date.now()) {
       return res.status(400).json({ error: 'This code has expired. Please request a new code.' });
     }
-    if (String(row.otp_code).trim() !== cleanCode) {
+    if (Number(row.attempts || 0) >= 5) {
+      return res.status(429).json({ error: 'Too many incorrect attempts. Please request a new code.' });
+    }
+    if (!timingSafeEqualStr(String(row.otp_code).trim(), hashOtpCode(cleanEmail, cleanCode))) {
+      db.prepare('UPDATE user_otps SET attempts = attempts + 1 WHERE id = ?').run(row.id);
       return res.status(400).json({ error: 'Incorrect code. Please check and try again.' });
     }
 

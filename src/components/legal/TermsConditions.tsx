@@ -32,7 +32,7 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
   onOpenContactSupport,
 }) => {
   const [activeSectionId, setActiveSectionId] = useState<string>('introduction');
-  const lastUpdatedDate = 'November 29, 2026';
+  const lastUpdatedDate = 'December 4, 2026';
 
   const tableOfContents = [
     { id: 'introduction', label: '1. Introduction', icon: FileText },
@@ -190,11 +190,14 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  When registering an account, you must provide accurate, current, and complete information, including a valid email address, unique username, phone number, and your age (18+). Phone numbers are collected internally for friend discovery matching and are not SMS/OTP-verified.
+                  You may register an account using either <strong>Email + Password (verified with a 6-digit email OTP)</strong> or <strong>Continue with Google</strong>. When creating an account, you must provide accurate, current, and complete information, including a valid email address, unique <code>@username</code>, gender, country, phone number, and confirmation that you are aged 18+.
                 </p>
                 <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
-                  <li>You are solely responsible for maintaining the confidentiality of your account credentials.</li>
-                  <li>You agree to notify us immediately of any unauthorized access or breach of your account.</li>
+                  <li><strong>New Account Email OTP Verification:</strong> Creating a new account with email and password requires verifying your email address with a single-use, 10-minute 6-digit verification code sent to your inbox.</li>
+                  <li><strong>Unified Gmail Access &amp; Username Login:</strong> Returning users may log in using their registered email (or <code>@username</code>) and password, or via Google Sign-In. If you register with a Gmail address and password, you may also sign in to that same account using Continue with Google with the same Gmail address.</li>
+                  <li><strong>Password Reset Links:</strong> If you forget your password—or previously signed in via Google and want to add a password—you can request a password reset link sent to your registered email address.</li>
+                  <li><strong>One Account Per Phone Number:</strong> Each phone number may only be associated with one LiveConnect account. Phone numbers are collected privately for friend discovery matching and are never displayed publicly.</li>
+                  <li>You are solely responsible for maintaining the confidentiality of your password and account access, and for notifying us immediately of any unauthorized use.</li>
                   <li>Two users may initiate direct messages or 1-to-1 calls only when they mutually follow each other; Private Accounts require your approval before follow requests take effect.</li>
                 </ul>
               </div>
@@ -394,11 +397,14 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
                 <p>
-                  The Application relies on third-party service providers to deliver functionality:
+                  The Application relies on trusted third-party service providers to deliver authentication, media, messaging, and calling functionality:
                 </p>
                 <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
-                  <li><strong>LiveConnect Backend &amp; SQLite Database:</strong> For backend database storage, user authentication, and real-time message &amp; call signal synchronization.</li>
-                  <li><strong>WebRTC Standards:</strong> For peer-to-peer 1-to-1 audio and video streaming using browser WebRTC standards.</li>
+                  <li><strong>Firebase Authentication &amp; Cloud Firestore:</strong> For user authentication (Google Sign-In, Email/Password login, and password reset emails) and real-time synchronization of profiles, messages, calls, and Family Groups.</li>
+                  <li><strong>LiveConnect Backend &amp; SQLite Database:</strong> For account integrity checks, moderation enforcement, hashed phone matching, and API session validation.</li>
+                  <li><strong>Cloudinary Media Storage:</strong> For storing uploaded profile avatars and shared chat media attachments.</li>
+                  <li><strong>SMTP Email Delivery:</strong> For delivering 6-digit signup verification OTP codes and essential account notices.</li>
+                  <li><strong>WebRTC &amp; Google AdMob:</strong> For peer-to-peer 1-to-1 audio/video streaming and mobile advertisement delivery where applicable.</li>
                 </ul>
                 <p className="text-xs text-neutral-500">
                   Your use of the Application may be subject to the terms and privacy practices of these respective third-party infrastructure providers.
@@ -467,7 +473,7 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  You may stop using the Application at any time. You may request deletion of your account and personal records by submitting an inquiry via <strong>Help Center &rarr; 7. Contact Support</strong> or contacting us directly via email. Upon account deletion, your right to access the service terminates immediately.
+                  You may stop using the Application at any time. You can permanently delete your account from <strong>Settings &rarr; Delete Account</strong>, via our public account deletion page (<code>/app/help/delete-account</code>), or by submitting a request through <strong>Help Center &rarr; Contact Support</strong>. Upon account deletion, your right to access the service terminates immediately.
                 </p>
               </div>
             </section>

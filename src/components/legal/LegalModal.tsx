@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X, ShieldCheck, Lock, Eye, FileText, CheckCircle2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { X, ShieldCheck, Lock, Eye, FileText, CheckCircle2, Users, Mail, ExternalLink } from 'lucide-react';
 
 interface LegalModalProps {
   isOpen: boolean;
@@ -16,30 +16,38 @@ export const LegalModal: React.FC<LegalModalProps> = ({
 }) => {
   const [tab, setTab] = useState<'terms' | 'privacy'>(initialTab);
 
+  useEffect(() => {
+    if (isOpen) {
+      setTab(initialTab);
+    }
+  }, [initialTab, isOpen]);
+
   if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-in fade-in duration-200">
-      <div className="bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white w-full max-w-lg rounded-3xl p-6 md:p-8 shadow-2xl border border-neutral-200 dark:border-neutral-800 flex flex-col max-h-[85vh] relative animate-in zoom-in-95 duration-150">
+      <div className="bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white w-full max-w-xl rounded-3xl p-6 md:p-7 shadow-2xl border border-neutral-200 dark:border-neutral-800 flex flex-col max-h-[88vh] relative animate-in zoom-in-95 duration-150">
         {/* Top Header */}
         <div className="flex items-center justify-between pb-4 border-b border-neutral-200 dark:border-neutral-800">
-          <div className="flex items-center gap-2">
-            <div className="w-9 h-9 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 flex items-center justify-center">
               <ShieldCheck className="w-5 h-5" />
             </div>
             <div>
               <h2 className="text-base font-extrabold text-neutral-900 dark:text-white">
-                LiveConnect Legal
+                LiveConnect Legal &amp; Safety
               </h2>
               <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                User Safety, Privacy & Terms of Service
+                Last Updated: December 4, 2026 &middot; 18+ Platform
               </p>
             </div>
           </div>
 
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 rounded-full text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+            aria-label="Close legal modal"
+            className="p-2 rounded-xl text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -50,9 +58,9 @@ export const LegalModal: React.FC<LegalModalProps> = ({
           <button
             type="button"
             onClick={() => setTab('terms')}
-            className={`py-2 rounded-xl transition-all cursor-pointer ${
+            className={`py-2.5 rounded-xl transition-all cursor-pointer ${
               tab === 'terms'
-                ? 'bg-white dark:bg-neutral-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                ? 'bg-white dark:bg-neutral-900 text-sky-600 dark:text-sky-400 shadow-xs'
                 : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
             }`}
           >
@@ -61,9 +69,9 @@ export const LegalModal: React.FC<LegalModalProps> = ({
           <button
             type="button"
             onClick={() => setTab('privacy')}
-            className={`py-2 rounded-xl transition-all cursor-pointer ${
+            className={`py-2.5 rounded-xl transition-all cursor-pointer ${
               tab === 'privacy'
-                ? 'bg-white dark:bg-neutral-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                ? 'bg-white dark:bg-neutral-900 text-sky-600 dark:text-sky-400 shadow-xs'
                 : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
             }`}
           >
@@ -75,121 +83,151 @@ export const LegalModal: React.FC<LegalModalProps> = ({
         <div className="flex-1 overflow-y-auto pr-1 text-xs leading-relaxed space-y-4 text-neutral-600 dark:text-neutral-300">
           {tab === 'terms' ? (
             <>
-              <div className="space-y-2">
+              <div className="p-3.5 rounded-2xl bg-sky-50 dark:bg-sky-950/35 border border-sky-200 dark:border-sky-800/60 text-sky-900 dark:text-sky-200 font-medium">
+                By creating an account or logging into LiveConnect (via Email + Password or Google Sign-In), you confirm that you are <strong>18 years or older</strong> and agree to these Terms of Use and our Privacy Policy.
+              </div>
+
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <FileText className="w-4 h-4 text-blue-500" />
-                  1. Account Registration & Google OAuth
+                  <FileText className="w-4 h-4 text-sky-500 shrink-0" />
+                  1. Account Registration, OTP &amp; Login Security
                 </h3>
                 <p>
-                  By signing in to LiveConnect with your Google account, you agree to these Terms of Use and Privacy Policy. Initial onboarding requires setting up your profile with a Display Name, unique @username handle, Gender, and Country selection.
+                  New email sign-ups require verifying your email address with a 6-digit OTP code, creating a password, and completing your profile (Display Name, unique @username, Gender, Country, Phone Number, and 18+ age verification). Existing accounts may log in using their registered Email or @username and password, request a Password Reset email link, or use Continue with Google with the same Gmail address. Only <strong>one account per phone number</strong> is permitted.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <Lock className="w-4 h-4 text-blue-500" />
-                  2. Real-Time Video, Audio & Messaging Features
+                  <Users className="w-4 h-4 text-sky-500 shrink-0" />
+                  2. Messaging, Mutual-Follow Calls &amp; Family Groups
                 </h3>
                 <p>
-                  LiveConnect offers 1-on-1 HD video calling, voice calling, instant messaging, media sharing, and random global user matching. You agree to use these features responsibly for lawful and respectful communication.
+                  LiveConnect provides real-time text &amp; media messaging, 1-to-1 HD voice and video calling, Public/Private account controls, Find Friends nearby/city matching, and Family group chats (up to 5,000 members). Direct messaging and calling require mutual follows or accepted chat requests to protect users from unwanted contact.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-blue-500" />
-                  3. Virtual Coins & Gifting System
+                  <ShieldCheck className="w-4 h-4 text-sky-500 shrink-0" />
+                  3. Community Guidelines &amp; Zero Tolerance
                 </h3>
                 <p>
-                  Virtual coins and gifts sent during calls or chats are non-refundable in-app items intended for entertainment and user appreciation. Coins hold no monetary cash value outside the LiveConnect platform.
+                  We enforce zero tolerance for harassment, hate speech, explicit nudity, CSAM, scams, impersonation, automated spam, or abusive content. Violations lead to content removal, blocking, report review, and immediate permanent account suspension.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-blue-500" />
-                  4. Community Guidelines & Safety Policy
+                  <Lock className="w-4 h-4 text-sky-500 shrink-0" />
+                  4. Infrastructure, Media &amp; Third-Party Services
                 </h3>
                 <p>
-                  We maintain zero tolerance for harassment, hate speech, explicit nudity, abusive behavior, impersonation, or spam. Users violating community safety guidelines are subject to immediate blocking, report investigation, and permanent account ban.
+                  LiveConnect relies on Firebase Authentication &amp; Cloud Firestore, backend APIs, Cloudinary media storage, SMTP email delivery (for sign-up OTPs and password reset links), WebRTC peer-to-peer calling, and Google AdMob for advertisements. Your use of the app is subject to standard compliance with these infrastructure providers.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-blue-500" />
-                  5. Account Deletion & Right to Terminate
+                  <CheckCircle2 className="w-4 h-4 text-sky-500 shrink-0" />
+                  5. Account &amp; Data Deletion
                 </h3>
                 <p>
-                  You retain full ownership of your account and can permanently delete your profile, chat messages, and data at any time from your settings with immediate effect.
+                  You remain in control of your account and may permanently delete your profile, chats, and personal data at any time through Settings &rarr; Delete Account or our self-service deletion portal.
                 </p>
               </div>
             </>
           ) : (
             <>
               <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 font-medium">
-                🔒 <strong>Our Privacy Pledge:</strong> LiveConnect protects your personal identity. We do not sell, rent, or share your private data or communication logs with third parties.
+                <strong>Our Privacy Pledge:</strong> LiveConnect never sells your personal identity, phone number, email address, or private chat history to third parties.
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <Eye className="w-4 h-4 text-emerald-500" />
-                  1. Information We Collect
+                  <Eye className="w-4 h-4 text-emerald-500 shrink-0" />
+                  1. Information We Collect &amp; Keep Private
                 </h3>
                 <p>
-                  We store basic profile data: Google account email, Display Name, unique @username, Avatar photo URL, Gender, Country, Bio, coin balance, and online presence status to enable app functionality.
+                  We collect your email address, salted password hash (for email/password accounts) or Google sign-in token, Display Name, unique @username, optional profile photo, Gender, Country, and Bio. Your <strong>18+ age</strong> and <strong>phone number (stored with a cryptographic HMAC hash)</strong> are kept strictly private for age eligibility, one-account-per-phone anti-abuse enforcement, and optional friend matching.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <Lock className="w-4 h-4 text-emerald-500" />
-                  2. WebRTC Encrypted Video & Audio Calls
+                  <Mail className="w-4 h-4 text-emerald-500 shrink-0" />
+                  2. Sign-Up OTP, Password Resets &amp; Location
                 </h3>
                 <p>
-                  Real-time audio and video streams are transmitted using WebRTC end-to-end media encryption directly between peers. We do not record or store your live video or voice calls.
+                  During email sign-up, your 6-digit OTP is stored only as an expiring cryptographic HMAC hash (valid for 10 minutes) and cleared after verification. Password reset requests send a secure one-time link to your registered email. Optional Find Friends features may use coarse IP-based or browser-permitted city coordinates—exact street addresses are never collected or displayed.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                  3. Messaging & Data Security
+                  <Lock className="w-4 h-4 text-emerald-500 shrink-0" />
+                  3. Messages, Media &amp; Unrecorded WebRTC Calls
                 </h3>
                 <p>
-                  All text messages, coin transactions, and friend connections are protected with database Row-Level Security (RLS), ensuring only authorized participants can access their private communications.
+                  All app traffic uses HTTPS/TLS encryption. Direct and Family messages are protected by server authorization and Firestore security rules, while shared media is hosted securely on Cloudinary. Live 1-to-1 WebRTC voice and video streams flow directly peer-to-peer with DTLS/SRTP encryption and are <strong>never recorded or stored</strong> by LiveConnect.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <h3 className="font-bold text-sm text-neutral-900 dark:text-white flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                  4. Instant Data Removal & Privacy Controls
+                  <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+                  4. Advertising, Controls &amp; Permanent Deletion
                 </h3>
                 <p>
-                  You have complete control over your privacy settings. You can block unwanted users, turn off active status visibility, or erase your entire account history with one click.
+                  Google AdMob may display ads in supported builds according to Google privacy policies. Inside LiveConnect, you can toggle Private Account mode, manage online status and Find Friends visibility, block or report users, and permanently erase your account and associated records at any time.
                 </p>
               </div>
             </>
           )}
+
+          <div className="pt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-400 border-t border-neutral-200 dark:border-neutral-800">
+            <span>Questions? Contact support@liveconnect.app</span>
+            <div className="flex items-center gap-3">
+              <a
+                href="/terms"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 hover:underline font-semibold"
+              >
+                <span>Full Terms</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <a
+                href="/privacy"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 hover:underline font-semibold"
+              >
+                <span>Full Privacy</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          </div>
         </div>
 
         {/* Footer Action */}
         <div className="pt-4 mt-2 border-t border-neutral-200 dark:border-neutral-800 flex items-center justify-end gap-2">
           {onAgreeAndContinue ? (
             <button
+              type="button"
               onClick={() => {
                 onAgreeAndContinue();
                 onClose();
               }}
-              className="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md shadow-indigo-600/20 transition-all active:scale-95 cursor-pointer"
+              className="w-full py-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs shadow-md shadow-sky-600/20 transition-all active:scale-[0.99] cursor-pointer"
             >
-              Agree & Continue
+              Agree &amp; Continue
             </button>
           ) : (
             <button
+              type="button"
               onClick={onClose}
-              className="w-full py-2.5 rounded-2xl bg-neutral-900 dark:bg-neutral-800 hover:bg-neutral-800 dark:hover:bg-neutral-700 text-white font-bold text-xs transition-colors cursor-pointer"
+              className="w-full py-2.5 rounded-xl bg-neutral-900 dark:bg-neutral-800 hover:bg-neutral-800 dark:hover:bg-neutral-700 text-white font-bold text-xs transition-colors cursor-pointer"
             >
               Close
             </button>
@@ -199,3 +237,4 @@ export const LegalModal: React.FC<LegalModalProps> = ({
     </div>
   );
 };
+

@@ -637,6 +637,7 @@ ensureColumn('messages', 'expires_at', 'TEXT');
 
 ensureColumn('sessions', 'token_scope', "TEXT NOT NULL DEFAULT 'full'");
 ensureColumn('sessions', 'device_id', 'TEXT');
+ensureColumn('user_otps', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
 
 ensureColumn('user_reports', 'family_id', 'TEXT');
 ensureColumn('user_reports', 'family_name', 'TEXT');

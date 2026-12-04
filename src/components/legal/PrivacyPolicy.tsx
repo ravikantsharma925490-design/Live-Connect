@@ -32,7 +32,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
   onOpenContactSupport,
 }) => {
   const [activeSectionId, setActiveSectionId] = useState<string>('intro');
-  const lastUpdatedDate = 'November 29, 2026';
+  const lastUpdatedDate = 'December 4, 2026';
 
   const tableOfContents = [
     { id: 'introduction', label: '1. Introduction', icon: FileText },
@@ -179,12 +179,12 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 space-y-1">
-                  <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">👤 Account & Profile Information</h4>
+                  <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">👤 Account &amp; Profile Information</h4>
                   <ul className="text-xs text-neutral-600 dark:text-neutral-400 space-y-1 list-disc list-inside">
-                    <li>Username and handle (@username)</li>
-                    <li>Display name, profile picture, bio, gender, and country</li>
-                    <li>Internal phone number (not SMS/OTP-verified) and HMAC-SHA256 hash</li>
-                    <li>Self-confirmed age (18+ eligibility check only; kept private)</li>
+                    <li>Email address (verified via 6-digit signup OTP or Google Sign-In) &amp; cryptographically hashed password</li>
+                    <li>Username handle (<code>@username</code>), display name, profile photo, bio, gender, and country</li>
+                    <li>Private phone number &amp; HMAC-SHA256 hash (enforces 1 account per number &amp; friend matching)</li>
+                    <li>Self-confirmed age (18+ eligibility check only; kept strictly private)</li>
                     <li>Privacy controls (Private Account, Find Friends, Use my location)</li>
                   </ul>
                 </div>
@@ -235,7 +235,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               <ul className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 space-y-2 list-disc list-inside pl-1">
                 <li><strong>Providing Text Messaging:</strong> Transmitting, displaying, and synchronizing messages in real time between conversation participants.</li>
                 <li><strong>Providing Audio & Video Calling:</strong> Establishing WebRTC peer sessions, routing signaling data, and managing active room connections.</li>
-                <li><strong>Maintaining User Accounts &amp; 18+ Eligibility:</strong> Authenticating logins, verifying adult age eligibility internally, and securing session tokens.</li>
+                <li><strong>Account Authentication, OTP &amp; Password Recovery:</strong> Sending single-use 6-digit email verification OTPs during new account signup, authenticating logins via email, username, or Google Sign-In, delivering password reset email links, and verifying 18+ eligibility internally.</li>
                 <li><strong>Friend Discovery &amp; Private Accounts:</strong> Suggesting friends using approximate city/region (when enabled), matching hashed phone numbers in memory if you grant Contacts access, and enforcing follow-request approvals on Private Accounts. Phone numbers, ages, and city/region are never exposed to other users.</li>
                 <li><strong>Displaying Presence Status:</strong> Showing accurate online status and last seen timestamps to your contacts.</li>
                 <li><strong>Maintaining Call History:</strong> Logging incoming, outgoing, and missed call logs for personal review.</li>
@@ -299,10 +299,10 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  Account credentials, user profiles, conversation memberships, message logs, call history records, and support inquiries are stored in our secure LiveConnect SQLite database on our application server.
+                  Account metadata, user profiles, conversation memberships, message logs, call history records, and Family Groups are stored in <strong>Google Cloud Firestore</strong> and our <strong>LiveConnect SQLite database</strong>. Uploaded profile avatars and shared media attachments are stored securely via <strong>Cloudinary</strong>.
                 </p>
                 <p>
-                  We do not expose database connection secrets, service role keys, or internal infrastructure tokens to client browsers. All public communication relies on authenticated JWT tokens and scoped user privileges.
+                  Short-lived 6-digit signup OTP hashes expire automatically after 10 minutes and are purged once your account is verified. We do not expose database secrets, SMTP credentials, or internal HMAC keys to client browsers.
                 </p>
               </div>
             </section>
@@ -344,9 +344,10 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                 </p>
                 <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
                   <li>Encrypted HTTPS and TLS data transmission in transit.</li>
-                  <li>Database Row-Level Security (RLS) enforcing strict authorization checks.</li>
-                  <li>JWT (JSON Web Token) session authentication.</li>
-                  <li>Secure password hashing for user accounts.</li>
+                  <li>Strict Firestore Security Rules enforcing owner, member, and role-based access isolation.</li>
+                  <li>Salted cryptographic password hashing (passwords are never stored in plaintext).</li>
+                  <li>HMAC-SHA256 hashed 6-digit signup OTPs with rate limits, attempt caps, and 10-minute expiration.</li>
+                  <li>Authenticated JWT / Firebase ID token session validation.</li>
                 </ul>
                 <p className="text-xs text-neutral-500">
                   While we work diligently to protect your information, no method of transmission over the Internet or electronic storage is 100% infallible; therefore, we cannot guarantee absolute security.
@@ -482,9 +483,19 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                   <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-start gap-3">
                     <Database className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
                     <div>
-                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">LiveConnect Backend &amp; SQLite Database</h4>
+                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">Firebase Authentication, Cloud Firestore &amp; SQLite</h4>
                       <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
-                        Provides user authentication, persistent SQLite database storage for chats and call history, and real-time message synchronization.
+                        Provides Google OAuth and Email/Password authentication, password reset links, real-time Firestore synchronization for profiles, chats, calls, and Families, plus SQLite account safety checks.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-start gap-3">
+                    <Server className="w-4 h-4 text-sky-500 mt-0.5 shrink-0" />
+                    <div>
+                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">Cloudinary &amp; SMTP Email Delivery</h4>
+                      <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
+                        Cloudinary hosts user-uploaded avatars and shared chat media; SMTP email transport delivers single-use 6-digit signup OTP codes and account status notices.
                       </p>
                     </div>
                   </div>

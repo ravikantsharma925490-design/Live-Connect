@@ -4,6 +4,11 @@ import {
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  sendPasswordResetEmail,
+  updateProfile as updateFirebaseProfile,
+  deleteUser,
   signOut as firebaseSignOut,
   User as FirebaseUser,
 } from 'firebase/auth';
@@ -248,6 +253,7 @@ export function useAuth() {
   const profileRef = useRef<Profile | null>(profile);
   const suspensionInfoRef = useRef<SuspensionInfo | null>(suspensionInfo);
   const ipSyncedUserRef = useRef<string | null>(null);
+  const signupInProgressRef = useRef<boolean>(false);
   suspensionInfoRef.current = suspensionInfo;
 
   const updateProfileState = useCallback((newProf: Profile | null) => {
@@ -733,8 +739,14 @@ export function useAuth() {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       clearTimeout(safetyTimer);
       if (fbUser) {
+        if (signupInProgressRef.current) {
+          return;
+        }
         await resolveFirebaseUser(fbUser);
       } else {
+        if (signupInProgressRef.current) {
+          return;
+        }
         const token = getStoredToken() || getStoredAppealToken();
         if (token) {
           await refreshProfile();
@@ -1146,6 +1158,13 @@ export function useAuth() {
           return { success: false, code, cancelled: true, error: msg };
         }
 
+        if (code === 'auth/account-exists-with-different-credential') {
+          const msg =
+            'This email is already registered with another sign-in method. Please log in with your email and password.';
+          setAuthError(msg);
+          return { success: false, code, error: msg };
+        }
+
         const msg = err?.message || 'Failed to sign in with Google.';
         setAuthError(msg);
         return { success: false, code, error: msg };
@@ -1319,6 +1338,287 @@ export function useAuth() {
     }
   };
 
+  const sendSignupOtp = async (email: string) => {
+    setAuthError(null);
+    const res = await fetch('/api/auth/signup/send-otp', {
+      method: 'POST',
+      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ email: email.trim().toLowerCase() }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      const err = new Error(data?.error || 'Failed to send verification code.');
+      (err as any).retryAfterSeconds = data?.retryAfterSeconds;
+      (err as any).code = data?.code;
+      throw err;
+    }
+    return data as { success: true; cooldownSeconds: number; expiresInMinutes: number };
+  };
+
+  const verifySignupOtp = async (email: string, otpCode: string) => {
+    setAuthError(null);
+    const res = await fetch('/api/auth/signup/verify-otp', {
+      method: 'POST',
+      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        email: email.trim().toLowerCase(),
+        otpCode: otpCode.trim(),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success || !data?.otpToken) {
+      throw new Error(data?.error || 'Invalid or expired verification code.');
+    }
+    return data as { success: true; verified: true; otpToken: string };
+  };
+
+  const signUpWithEmailOtp = async (details: {
+    email: string;
+    password: string;
+    otpToken: string;
+    username: string;
+    displayName: string;
+    country: string;
+    bio?: string;
+    gender: string;
+    avatarUrl?: string;
+    phoneNumber: string;
+    countryDialCode: string;
+    age: number;
+    ageConfirmed: boolean;
+  }) => {
+    setAuthError(null);
+    const cleanEmail = details.email.trim().toLowerCase();
+    const cleanUsername = details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+
+    // Step 1: Server-side precheck before creating Firebase Auth user
+    const preRes = await fetch('/api/auth/signup/precheck', {
+      method: 'POST',
+      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        email: cleanEmail,
+        otpToken: details.otpToken,
+        username: cleanUsername,
+        displayName: details.displayName.trim(),
+        country: details.country,
+        bio: details.bio?.trim() || '',
+        gender: details.gender,
+        phoneNumber: details.phoneNumber.trim(),
+        countryDialCode: details.countryDialCode || '+91',
+        age: details.age,
+        ageConfirmed: details.ageConfirmed,
+      }),
+    });
+    const preData = await preRes.json().catch(() => ({}));
+    if (!preRes.ok || !preData?.success) {
+      throw new Error(preData?.error || 'Could not validate your signup details.');
+    }
+
+    // Step 2: Create Firebase Auth account atomically (guard onAuthStateChanged from racing onboarding)
+    signupInProgressRef.current = true;
+    setProfileCheckPending(true);
+    let createdFbUser: FirebaseUser | null = null;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, details.password);
+      createdFbUser = cred.user;
+
+      await updateFirebaseProfile(createdFbUser, {
+        displayName: details.displayName.trim(),
+        ...(details.avatarUrl ? { photoURL: details.avatarUrl } : {}),
+      }).catch(() => {});
+
+      const [fsUsernameCheck, fsPhoneCheck] = await Promise.all([
+        checkUsernameAvailabilityFs(cleanUsername, createdFbUser.uid),
+        preData.phoneHash
+          ? checkPhoneClaimAvailabilityFs(preData.phoneHash, createdFbUser.uid)
+          : Promise.resolve({ available: true } as { available: boolean; message?: string }),
+      ]);
+
+      if (!fsUsernameCheck.available) {
+        throw new Error(fsUsernameCheck.message || `@${cleanUsername} is already taken.`);
+      }
+      if (!fsPhoneCheck.available) {
+        throw new Error(
+          fsPhoneCheck.message || 'This phone number is already registered with another LiveConnect account.'
+        );
+      }
+
+      const idToken = await createdFbUser.getIdToken(true);
+      const completeRes = await fetch('/api/auth/signup/complete', {
+        method: 'POST',
+        headers: buildAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          email: cleanEmail,
+          password: details.password,
+          otpToken: details.otpToken,
+          username: cleanUsername,
+          displayName: details.displayName.trim(),
+          country: details.country,
+          bio: details.bio?.trim() || 'Hey there! I am using LiveConnect.',
+          gender: details.gender,
+          avatarUrl: details.avatarUrl?.trim() || undefined,
+          phoneNumber: details.phoneNumber.trim(),
+          countryDialCode: details.countryDialCode || '+91',
+          age: details.age,
+          ageConfirmed: details.ageConfirmed,
+        }),
+      });
+      const completeData = await completeRes.json().catch(() => ({}));
+      if (!completeRes.ok || !completeData?.success) {
+        throw new Error(completeData?.error || 'Failed to save your account profile.');
+      }
+
+      await createOnboardingUserDocsFs(createdFbUser.uid, cleanEmail, {
+        username: cleanUsername,
+        displayName: details.displayName.trim(),
+        country: details.country,
+        bio: details.bio?.trim() || 'Hey there! I am using LiveConnect.',
+        gender: details.gender,
+        avatarUrl: details.avatarUrl?.trim() || undefined,
+        phoneNumber: completeData.phoneNumber || preData.phoneNumber,
+        phoneHash: completeData.phoneHash || preData.phoneHash || null,
+        age: details.age,
+      });
+
+      signupInProgressRef.current = false;
+      await resolveFirebaseUser(createdFbUser);
+      return { success: true };
+    } catch (err: any) {
+      if (createdFbUser) {
+        await deleteUser(createdFbUser).catch(() => {});
+        await firebaseSignOut(auth).catch(() => {});
+      }
+      signupInProgressRef.current = false;
+      setProfileCheckPending(false);
+
+      const code = err?.code || '';
+      if (code === 'auth/email-already-in-use') {
+        throw new Error(
+          'This email is already registered. Please log in or click Continue with Google.'
+        );
+      }
+      if (code === 'auth/weak-password') {
+        throw new Error('Password must be at least 6 characters long.');
+      }
+      if (code === 'auth/invalid-email') {
+        throw new Error('Please enter a valid email address.');
+      }
+      throw new Error(err?.message || 'Failed to create your account. Please try again.');
+    }
+  };
+
+  const signInWithEmailOrUsername = async (identifier: string, password: string) => {
+    setAuthError(null);
+    const cleanId = identifier.trim();
+    if (!cleanId || !password) {
+      throw new Error('Please enter your email or username and password.');
+    }
+
+    if (cleanId.includes('@')) {
+      const cleanEmail = cleanId.toLowerCase();
+      try {
+        const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+        await resolveFirebaseUser(cred.user);
+        return { success: true };
+      } catch (fbErr: any) {
+        const code = fbErr?.code || '';
+        if (code === 'auth/too-many-requests') {
+          throw new Error('Too many failed attempts. Please wait a moment or reset your password.');
+        }
+        if (code === 'auth/user-disabled') {
+          throw new Error('This account has been disabled.');
+        }
+        // Check backend for ban status or legacy SQLite-only account
+        const res = await fetch('/api/auth/login-with-username', {
+          method: 'POST',
+          headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ identifier: cleanEmail, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 403 && data?.banned) {
+          enterSuspensionState(data);
+          return { success: false, banned: true, error: data.error };
+        }
+        if (res.ok && data?.success && !data.isFirebaseAccount && data.session) {
+          applyServerAuthPayload(data);
+          return { success: true };
+        }
+        throw new Error(
+          data?.error ||
+            'Invalid email or password. If you signed up with Google, use Continue with Google or click Forgot Password.'
+        );
+      }
+    } else {
+      const res = await fetch('/api/auth/login-with-username', {
+        method: 'POST',
+        headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ identifier: cleanId, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403 && data?.banned) {
+        enterSuspensionState(data);
+        return { success: false, banned: true, error: data.error };
+      }
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || 'Invalid username or password.');
+      }
+
+      if (data.isFirebaseAccount && data.email) {
+        const cred = await signInWithEmailAndPassword(auth, data.email, password);
+        await resolveFirebaseUser(cred.user);
+        return { success: true };
+      }
+
+      if (data.session) {
+        applyServerAuthPayload(data);
+        return { success: true };
+      }
+      throw new Error('Could not complete sign-in. Please try again.');
+    }
+  };
+
+  const sendPasswordResetLink = async (identifier: string) => {
+    setAuthError(null);
+    const cleanId = identifier.trim();
+    if (!cleanId) {
+      throw new Error('Please enter your email address or username.');
+    }
+
+    if (cleanId.includes('@')) {
+      const cleanEmail = cleanId.toLowerCase();
+      try {
+        await sendPasswordResetEmail(auth, cleanEmail);
+      } catch (err: any) {
+        if (err?.code === 'auth/invalid-email') {
+          throw new Error('Please enter a valid email address.');
+        }
+        if (err?.code === 'auth/too-many-requests') {
+          throw new Error('Too many reset requests. Please try again in a few minutes.');
+        }
+      }
+      return {
+        success: true,
+        message: 'If an account exists for this email, a password reset link has been sent to your inbox.',
+      };
+    }
+
+    const res = await fetch('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ identifier: cleanId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Could not send password reset link.');
+    }
+    return {
+      success: true,
+      message:
+        data?.message ||
+        'If an account matches that username, a password reset link has been sent to its registered email.',
+    };
+  };
+
   const needsCompleteProfile = Boolean(
     user &&
       !needsOnboarding &&
@@ -1336,6 +1636,11 @@ export function useAuth() {
     authError,
     setAuthError,
     signInWithGoogle,
+    sendSignupOtp,
+    verifySignupOtp,
+    signUpWithEmailOtp,
+    signInWithEmailOrUsername,
+    sendPasswordResetLink,
     loginWithTruecaller,
     applyServerAuthPayload,
     signOut,

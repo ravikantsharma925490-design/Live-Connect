@@ -78,6 +78,11 @@ function LiveConnectApp() {
     authError,
     setAuthError,
     signInWithGoogle,
+    sendSignupOtp,
+    verifySignupOtp,
+    signUpWithEmailOtp,
+    signInWithEmailOrUsername,
+    sendPasswordResetLink,
     signOut,
     needsOnboarding,
     onboardingUser,
@@ -585,6 +590,11 @@ function LiveConnectApp() {
       <>
         <AuthPage
           onGoogleSignIn={signInWithGoogle}
+          onEmailOrUsernameLogin={signInWithEmailOrUsername}
+          onSendSignupOtp={sendSignupOtp}
+          onVerifySignupOtp={verifySignupOtp}
+          onSignUpWithEmailOtp={signUpWithEmailOtp}
+          onSendPasswordResetLink={sendPasswordResetLink}
           authError={authError}
           clearError={() => setAuthError(null)}
         />
