@@ -215,6 +215,8 @@ function LiveConnectApp() {
     muteConversations,
     clearConversations,
     batchDeleteConversations,
+    setDisappearingMessages,
+    setChatTheme,
     markConversationAsRead,
   } = useConversations(readyUserId, activeTab, readyProfile);
 
@@ -689,6 +691,8 @@ function LiveConnectApp() {
             onClearConversations={clearConversations}
             onBatchDeleteConversations={batchDeleteConversations}
             onBlockUser={socialRelations.blockUser}
+            onSetDisappearing={setDisappearingMessages}
+            onSetChatTheme={setChatTheme}
             isUserOnline={isUserOnline}
             getUserLastSeen={getUserLastSeen}
             getRelationStatus={socialRelations.getRelationStatus}

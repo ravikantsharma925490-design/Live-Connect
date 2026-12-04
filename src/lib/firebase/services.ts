@@ -40,6 +40,17 @@ import {
   UserRelationStatus,
 } from '@/src/types';
 import { generateUUID, getDeterministicDirectConvId } from '@/src/lib/utils';
+import {
+  SharedMediaItem,
+  SharedMediaTabType,
+  extractLinksFromText,
+  formatDisappearingDurationLabel,
+  isDocUrl,
+  isMessageExpired,
+  parseDocBracket,
+  parseMediaBracket,
+  stripMessageContentForSearch,
+} from '@/src/lib/messageContentUtils';
 
 // ============================================================================
 // MAPPERS
@@ -67,6 +78,8 @@ export function publicProfileDocToProfile(data: Record<string, any>, fallbackId?
 export function inboxMessageDocToMessage(data: Record<string, any>): Message {
   const createdAt = tsToIso(data.createdAt);
   const updatedAt = tsToIso(data.updatedAt, createdAt);
+  const mediaType = data.mediaType || null;
+  const isSystem = mediaType === 'system';
   return {
     id: data.id,
     conversation_id: data.conversationId,
@@ -78,19 +91,22 @@ export function inboxMessageDocToMessage(data: Record<string, any>): Message {
     reply_to_message_id: data.replyToMessageId || null,
     reactions: data.reactions || undefined,
     mentions: Array.isArray(data.mentions) ? data.mentions : undefined,
-    sender: data.senderDisplayName || data.senderUsername
-      ? {
-          id: data.senderId,
-          username: data.senderUsername || 'user',
-          display_name: data.senderDisplayName || data.senderUsername || 'User',
-          avatar_url: data.senderAvatarUrl || null,
-          bio: null,
-          is_online: false,
-          last_seen: createdAt,
-          created_at: createdAt,
-          updated_at: updatedAt,
-        }
-      : undefined,
+    media_type: mediaType,
+    expires_at: data.expiresAt || null,
+    sender:
+      !isSystem && (data.senderDisplayName || data.senderUsername)
+        ? {
+            id: data.senderId,
+            username: data.senderUsername || 'user',
+            display_name: data.senderDisplayName || data.senderUsername || 'User',
+            avatar_url: data.senderAvatarUrl || null,
+            bio: null,
+            is_online: false,
+            last_seen: createdAt,
+            created_at: createdAt,
+            updated_at: updatedAt,
+          }
+        : undefined,
   };
 }
 
@@ -99,7 +115,7 @@ export function buildConversationFromDocs(
   inboxData: Record<string, any>,
   convData?: Record<string, any> | null,
   memberProfiles?: Record<string, Profile>,
-  lastMessageIsRead?: boolean
+  lastMessageMeta?: boolean | { isRead?: boolean; expiresAt?: string | null; mediaType?: string | null }
 ): Conversation {
   const memberRoles: Record<string, 'admin' | 'member'> | undefined = convData?.memberRoles || undefined;
   const memberIds = memberRoles ? Object.keys(memberRoles) : undefined;
@@ -135,9 +151,18 @@ export function buildConversationFromDocs(
   const isMuted = isMutedAlways || Boolean(mutedUntil);
   const isPinned = Boolean(inboxData.isPinned);
   const pinnedAt = isPinned && typeof inboxData.pinnedAt === 'string' && inboxData.pinnedAt ? inboxData.pinnedAt : null;
+  const disappearingSeconds = Number(convData?.disappearingSeconds || 0);
+  const themeId = typeof inboxData.themeId === 'string' && inboxData.themeId ? inboxData.themeId : 'default';
+
+  const resolvedMeta =
+    typeof lastMessageMeta === 'boolean'
+      ? { isRead: lastMessageMeta, expiresAt: null, mediaType: null }
+      : lastMessageMeta || {};
+
+  const lastMessageExpired = isMessageExpired({ expires_at: resolvedMeta.expiresAt || null });
 
   let lastMessage: Message | undefined;
-  if (inboxData.lastMessageId && inboxData.lastMessageContent) {
+  if (!lastMessageExpired && inboxData.lastMessageId && inboxData.lastMessageContent) {
     const lmAt = tsToIso(inboxData.lastMessageAt, updatedAt);
     const clearedMs = clearedAt ? new Date(clearedAt).getTime() : 0;
     const lmMs = new Date(lmAt).getTime();
@@ -153,8 +178,10 @@ export function buildConversationFromDocs(
         content: inboxData.lastMessageContent,
         created_at: lmAt,
         updated_at: lmAt,
+        media_type: resolvedMeta.mediaType || null,
+        expires_at: resolvedMeta.expiresAt || null,
         is_read: isLastFromOwner
-          ? Boolean(lastMessageIsRead)
+          ? Boolean(resolvedMeta.isRead)
           : (inboxData.unreadCount || 0) === 0,
       };
     }
@@ -164,6 +191,8 @@ export function buildConversationFromDocs(
     id: convId,
     type: 'direct',
     pinned_message_id: convData?.pinnedMessageId ?? null,
+    disappearing_seconds: disappearingSeconds,
+    theme_id: themeId,
     created_at: createdAt,
     updated_at: updatedAt,
     other_member: otherMember,
@@ -1411,11 +1440,13 @@ async function upsertPeerInboxOnMessage(
     otherDisplayName?: string | null;
     otherUsername?: string | null;
     otherAvatarUrl?: string | null;
-  }
+  },
+  options?: { skipUnreadIncrement?: boolean }
 ) {
   const inboxPath = `users/${peerId}/inbox/${convId}`;
   const inboxRef = doc(db, 'users', peerId, 'inbox', convId);
   const preview = sanitizeStr(lastMessageContent, FIREBASE_CONSTRAINTS.MAX_LAST_MESSAGE_PREVIEW);
+  const skipUnread = Boolean(options?.skipUnreadIncrement);
 
   const createPayload = {
     id: convId,
@@ -1434,19 +1465,22 @@ async function upsertPeerInboxOnMessage(
     lastMessageId,
     lastMessageContent: preview,
     lastMessageSenderId: senderId,
-    unreadCount: peerId === senderId ? 0 : 1,
+    unreadCount: skipUnread || peerId === senderId ? 0 : 1,
     isRemoved: false,
   };
 
   try {
-    await updateDoc(inboxRef, {
+    const updatePayload: Record<string, any> = {
       lastMessageId,
       lastMessageContent: preview,
       lastMessageSenderId: senderId,
       lastMessageAt: serverTimestamp(),
-      unreadCount: peerId === senderId ? 0 : increment(1),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (!skipUnread) {
+      updatePayload.unreadCount = peerId === senderId ? 0 : increment(1);
+    }
+    await updateDoc(inboxRef, updatePayload);
   } catch (err: any) {
     const code = err?.code || '';
     const msg = String(err?.message || '');
@@ -1475,7 +1509,11 @@ async function upsertPeerInboxOnMessage(
     } else if (isOfflineOrUnavailableError(err)) {
       const existingRest = await restGetDocument(inboxPath).catch(() => ({ exists: false, data: undefined }));
       if (existingRest.exists) {
-        const nextUnread = peerId === senderId ? 0 : Number(existingRest.data?.unreadCount || 0) + 1;
+        const nextUnread = skipUnread
+          ? Number(existingRest.data?.unreadCount || 0)
+          : peerId === senderId
+            ? 0
+            : Number(existingRest.data?.unreadCount || 0) + 1;
         await restCommitWrites([
           {
             type: 'update',
@@ -1484,14 +1522,14 @@ async function upsertPeerInboxOnMessage(
               lastMessageId,
               lastMessageContent: preview,
               lastMessageSenderId: senderId,
-              unreadCount: nextUnread,
+              ...(skipUnread ? {} : { unreadCount: nextUnread }),
             },
             updateMaskFields: [
               'lastMessageId',
               'lastMessageContent',
               'lastMessageSenderId',
               'lastMessageAt',
-              'unreadCount',
+              ...(skipUnread ? [] : ['unreadCount']),
               'updatedAt',
             ],
             serverTimestampFields: ['lastMessageAt', 'updatedAt'],
@@ -1745,6 +1783,7 @@ export async function sendMessageToFirestoreFs(params: {
   cloudinaryPublicId?: string | null;
   b2FileId?: string | null;
   b2FileName?: string | null;
+  allowSystem?: boolean;
 }): Promise<Message> {
   const {
     messageId = generateUUID(),
@@ -1759,17 +1798,22 @@ export async function sendMessageToFirestoreFs(params: {
     cloudinaryPublicId,
     b2FileId,
     b2FileName,
+    allowSystem = false,
   } = params;
 
   const senderId = senderProfile.id;
   const cleanContent = sanitizeStr(content, FIREBASE_CONSTRAINTS.MAX_MESSAGE_CONTENT);
   if (!cleanContent) throw new Error('Message content cannot be empty.');
+  const isSystemMsg = mediaType === 'system';
+  if (isSystemMsg && !allowSystem) {
+    throw new Error('System messages cannot be created directly.');
+  }
 
   const isPeerChat = Boolean(receiverId && receiverId !== senderId);
 
   // Parallelize relation verification, conversation metadata lookup, and peer profile lookup
   const [rel, convLookup, resolvedPeerProf] = await Promise.all([
-    isPeerChat && receiverId ? fetchRelationStatusFs(senderId, receiverId) : Promise.resolve(null),
+    isPeerChat && receiverId && !isSystemMsg ? fetchRelationStatusFs(senderId, receiverId) : Promise.resolve(null),
     getDocDataWithRestFallback(`conversations/${conversationId}`, 'conversations', conversationId).catch(() => ({
       exists: false,
       data: undefined,
@@ -1781,7 +1825,7 @@ export async function sendMessageToFirestoreFs(params: {
       : Promise.resolve(senderProfile),
   ]);
 
-  if (isPeerChat && rel) {
+  if (isPeerChat && rel && !isSystemMsg) {
     if (rel.isBlocked) {
       throw new Error('Messaging is unavailable because one of you has blocked the other.');
     }
@@ -1807,6 +1851,7 @@ export async function sendMessageToFirestoreFs(params: {
       id: conversationId,
       type: 'direct',
       ownerId: senderId,
+      disappearingSeconds: 0,
       memberRoles:
         isPeerChat && receiverId
           ? { [senderId]: 'admin', [receiverId]: 'member' }
@@ -1824,6 +1869,12 @@ export async function sendMessageToFirestoreFs(params: {
     throw new Error('You are no longer a member of this conversation.');
   }
 
+  const disappearingSeconds = Number(convData?.disappearingSeconds || 0);
+  const expiresAtIso =
+    !isSystemMsg && disappearingSeconds > 0
+      ? new Date(Date.now() + disappearingSeconds * 1000).toISOString()
+      : null;
+
   // 1. Write message to each participant's inbox subcollection in one atomic batch
   const msgBatch = writeBatch(db);
   const msgRestOps: RestWriteOperation[] = [];
@@ -1832,7 +1883,7 @@ export async function sendMessageToFirestoreFs(params: {
     : [];
 
   memberIds.forEach((mUid) => {
-    const msgData = {
+    const msgData: Record<string, any> = {
       id: messageId,
       conversationId,
       senderId,
@@ -1840,14 +1891,15 @@ export async function sendMessageToFirestoreFs(params: {
       senderUsername: sanitizeOptionalStr(senderProfile.username, 32),
       senderAvatarUrl: sanitizeOptionalStr(senderProfile.avatar_url, 1024),
       content: cleanContent,
-      replyToMessageId: sanitizeOptionalStr(replyToMessageId, 128),
+      replyToMessageId: isSystemMsg ? null : sanitizeOptionalStr(replyToMessageId, 128),
       reactions: {},
       mentions: cleanMentions,
       mediaType: sanitizeOptionalStr(mediaType, 32),
       cloudinaryPublicId: sanitizeOptionalStr(cloudinaryPublicId, 256),
       b2FileId: sanitizeOptionalStr(b2FileId, 256),
       b2FileName: sanitizeOptionalStr(b2FileName, 256),
-      isRead: !isPeerChat && mUid === senderId,
+      expiresAt: expiresAtIso,
+      isRead: isSystemMsg ? true : !isPeerChat && mUid === senderId,
     };
 
     msgBatch.set(doc(db, 'users', mUid, 'inbox', conversationId, 'messages', messageId), {
@@ -1886,15 +1938,23 @@ export async function sendMessageToFirestoreFs(params: {
 
   // 2 & 3. Update inbox previews & dispatch recipient notifications in parallel without delaying send return
   const postSendTasks: Promise<unknown>[] = memberIds.map((mUid) =>
-    upsertPeerInboxOnMessage(mUid, conversationId, senderId, messageId, cleanContent, {
-      otherMemberId: mUid === senderId ? receiverId || senderId : senderId,
-      otherDisplayName: mUid !== senderId ? senderProfile.display_name : resolvedPeerProf?.display_name,
-      otherUsername: mUid !== senderId ? senderProfile.username : resolvedPeerProf?.username,
-      otherAvatarUrl: mUid !== senderId ? senderProfile.avatar_url : resolvedPeerProf?.avatar_url,
-    }).catch(() => {})
+    upsertPeerInboxOnMessage(
+      mUid,
+      conversationId,
+      senderId,
+      messageId,
+      cleanContent,
+      {
+        otherMemberId: mUid === senderId ? receiverId || senderId : senderId,
+        otherDisplayName: mUid !== senderId ? senderProfile.display_name : resolvedPeerProf?.display_name,
+        otherUsername: mUid !== senderId ? senderProfile.username : resolvedPeerProf?.username,
+        otherAvatarUrl: mUid !== senderId ? senderProfile.avatar_url : resolvedPeerProf?.avatar_url,
+      },
+      { skipUnreadIncrement: isSystemMsg }
+    ).catch(() => {})
   );
 
-  if (!cleanContent.startsWith('[CALL_LOG:')) {
+  if (!isSystemMsg && !cleanContent.startsWith('[CALL_LOG:')) {
     const senderName = senderProfile.display_name || senderProfile.username || 'Someone';
     memberIds
       .filter((mUid) => mUid !== senderId)
@@ -1929,9 +1989,11 @@ export async function sendMessageToFirestoreFs(params: {
     content: cleanContent,
     created_at: nowIso,
     updated_at: nowIso,
-    sender: senderProfile,
-    is_read: false,
-    reply_to_message_id: replyToMessageId || null,
+    sender: isSystemMsg ? undefined : senderProfile,
+    media_type: mediaType || null,
+    expires_at: expiresAtIso,
+    is_read: isSystemMsg,
+    reply_to_message_id: isSystemMsg ? null : replyToMessageId || null,
     mentions,
   };
 }
@@ -2337,4 +2399,260 @@ export async function deleteFirebaseAccountDataFs(userId: string): Promise<void>
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
+}
+
+export async function setDisappearingMessagesFs(params: {
+  conversationId: string;
+  senderProfile: Profile;
+  receiverProfile?: Profile;
+  seconds: number;
+}): Promise<Message> {
+  const { conversationId, senderProfile, receiverProfile, seconds } = params;
+  const validDurations = new Set([0, 86400, 604800, 7776000]);
+  if (!validDurations.has(seconds)) {
+    throw new Error('Invalid disappearing duration.');
+  }
+
+  const convRef = doc(db, 'conversations', conversationId);
+  const existingConv = await getDoc(convRef).catch(() => null);
+  if (!existingConv || !existingConv.exists()) {
+    await createOrGetDirectConversationFs(
+      conversationId,
+      senderProfile,
+      receiverProfile || senderProfile,
+      { skipRelationCheck: true }
+    );
+  }
+
+  await updateDoc(convRef, {
+    disappearingSeconds: seconds,
+    updatedAt: serverTimestamp(),
+  });
+
+  const actorName = senderProfile.display_name || senderProfile.username || 'User';
+  const sysContent =
+    seconds > 0
+      ? `${actorName} turned on disappearing messages: ${formatDisappearingDurationLabel(seconds)}`
+      : `${actorName} turned off disappearing messages`;
+
+  return await sendMessageToFirestoreFs({
+    messageId: `sys_${generateUUID()}`,
+    conversationId,
+    content: sysContent,
+    senderProfile,
+    receiverId: receiverProfile?.id,
+    receiverProfile,
+    mediaType: 'system',
+    allowSystem: true,
+  });
+}
+
+export async function setChatThemeFs(
+  conversationId: string,
+  userId: string,
+  themeId: string
+): Promise<void> {
+  if (!conversationId || !userId) return;
+  await updateDoc(doc(db, 'users', userId, 'inbox', conversationId), {
+    themeId: sanitizeStr(themeId, 32) || 'default',
+    updatedAt: serverTimestamp(),
+  }).catch(() => {});
+}
+
+export async function deleteExpiredInboxMessagesFs(
+  conversationId: string,
+  userId: string,
+  messageIds: string[]
+): Promise<void> {
+  if (!conversationId || !userId || !messageIds.length) return;
+  await Promise.all(
+    messageIds.slice(0, 100).map((msgId) =>
+      deleteDoc(doc(db, 'users', userId, 'inbox', conversationId, 'messages', msgId)).catch(() => {})
+    )
+  );
+}
+
+export async function searchMessagesFs(params: {
+  conversationId: string;
+  userId: string;
+  queryStr: string;
+  clearedAtIso?: string | null;
+  page?: number;
+  limitCount?: number;
+}): Promise<{ matches: Message[]; total: number; page: number; limit: number; hasMore: boolean }> {
+  const { conversationId, userId, queryStr, clearedAtIso, page = 1, limitCount = 30 } = params;
+  const cleanQuery = queryStr.trim().toLowerCase();
+  if (!cleanQuery) {
+    return { matches: [], total: 0, page: 1, limit: limitCount, hasMore: false };
+  }
+
+  const snap = await getDocs(
+    query(
+      collection(db, 'users', userId, 'inbox', conversationId, 'messages'),
+      orderBy('createdAt', 'desc')
+    )
+  );
+
+  const clearedMs = clearedAtIso ? new Date(clearedAtIso).getTime() : 0;
+  const nowMs = Date.now();
+  const matched: Message[] = [];
+
+  snap.forEach((docSnap) => {
+    const mapped = inboxMessageDocToMessage(docSnap.data());
+    if (mapped.media_type === 'system') return;
+    if (isMessageExpired(mapped, nowMs)) return;
+    const createdMs = new Date(mapped.created_at || 0).getTime();
+    if (clearedMs && Number.isFinite(createdMs) && createdMs <= clearedMs) return;
+    const searchable = stripMessageContentForSearch(mapped.content).toLowerCase();
+    if (searchable.includes(cleanQuery)) {
+      matched.push(mapped);
+    }
+  });
+
+  const safePage = Math.max(1, page);
+  const safeLimit = Math.min(Math.max(limitCount, 1), 100);
+  const start = (safePage - 1) * safeLimit;
+  const paged = matched.slice(start, start + safeLimit);
+  return {
+    matches: paged,
+    total: matched.length,
+    page: safePage,
+    limit: safeLimit,
+    hasMore: start + paged.length < matched.length,
+  };
+}
+
+export async function fetchSharedMediaFs(params: {
+  conversationId: string;
+  userId: string;
+  type: SharedMediaTabType;
+  clearedAtIso?: string | null;
+  page?: number;
+  limitCount?: number;
+}): Promise<{ items: SharedMediaItem[]; total: number; page: number; limit: number; hasMore: boolean }> {
+  const { conversationId, userId, type, clearedAtIso, page = 1, limitCount = 36 } = params;
+  const snap = await getDocs(
+    query(
+      collection(db, 'users', userId, 'inbox', conversationId, 'messages'),
+      orderBy('createdAt', 'desc')
+    )
+  );
+
+  const clearedMs = clearedAtIso ? new Date(clearedAtIso).getTime() : 0;
+  const nowMs = Date.now();
+  const items: SharedMediaItem[] = [];
+
+  snap.forEach((docSnap) => {
+    const raw = docSnap.data();
+    const mapped = inboxMessageDocToMessage(raw);
+    if (mapped.media_type === 'system') return;
+    if (isMessageExpired(mapped, nowMs)) return;
+    const createdMs = new Date(mapped.created_at || 0).getTime();
+    if (clearedMs && Number.isFinite(createdMs) && createdMs <= clearedMs) return;
+    const content = mapped.content || '';
+    const senderName = mapped.sender?.display_name || mapped.sender?.username || raw.senderDisplayName || 'User';
+
+    if (type === 'media') {
+      const img = parseMediaBracket(content, '[IMAGE:');
+      if (img && img.url) {
+        items.push({
+          id: `${mapped.id}_img`,
+          messageId: mapped.id,
+          kind: 'image',
+          url: img.url,
+          caption: img.caption,
+          senderId: mapped.sender_id,
+          senderName,
+          createdAt: mapped.created_at,
+        });
+        return;
+      }
+      const vid = parseMediaBracket(content, '[VIDEO:');
+      if (vid && vid.url) {
+        items.push({
+          id: `${mapped.id}_vid`,
+          messageId: mapped.id,
+          kind: 'video',
+          url: vid.url,
+          caption: vid.caption,
+          senderId: mapped.sender_id,
+          senderName,
+          createdAt: mapped.created_at,
+        });
+      }
+    } else if (type === 'links') {
+      const text = stripMessageContentForSearch(content);
+      const links = extractLinksFromText(text);
+      links.forEach((lnk, idx) => {
+        items.push({
+          id: `${mapped.id}_lnk_${idx}`,
+          messageId: mapped.id,
+          url: lnk.url,
+          domain: lnk.domain,
+          snippet: text,
+          senderId: mapped.sender_id,
+          senderName,
+          createdAt: mapped.created_at,
+        });
+      });
+    } else if (type === 'docs') {
+      const docBracket = parseDocBracket(content);
+      if (docBracket && docBracket.url) {
+        items.push({
+          id: `${mapped.id}_doc`,
+          messageId: mapped.id,
+          url: docBracket.url,
+          fileName: raw.b2FileName || docBracket.fileName || 'Document',
+          senderId: mapped.sender_id,
+          senderName,
+          createdAt: mapped.created_at,
+        });
+        return;
+      }
+      if ((raw.mediaType === 'file' || raw.mediaType === 'doc') && raw.b2FileId) {
+        items.push({
+          id: `${mapped.id}_b2doc`,
+          messageId: mapped.id,
+          url: `/api/media/file/${encodeURIComponent(raw.b2FileId)}`,
+          fileName: raw.b2FileName || raw.b2FileId || 'Document',
+          senderId: mapped.sender_id,
+          senderName,
+          createdAt: mapped.created_at,
+        });
+        return;
+      }
+      const text = stripMessageContentForSearch(content);
+      const links = extractLinksFromText(text);
+      links.forEach((lnk, idx) => {
+        if (isDocUrl(lnk.url)) {
+          try {
+            const parsed = new URL(lnk.url);
+            const segs = parsed.pathname.split('/').filter(Boolean);
+            const fileName = decodeURIComponent(segs[segs.length - 1] || 'Document');
+            items.push({
+              id: `${mapped.id}_urldoc_${idx}`,
+              messageId: mapped.id,
+              url: lnk.url,
+              fileName,
+              senderId: mapped.sender_id,
+              senderName,
+              createdAt: mapped.created_at,
+            });
+          } catch {}
+        }
+      });
+    }
+  });
+
+  const safePage = Math.max(1, page);
+  const safeLimit = Math.min(Math.max(limitCount, 1), 100);
+  const start = (safePage - 1) * safeLimit;
+  const paged = items.slice(start, start + safeLimit);
+  return {
+    items: paged,
+    total: items.length,
+    page: safePage,
+    limit: safeLimit,
+    hasMore: start + paged.length < items.length,
+  };
 }

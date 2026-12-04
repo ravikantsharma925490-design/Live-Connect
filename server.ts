@@ -1050,6 +1050,251 @@ function addNotification(
 const VALID_CONV_MUTE_DURATIONS = new Set(['1h', '8h', '1w', 'always', 'off']);
 const MAX_PINNED_CONVERSATIONS = 3;
 const OFFICIAL_CHAT_ID = '__liveconnect_official__';
+const VALID_DISAPPEARING_SECONDS = new Set([0, 86400, 604800, 7776000]);
+const VALID_CHAT_THEMES = new Set([
+  'default',
+  'ocean_blue',
+  'rose_pink',
+  'forest_green',
+  'sunset_orange',
+  'royal_purple',
+  'grad_sunset',
+  'grad_aurora',
+  'grad_cotton_candy',
+  'grad_midnight',
+  'pat_doodles',
+  'pat_stars_night',
+]);
+
+function formatDisappearingLabel(seconds: number): string {
+  if (seconds === 86400) return '24 hours';
+  if (seconds === 604800) return '7 days';
+  if (seconds === 7776000) return '90 days';
+  return 'Off';
+}
+
+function extractCloudinaryPublicIdFromRow(row: any): { publicId: string | null; resourceType: 'image' | 'video' | 'raw' } {
+  let cPublicId: string | null = row?.cloudinary_public_id || null;
+  const mediaType = String(row?.media_type || '');
+  const content = String(row?.content || '');
+  const resourceType: 'image' | 'video' | 'raw' =
+    mediaType === 'video' || content.startsWith('[VIDEO:')
+      ? 'video'
+      : mediaType === 'voice' || content.startsWith('[VOICE:')
+      ? 'raw'
+      : 'image';
+
+  if (!cPublicId && content.includes('cloudinary.com')) {
+    const parts = content.split('/upload/');
+    if (parts[1]) {
+      const fileWithExt = parts[1].replace(/^v\d+\//, '').split(/[?:\]]/)[0];
+      const dotIdx = fileWithExt.lastIndexOf('.');
+      cPublicId = dotIdx > 0 ? fileWithExt.substring(0, dotIdx) : fileWithExt;
+    }
+  }
+  return { publicId: cPublicId, resourceType };
+}
+
+function extractLocalFileIdsFromMessageRow(row: any): string[] {
+  const ids = new Set<string>();
+  const addSafe = (rawId: string | null | undefined) => {
+    if (!rawId) return;
+    const clean = path.basename(String(rawId).split('?')[0].trim());
+    if (clean && /^[A-Za-z0-9_.-]+$/.test(clean)) {
+      ids.add(clean);
+    }
+  };
+
+  if (row?.b2_file_id) addSafe(row.b2_file_id);
+  const content = String(row?.content || '');
+  const mediaMatches = content.match(/\/api\/(?:media|b2)\/file\/([A-Za-z0-9_.-]+)/g);
+  if (mediaMatches) {
+    for (const m of mediaMatches) {
+      const seg = m.split('/file/')[1];
+      addSafe(seg);
+    }
+  }
+  return Array.from(ids);
+}
+
+function hardDeleteMessageRows(rows: any[]) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const nowIso = new Date().toISOString();
+
+  for (const row of rows) {
+    if (!row?.id) continue;
+    try {
+      const { publicId, resourceType } = extractCloudinaryPublicIdFromRow(row);
+      if (publicId) {
+        deleteAssetFromCloudinary(publicId, resourceType).catch(() => {});
+      }
+      const localIds = extractLocalFileIdsFromMessageRow(row);
+      for (const fid of localIds) {
+        const candidates = [path.join(UPLOADS_DIR, fid), path.join(process.cwd(), 'uploads', fid)];
+        for (const fp of candidates) {
+          try {
+            if (fs.existsSync(fp)) fs.unlinkSync(fp);
+          } catch {}
+        }
+        try {
+          db.prepare('DELETE FROM media_files WHERE id = ?').run(fid);
+        } catch {}
+      }
+      db.prepare('INSERT OR IGNORE INTO deleted_messages (message_id, deleted_at) VALUES (?, ?)').run(row.id, nowIso);
+      db.prepare('DELETE FROM message_reads WHERE message_id = ?').run(row.id);
+      db.prepare('DELETE FROM messages WHERE id = ?').run(row.id);
+      db.prepare('UPDATE conversations SET pinned_message_id = NULL WHERE id = ? AND pinned_message_id = ?').run(
+        row.conversation_id,
+        row.id
+      );
+    } catch {}
+  }
+}
+
+function purgeExpiredMessages() {
+  try {
+    const nowIso = new Date().toISOString();
+    const expiredRows = db
+      .prepare(
+        "SELECT * FROM messages WHERE expires_at IS NOT NULL AND expires_at != '' AND expires_at <= ? LIMIT 250"
+      )
+      .all(nowIso) as any[];
+    if (expiredRows.length > 0) {
+      hardDeleteMessageRows(expiredRows);
+    }
+  } catch (err: any) {
+    console.warn('[Disappearing Messages Cleanup Notice]:', err?.message || err);
+  }
+}
+
+function stripMessageContentForSearch(content: string): string {
+  const raw = String(content || '');
+  if (!raw || raw.startsWith('[CALL_LOG:') || raw.startsWith('[STICKER:') || raw.startsWith('[VOICE:')) {
+    return '';
+  }
+  if (raw.startsWith('[IMAGE:') && raw.endsWith(']')) {
+    const inside = raw.slice(7, -1);
+    if (inside.startsWith('data:image')) {
+      const b64 = inside.indexOf(';base64,');
+      const colon = b64 !== -1 ? inside.indexOf(':', b64) : -1;
+      return colon !== -1 ? inside.slice(colon + 1).trim() : '';
+    }
+    if (inside.startsWith('http://') || inside.startsWith('https://')) {
+      const slash = inside.indexOf('/', 8);
+      const colon = slash !== -1 ? inside.indexOf(':', slash) : -1;
+      return colon !== -1 ? inside.slice(colon + 1).trim() : '';
+    }
+    const colon = inside.indexOf(':');
+    return colon !== -1 ? inside.slice(colon + 1).trim() : '';
+  }
+  if (raw.startsWith('[VIDEO:') && raw.endsWith(']')) {
+    const inside = raw.slice(7, -1);
+    if (inside.startsWith('data:video')) {
+      const b64 = inside.indexOf(';base64,');
+      const colon = b64 !== -1 ? inside.indexOf(':', b64) : -1;
+      return colon !== -1 ? inside.slice(colon + 1).trim() : '';
+    }
+    if (inside.startsWith('http://') || inside.startsWith('https://')) {
+      const slash = inside.indexOf('/', 8);
+      const colon = slash !== -1 ? inside.indexOf(':', slash) : -1;
+      return colon !== -1 ? inside.slice(colon + 1).trim() : '';
+    }
+    const colon = inside.indexOf(':');
+    return colon !== -1 ? inside.slice(colon + 1).trim() : '';
+  }
+  if ((raw.startsWith('[FILE:') || raw.startsWith('[DOC:')) && raw.endsWith(']')) {
+    const inside = raw.slice(raw.indexOf(':') + 1, -1);
+    const parts = inside.split(':');
+    return parts.length > 2 ? parts.slice(2).join(':').trim() : '';
+  }
+  let text = raw;
+  if (text.startsWith('[REPLY:')) {
+    const closing = text.indexOf(']');
+    if (closing !== -1) text = text.substring(closing + 1).trim();
+  }
+  return text;
+}
+
+function parseMediaBracket(raw: string, prefix: '[IMAGE:' | '[VIDEO:'): { url: string; caption: string } | null {
+  if (!raw.startsWith(prefix) || !raw.endsWith(']')) return null;
+  const inside = raw.slice(prefix.length, -1);
+  if (inside.startsWith('data:')) {
+    const b64 = inside.indexOf(';base64,');
+    const colon = b64 !== -1 ? inside.indexOf(':', b64) : -1;
+    return colon !== -1
+      ? { url: inside.slice(0, colon), caption: inside.slice(colon + 1) }
+      : { url: inside, caption: '' };
+  }
+  if (inside.startsWith('http://') || inside.startsWith('https://')) {
+    const slash = inside.indexOf('/', 8);
+    const colon = slash !== -1 ? inside.indexOf(':', slash) : -1;
+    return colon !== -1
+      ? { url: inside.slice(0, colon), caption: inside.slice(colon + 1) }
+      : { url: inside, caption: '' };
+  }
+  const colon = inside.indexOf(':');
+  return colon !== -1
+    ? { url: inside.slice(0, colon), caption: inside.slice(colon + 1) }
+    : { url: inside, caption: '' };
+}
+
+function parseDocBracket(raw: string): { url: string; fileName: string } | null {
+  if (!(raw.startsWith('[FILE:') || raw.startsWith('[DOC:')) || !raw.endsWith(']')) return null;
+  const inside = raw.slice(raw.indexOf(':') + 1, -1);
+  if (inside.startsWith('http://') || inside.startsWith('https://')) {
+    const slash = inside.indexOf('/', 8);
+    const colon = slash !== -1 ? inside.indexOf(':', slash) : -1;
+    if (colon !== -1) {
+      return { url: inside.slice(0, colon), fileName: inside.slice(colon + 1) || 'Document' };
+    }
+    return { url: inside, fileName: 'Document' };
+  }
+  const colon = inside.indexOf(':');
+  if (colon !== -1) {
+    return { url: inside.slice(0, colon), fileName: inside.slice(colon + 1) || 'Document' };
+  }
+  return { url: inside, fileName: 'Document' };
+}
+
+function isDocUrl(urlStr: string): boolean {
+  const pathPart = urlStr.split(/[?#]/)[0].toLowerCase();
+  return /\.(pdf|docx?|xlsx?|pptx?|txt|csv|rtf|odt|zip|rar|7z)$/.test(pathPart);
+}
+
+function verifyCandidateConversationIds(
+  allIds: string[],
+  authUserId: string,
+  otherUserId?: string
+): { allowedIds: string[]; unauthorized: boolean } {
+  if (allIds.length === 0) return { allowedIds: [], unauthorized: true };
+  const placeholders = allIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(`SELECT conversation_id, user_id FROM conversation_members WHERE conversation_id IN (${placeholders})`)
+    .all(...allIds) as Array<{ conversation_id: string; user_id: string }>;
+
+  const membersByConv = new Map<string, Set<string>>();
+  for (const r of rows) {
+    if (!membersByConv.has(r.conversation_id)) {
+      membersByConv.set(r.conversation_id, new Set());
+    }
+    membersByConv.get(r.conversation_id)!.add(r.user_id);
+  }
+
+  const allowedIds: string[] = [];
+  for (const cid of allIds) {
+    const mSet = membersByConv.get(cid);
+    if (mSet && mSet.size > 0) {
+      if (mSet.has(authUserId)) {
+        allowedIds.push(cid);
+      }
+    } else if (otherUserId && typeof otherUserId === 'string') {
+      const mem = ensureConversationMemberForAction(cid, authUserId, otherUserId);
+      if (mem) allowedIds.push(cid);
+    }
+  }
+
+  return { allowedIds, unauthorized: allowedIds.length === 0 };
+}
 
 function computeConvMuteValues(duration: string): { isMutedAlways: number; mutedUntil: string | null } {
   if (duration === 'always') return { isMutedAlways: 1, mutedUntil: null };
@@ -1170,7 +1415,7 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
 
   const memberRows = db
     .prepare(
-      'SELECT user_id, role, joined_at, is_pinned, pinned_at, muted_until, is_muted_always, cleared_at FROM conversation_members WHERE conversation_id = ?'
+      'SELECT user_id, role, joined_at, is_pinned, pinned_at, muted_until, is_muted_always, cleared_at, theme_id FROM conversation_members WHERE conversation_id = ?'
     )
     .all(convId) as {
     user_id: string;
@@ -1181,6 +1426,7 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
     muted_until?: string | null;
     is_muted_always?: number;
     cleared_at?: string | null;
+    theme_id?: string | null;
   }[];
 
   const memberIds = memberRows.map((m) => m.user_id);
@@ -1206,6 +1452,7 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
   const muteState = requestingUserId
     ? getConvMemberMuteState(convId, requestingUserId)
     : { isMutedAlways: false, mutedUntil: null, isMuted: false };
+  const nowIso = new Date().toISOString();
 
   const msgRow = clearedAt
     ? (db
@@ -1213,17 +1460,19 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
           `SELECT m.* FROM messages m
            LEFT JOIN deleted_messages dm ON m.id = dm.message_id
            WHERE m.conversation_id = ? AND dm.message_id IS NULL AND m.created_at > ?
+             AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
            ORDER BY m.created_at DESC LIMIT 1`
         )
-        .get(convId, clearedAt) as any)
+        .get(convId, clearedAt, nowIso) as any)
     : (db
         .prepare(
           `SELECT m.* FROM messages m
            LEFT JOIN deleted_messages dm ON m.id = dm.message_id
            WHERE m.conversation_id = ? AND dm.message_id IS NULL
+             AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
            ORDER BY m.created_at DESC LIMIT 1`
         )
-        .get(convId) as any);
+        .get(convId, nowIso) as any);
 
   const lastMessage = msgRow ? formatMessageRow(msgRow) : null;
 
@@ -1234,9 +1483,11 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
         `SELECT m.* FROM messages m
          LEFT JOIN deleted_messages dm ON m.id = dm.message_id
          WHERE m.id = ? AND m.conversation_id = ? AND dm.message_id IS NULL
+           AND COALESCE(m.media_type, '') != 'system'
+           AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
          LIMIT 1`
       )
-      .get(convRow.pinned_message_id, convId) as any;
+      .get(convRow.pinned_message_id, convId, nowIso) as any;
     if (pinnedRow && (!clearedAt || new Date(pinnedRow.created_at).getTime() > new Date(clearedAt).getTime())) {
       pinnedMessage = formatMessageRow(pinnedRow);
     }
@@ -1252,18 +1503,22 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
              LEFT JOIN message_reads mr ON m.id = mr.message_id AND mr.user_id = ?
              WHERE m.conversation_id = ? AND dm.message_id IS NULL
                AND m.created_at > ?
+               AND COALESCE(m.media_type, '') != 'system'
+               AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
                AND m.sender_id != ? AND m.is_read = 0 AND mr.message_id IS NULL`
           )
-          .get(requestingUserId, convId, clearedAt, requestingUserId) as { cnt: number })
+          .get(requestingUserId, convId, clearedAt, nowIso, requestingUserId) as { cnt: number })
       : (db
           .prepare(
             `SELECT COUNT(*) as cnt FROM messages m
              LEFT JOIN deleted_messages dm ON m.id = dm.message_id
              LEFT JOIN message_reads mr ON m.id = mr.message_id AND mr.user_id = ?
              WHERE m.conversation_id = ? AND dm.message_id IS NULL
+               AND COALESCE(m.media_type, '') != 'system'
+               AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
                AND m.sender_id != ? AND m.is_read = 0 AND mr.message_id IS NULL`
           )
-          .get(requestingUserId, convId, requestingUserId) as { cnt: number });
+          .get(requestingUserId, convId, nowIso, requestingUserId) as { cnt: number });
     unreadCount = Number(unreadRow?.cnt || 0);
   }
 
@@ -1290,11 +1545,16 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
       };
   }
 
+  const rawThemeId = String(reqMember?.theme_id || 'default');
+  const safeThemeId = VALID_CHAT_THEMES.has(rawThemeId) ? rawThemeId : 'default';
+
   return {
     id: convRow.id,
     type: 'direct' as const,
     pinned_message_id: convRow.pinned_message_id || null,
     pinned_message: pinnedMessage,
+    disappearing_seconds: Number(convRow.disappearing_seconds || 0),
+    theme_id: safeThemeId,
     member_ids: memberIds,
     members_meta: membersMeta,
     created_at: convRow.created_at,
@@ -1330,7 +1590,7 @@ function formatMessageRow(row: any) {
     }
   }
 
-  const sender = getProfileCachedOrDb(row.sender_id) || undefined;
+  const sender = row.media_type === 'system' ? undefined : getProfileCachedOrDb(row.sender_id) || undefined;
 
   const readRows = db
     .prepare('SELECT message_id, user_id, read_at FROM message_reads WHERE message_id = ?')
@@ -1348,6 +1608,7 @@ function formatMessageRow(row: any) {
     cloudinary_public_id: row.cloudinary_public_id || undefined,
     b2_file_id: row.b2_file_id || undefined,
     b2_file_name: row.b2_file_name || undefined,
+    expires_at: row.expires_at || null,
     is_read: Boolean(row.is_read) || readRows.length > 0,
     reads: readRows.map((r) => ({
       id: `${r.message_id}_${r.user_id}`,
@@ -5307,32 +5568,33 @@ app.post('/api/calls/clear', (req, res) => {
 // CONVERSATIONS, USERS SEARCH & GROUPS ENDPOINTS (SQLite Backed)
 // ====================================================================
 
-app.post('/api/conversations/create-or-get', (req, res) => {
+app.post('/api/conversations/create-or-get', requireAuth, (req, res) => {
   try {
-    const { userId, targetUserId, userProfile, targetProfile } = req.body || {};
-    if (!userId || !targetUserId) {
-      return res.status(400).json({ error: 'userId and targetUserId are required' });
+    const authUserId = (req as any).authUserId as string;
+    const { targetUserId, userProfile, targetProfile } = req.body || {};
+    if (!targetUserId || typeof targetUserId !== 'string') {
+      return res.status(400).json({ error: 'targetUserId is required' });
     }
 
-    if (isTargetUserHidden(userId) || isTargetUserHidden(targetUserId)) {
+    if (isTargetUserHidden(authUserId) || isTargetUserHidden(targetUserId)) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    if (isBlocked(userId, targetUserId)) {
+    if (isBlocked(authUserId, targetUserId)) {
       return res.status(403).json({ error: 'Cannot start conversation with blocked user' });
     }
 
-    const convId = getDeterministicDirectConvId(userId, targetUserId);
+    const convId = getDeterministicDirectConvId(authUserId, targetUserId);
     const nowIso = new Date().toISOString();
 
     db.prepare('DELETE FROM deleted_conversations WHERE conversation_id = ? AND user_id IN (?, ?)').run(
       convId,
-      userId,
+      authUserId,
       '*'
     );
 
-    if (userProfile?.id) ensureProfileRecord(userProfile.id, userProfile);
-    if (targetProfile?.id) ensureProfileRecord(targetProfile.id, targetProfile);
+    if (userProfile?.id === authUserId) ensureProfileRecord(authUserId, userProfile);
+    if (targetProfile?.id === targetUserId) ensureProfileRecord(targetUserId, targetProfile);
 
     db.prepare(
       'INSERT OR IGNORE INTO conversations (id, type, created_at, updated_at) VALUES (?, ?, ?, ?)'
@@ -5340,15 +5602,15 @@ app.post('/api/conversations/create-or-get', (req, res) => {
 
     db.prepare(
       'INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)'
-    ).run(convId, userId, 'member', nowIso);
+    ).run(convId, authUserId, 'member', nowIso);
 
-    if (userId !== targetUserId) {
+    if (authUserId !== targetUserId) {
       db.prepare(
         'INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)'
       ).run(convId, targetUserId, 'member', nowIso);
     }
 
-    const convObj = buildConversationObject(convId, userId);
+    const convObj = buildConversationObject(convId, authUserId);
     return res.json({
       success: true,
       conversationId: convId,
@@ -5359,14 +5621,13 @@ app.post('/api/conversations/create-or-get', (req, res) => {
   }
 });
 
-app.post('/api/conversations/list', (req, res) => {
+app.post('/api/conversations/list', requireAuth, (req, res) => {
   try {
-    const { userId } = req.body || {};
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const authUserId = (req as any).authUserId as string;
 
     const memberConvRows = db
       .prepare('SELECT DISTINCT conversation_id FROM conversation_members WHERE user_id = ?')
-      .all(userId) as { conversation_id: string }[];
+      .all(authUserId) as { conversation_id: string }[];
 
     const candidateConvIds = new Set<string>(memberConvRows.map((r) => r.conversation_id));
     const directMap = new Map<string, any>();
@@ -5374,16 +5635,16 @@ app.post('/api/conversations/list', (req, res) => {
     for (const convId of candidateConvIds) {
       const deletedRow = db
         .prepare('SELECT 1 FROM deleted_conversations WHERE conversation_id = ? AND user_id IN (?, ?) LIMIT 1')
-        .get(convId, userId, '*');
+        .get(convId, authUserId, '*');
       if (deletedRow) continue;
 
-      const convObj = buildConversationObject(convId, userId);
+      const convObj = buildConversationObject(convId, authUserId);
       if (!convObj) continue;
 
       const otherId = convObj.other_member?.id;
-      if (otherId && otherId !== userId && (isBlocked(userId, otherId) || isTargetUserHidden(otherId))) continue;
+      if (otherId && otherId !== authUserId && (isBlocked(authUserId, otherId) || isTargetUserHidden(otherId))) continue;
 
-      const mapKey = otherId || userId;
+      const mapKey = otherId || authUserId;
       const existing = directMap.get(mapKey);
       if (!existing || new Date(convObj.updated_at).getTime() >= new Date(existing.updated_at).getTime()) {
         directMap.set(mapKey, convObj);
@@ -5663,44 +5924,62 @@ app.post('/api/friends/contacts/match', requireAuth, (req, res) => {
 // MESSAGES ENDPOINTS (SQLite Backed)
 // ====================================================================
 
-app.post('/api/messages/typing', (req, res) => {
+app.post('/api/messages/typing', requireAuth, (req, res) => {
   try {
-    const { conversationId, userId } = req.body || {};
-    if (conversationId && userId) {
-      if (!typingStateMap.has(conversationId)) {
-        typingStateMap.set(conversationId, new Map());
-      }
-      typingStateMap.get(conversationId)!.set(userId, Date.now() + 3500);
+    const authUserId = (req as any).authUserId as string;
+    const { conversationId, otherUserId } = req.body || {};
+    if (!conversationId || typeof conversationId !== 'string') {
+      return res.status(400).json({ error: 'conversationId is required' });
     }
+    const member = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!member) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+    if (!typingStateMap.has(conversationId)) {
+      typingStateMap.set(conversationId, new Map());
+    }
+    typingStateMap.get(conversationId)!.set(authUserId, Date.now() + 3500);
     return res.json({ success: true });
   } catch {
-    return res.json({ success: false });
+    return res.status(500).json({ error: 'Failed to update typing state' });
   }
 });
 
-app.post('/api/messages/react', (req, res) => {
+app.post('/api/messages/react', requireAuth, (req, res) => {
   try {
-    const { messageId, userId, emoji } = req.body || {};
-    if (!messageId || !userId || !emoji) {
-      return res.status(400).json({ error: 'messageId, userId, and emoji required' });
+    const authUserId = (req as any).authUserId as string;
+    const { messageId, emoji } = req.body || {};
+    if (!messageId || !emoji || typeof emoji !== 'string') {
+      return res.status(400).json({ error: 'messageId and emoji required' });
     }
 
     const row = db
-      .prepare('SELECT conversation_id, sender_id, reactions_json FROM messages WHERE id = ?')
+      .prepare('SELECT id, conversation_id, sender_id, reactions_json, media_type, expires_at FROM messages WHERE id = ?')
       .get(messageId) as any;
-    if (!row) return res.json({ success: true });
+    if (!row) return res.status(404).json({ error: 'Message not found' });
 
-    if (isTargetUserHidden(userId) || (row.sender_id && isTargetUserHidden(row.sender_id))) {
-      return res.status(403).json({ error: 'Interaction paused due to account status' });
-    }
-
-    if (row.sender_id && isBlocked(userId, row.sender_id)) {
-      return res.status(403).json({ error: 'Cannot interact with blocked user' });
-    }
     const memberRows = db
       .prepare('SELECT user_id FROM conversation_members WHERE conversation_id = ?')
       .all(row.conversation_id) as { user_id: string }[];
-    if (memberRows.some((m) => m.user_id !== userId && isBlocked(userId, m.user_id))) {
+    if (!memberRows.some((m) => m.user_id === authUserId)) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    if (row.media_type === 'system') {
+      return res.status(400).json({ error: 'Cannot react to system messages.' });
+    }
+    if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) {
+      return res.status(404).json({ error: 'Message has expired.' });
+    }
+
+    if (isTargetUserHidden(authUserId) || (row.sender_id && isTargetUserHidden(row.sender_id))) {
+      return res.status(403).json({ error: 'Interaction paused due to account status' });
+    }
+
+    if (row.sender_id && isBlocked(authUserId, row.sender_id)) {
+      return res.status(403).json({ error: 'Cannot interact with blocked user' });
+    }
+    if (memberRows.some((m) => m.user_id !== authUserId && isBlocked(authUserId, m.user_id))) {
       return res.status(403).json({ error: 'Cannot interact with blocked user' });
     }
 
@@ -5710,11 +5989,11 @@ app.post('/api/messages/react', (req, res) => {
     }
 
     const userList = reactions[emoji] || [];
-    if (userList.includes(userId)) {
-      reactions[emoji] = userList.filter((id) => id !== userId);
+    if (userList.includes(authUserId)) {
+      reactions[emoji] = userList.filter((id) => id !== authUserId);
       if (reactions[emoji].length === 0) delete reactions[emoji];
     } else {
-      reactions[emoji] = [...userList, userId];
+      reactions[emoji] = [...userList, authUserId];
     }
 
     db.prepare('UPDATE messages SET reactions_json = ?, updated_at = ? WHERE id = ?').run(
@@ -5729,19 +6008,38 @@ app.post('/api/messages/react', (req, res) => {
   }
 });
 
-app.post('/api/messages/send', (req, res) => {
+app.post('/api/messages/send', requireAuth, (req, res) => {
   try {
+    const authUserId = (req as any).authUserId as string;
     const { message, recipientId, receiverId, senderProfile, recipientProfile, receiverProfile } = req.body || {};
-    if (!message || !message.conversation_id || !message.sender_id || !message.content) {
+    if (!message || !message.conversation_id || !message.content) {
       return res.status(400).json({ error: 'Valid message object required' });
     }
 
-    const convId = message.conversation_id;
-    const senderId = message.sender_id;
+    if (message.sender_id && message.sender_id !== authUserId) {
+      return res.status(403).json({ error: 'Sender identity mismatch' });
+    }
+    if (message.media_type === 'system') {
+      return res.status(403).json({ error: 'System messages can only be created by the server' });
+    }
+
+    const convId = String(message.conversation_id);
+    const senderId = authUserId;
     const nowIso = message.created_at || new Date().toISOString();
 
     if (isTargetUserHidden(senderId)) {
       return res.status(403).json({ error: 'Your account cannot send messages while suspended or disabled' });
+    }
+
+    const existingConvRow = db.prepare('SELECT id, disappearing_seconds FROM conversations WHERE id = ? LIMIT 1').get(convId) as
+      | { id: string; disappearing_seconds?: number }
+      | undefined;
+    const existingMemberRows = db
+      .prepare('SELECT user_id FROM conversation_members WHERE conversation_id = ?')
+      .all(convId) as { user_id: string }[];
+
+    if (existingMemberRows.length > 0 && !existingMemberRows.some((m) => m.user_id === senderId)) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
     }
 
     const msgText = String(message.content || '');
@@ -5766,6 +6064,13 @@ app.post('/api/messages/send', (req, res) => {
       targetRecipient = existingConv.member_ids.find((id: string) => id !== senderId);
     }
 
+    if (existingMemberRows.length === 0 && targetRecipient) {
+      const expectedDirectId = getDeterministicDirectConvId(senderId, targetRecipient);
+      if (convId !== expectedDirectId) {
+        return res.status(403).json({ error: 'Unauthorized conversation ID' });
+      }
+    }
+
     if (targetRecipient && targetRecipient !== senderId) {
       if (isTargetUserHidden(targetRecipient)) {
         return res.status(403).json({ error: 'Direct messages to this account are paused' });
@@ -5779,8 +6084,8 @@ app.post('/api/messages/send', (req, res) => {
     }
 
     const recProfile = recipientProfile || receiverProfile;
-    if (senderProfile?.id) ensureProfileRecord(senderProfile.id, senderProfile);
-    if (recProfile?.id) ensureProfileRecord(recProfile.id, recProfile);
+    if (senderProfile?.id === senderId) ensureProfileRecord(senderId, senderProfile);
+    if (recProfile?.id && recProfile.id === targetRecipient) ensureProfileRecord(recProfile.id, recProfile);
 
     db.prepare(
       'INSERT OR IGNORE INTO conversations (id, type, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
@@ -5797,7 +6102,18 @@ app.post('/api/messages/send', (req, res) => {
       db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(nowIso, convId);
     }
 
-    // Deduplicate call logs or rapid duplicate sends
+    // Server-authoritative disappearing messages expiration calculation
+    const convMetaAfter = db
+      .prepare('SELECT disappearing_seconds FROM conversations WHERE id = ? LIMIT 1')
+      .get(convId) as { disappearing_seconds?: number } | undefined;
+    const disappearingSeconds = Number(
+      convMetaAfter?.disappearing_seconds ?? existingConvRow?.disappearing_seconds ?? 0
+    );
+    const expiresAt =
+      disappearingSeconds > 0
+        ? new Date(new Date(nowIso).getTime() + disappearingSeconds * 1000).toISOString()
+        : null;
+
     const dupRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(message.id) as any;
     if (dupRow) {
       db.prepare('UPDATE messages SET content = ?, updated_at = ? WHERE id = ?').run(
@@ -5810,8 +6126,8 @@ app.post('/api/messages/send', (req, res) => {
         INSERT INTO messages (
           id, conversation_id, sender_id, content, reply_to_message_id,
           reactions_json, mentions_json, media_type, cloudinary_public_id,
-          b2_file_id, b2_file_name, is_read, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+          b2_file_id, b2_file_name, expires_at, is_read, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
       `).run(
         message.id,
         convId,
@@ -5820,20 +6136,19 @@ app.post('/api/messages/send', (req, res) => {
         message.reply_to_message_id || null,
         message.reactions ? JSON.stringify(message.reactions) : null,
         message.mentions ? JSON.stringify(message.mentions) : null,
-        message.media_type || null,
+        message.media_type && message.media_type !== 'system' ? message.media_type : null,
         message.cloudinary_public_id || null,
         message.b2_file_id || null,
         message.b2_file_name || null,
+        expiresAt,
         nowIso,
         nowIso
       );
     }
 
-    // Clear typing state on send
     typingStateMap.get(convId)?.delete(senderId);
 
-    // Notifications
-    const senderProf = senderProfile || getProfileCachedOrDb(senderId);
+    const senderProf = (senderProfile?.id === senderId ? senderProfile : null) || getProfileCachedOrDb(senderId);
     const senderName = senderProf?.display_name || senderProf?.username || 'Someone';
     let notifPreview = message.content;
     if (notifPreview.startsWith('[IMAGE:')) notifPreview = 'Sent a photo';
@@ -5866,60 +6181,114 @@ app.post('/api/messages/send', (req, res) => {
   }
 });
 
-app.post('/api/messages/list', async (req, res) => {
+app.post('/api/messages/list', requireAuth, (req, res) => {
   try {
-    const { conversationId, candidateIds, userId } = req.body || {};
+    const viewerId = (req as any).authUserId as string;
+    const { conversationId, candidateIds, otherUserId, aroundMessageId, limit } = req.body || {};
     if (!conversationId && (!Array.isArray(candidateIds) || candidateIds.length === 0)) {
       return res.status(400).json({ error: 'conversationId required' });
     }
 
-    const viewerId = (await getOptionalAuthUserId(req)) || (userId ? String(userId) : '');
-    const allIds = Array.from(new Set([conversationId, ...(Array.isArray(candidateIds) ? candidateIds : [])].filter(Boolean)));
+    const allIds = Array.from(
+      new Set([conversationId, ...(Array.isArray(candidateIds) ? candidateIds : [])].filter(Boolean))
+    );
+    const { allowedIds, unauthorized } = verifyCandidateConversationIds(allIds, viewerId, otherUserId);
+    if (unauthorized) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
 
-    const placeholders = allIds.map(() => '?').join(',');
+    const placeholders = allowedIds.map(() => '?').join(',');
+    const memberRows = db
+      .prepare(`SELECT user_id, cleared_at FROM conversation_members WHERE conversation_id IN (${placeholders})`)
+      .all(...allowedIds) as { user_id: string; cleared_at?: string | null }[];
+
+    if (memberRows.some((m) => m.user_id !== viewerId && isBlocked(viewerId, m.user_id))) {
+      return res.json({ messages: [], typingUserIds: [] });
+    }
+
     let effectiveClearedAt: string | null = null;
-    if (viewerId) {
-      const memberRows = db
-        .prepare(`SELECT user_id, cleared_at FROM conversation_members WHERE conversation_id IN (${placeholders})`)
-        .all(...allIds) as { user_id: string; cleared_at?: string | null }[];
-      if (memberRows.some((m) => m.user_id !== viewerId && isBlocked(viewerId, m.user_id))) {
-        return res.json({ messages: [], typingUserIds: [] });
-      }
-      for (const m of memberRows) {
-        if (m.user_id === viewerId && m.cleared_at) {
-          if (!effectiveClearedAt || new Date(m.cleared_at).getTime() > new Date(effectiveClearedAt).getTime()) {
-            effectiveClearedAt = m.cleared_at;
-          }
+    for (const m of memberRows) {
+      if (m.user_id === viewerId && m.cleared_at) {
+        if (!effectiveClearedAt || new Date(m.cleared_at).getTime() > new Date(effectiveClearedAt).getTime()) {
+          effectiveClearedAt = m.cleared_at;
         }
       }
     }
 
-    const rows = db
-      .prepare(
-        `SELECT m.* FROM messages m
-         LEFT JOIN deleted_messages dm ON m.id = dm.message_id
-         WHERE m.conversation_id IN (${placeholders}) AND dm.message_id IS NULL
-         ORDER BY m.created_at ASC LIMIT 250`
-      )
-      .all(...allIds) as any[];
+    const nowIso = new Date().toISOString();
+    const safeLimit = Math.min(Math.max(Number(limit) || 250, 1), 500);
+    let rows: any[] = [];
+
+    if (aroundMessageId && typeof aroundMessageId === 'string') {
+      const targetMsg = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+           WHERE m.id = ? AND m.conversation_id IN (${placeholders}) AND dm.message_id IS NULL
+             AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
+           LIMIT 1`
+        )
+        .get(aroundMessageId, ...allowedIds, nowIso) as any;
+
+      if (targetMsg) {
+        const beforeRows = db
+          .prepare(
+            `SELECT m.* FROM messages m
+             LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+             WHERE m.conversation_id IN (${placeholders}) AND dm.message_id IS NULL
+               AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
+               AND m.created_at <= ?
+             ORDER BY m.created_at DESC LIMIT 80`
+          )
+          .all(...allowedIds, nowIso, targetMsg.created_at) as any[];
+        const afterRows = db
+          .prepare(
+            `SELECT m.* FROM messages m
+             LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+             WHERE m.conversation_id IN (${placeholders}) AND dm.message_id IS NULL
+               AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
+               AND m.created_at > ?
+             ORDER BY m.created_at ASC LIMIT 220`
+          )
+          .all(...allowedIds, nowIso, targetMsg.created_at) as any[];
+        const combined = [...beforeRows.reverse(), ...afterRows];
+        const dedup = new Map<string, any>();
+        for (const r of combined) dedup.set(r.id, r);
+        rows = Array.from(dedup.values()).sort(
+          (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+        );
+      }
+    }
+
+    if (rows.length === 0) {
+      const latestDesc = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+           WHERE m.conversation_id IN (${placeholders}) AND dm.message_id IS NULL
+             AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
+           ORDER BY m.created_at DESC LIMIT ?`
+        )
+        .all(...allowedIds, nowIso, safeLimit) as any[];
+      rows = latestDesc.reverse();
+    }
 
     const clearedMs = effectiveClearedAt ? new Date(effectiveClearedAt).getTime() : 0;
     const messages = rows
-      .filter((r) => !viewerId || !isBlocked(viewerId, r.sender_id))
+      .filter((r) => !isBlocked(viewerId, r.sender_id))
       .filter((r) => !clearedMs || new Date(r.created_at || 0).getTime() > clearedMs)
       .map(formatMessageRow)
       .filter(Boolean);
 
-    // Collect active typing users (excluding requesting userId)
     const now = Date.now();
     const typingUserIds: string[] = [];
-    for (const cId of allIds) {
+    for (const cId of allowedIds) {
       const tMap = typingStateMap.get(cId);
       if (tMap) {
         for (const [uId, exp] of tMap.entries()) {
           if (exp <= now) {
             tMap.delete(uId);
-          } else if (!userId || uId !== userId) {
+          } else if (uId !== viewerId) {
             typingUserIds.push(uId);
           }
         }
@@ -5932,99 +6301,350 @@ app.post('/api/messages/list', async (req, res) => {
   }
 });
 
-app.post('/api/messages/mark-read', (req, res) => {
+app.post('/api/messages/search', requireAuth, (req, res) => {
   try {
+    const viewerId = (req as any).authUserId as string;
+    const { conversationId, candidateIds, otherUserId, query, page = 1, limit = 30 } = req.body || {};
+    if (!conversationId && (!Array.isArray(candidateIds) || candidateIds.length === 0)) {
+      return res.status(400).json({ error: 'conversationId is required' });
+    }
+
+    const allIds = Array.from(
+      new Set([conversationId, ...(Array.isArray(candidateIds) ? candidateIds : [])].filter(Boolean))
+    );
+    const { allowedIds, unauthorized } = verifyCandidateConversationIds(allIds, viewerId, otherUserId);
+    if (unauthorized) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    const cleanQuery = String(query || '').trim().toLowerCase();
+    if (!cleanQuery) {
+      return res.json({ matches: [], total: 0, page: 1, limit: Number(limit) || 30, hasMore: false });
+    }
+
+    const placeholders = allowedIds.map(() => '?').join(',');
+    const memberRows = db
+      .prepare(`SELECT user_id, cleared_at FROM conversation_members WHERE conversation_id IN (${placeholders})`)
+      .all(...allowedIds) as { user_id: string; cleared_at?: string | null }[];
+
+    let effectiveClearedAt: string | null = null;
+    for (const m of memberRows) {
+      if (m.user_id === viewerId && m.cleared_at) {
+        if (!effectiveClearedAt || new Date(m.cleared_at).getTime() > new Date(effectiveClearedAt).getTime()) {
+          effectiveClearedAt = m.cleared_at;
+        }
+      }
+    }
+    const clearedMs = effectiveClearedAt ? new Date(effectiveClearedAt).getTime() : 0;
+    const nowIso = new Date().toISOString();
+
+    const rows = db
+      .prepare(
+        `SELECT m.* FROM messages m
+         LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+         WHERE m.conversation_id IN (${placeholders})
+           AND dm.message_id IS NULL
+           AND COALESCE(m.media_type, '') != 'system'
+           AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
+         ORDER BY m.created_at DESC`
+      )
+      .all(...allowedIds, nowIso) as any[];
+
+    const matchedRows = rows.filter((r) => {
+      if (isBlocked(viewerId, r.sender_id)) return false;
+      if (clearedMs && new Date(r.created_at || 0).getTime() <= clearedMs) return false;
+      const searchable = stripMessageContentForSearch(r.content).toLowerCase();
+      return searchable.includes(cleanQuery);
+    });
+
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+    const start = (safePage - 1) * safeLimit;
+    const paged = matchedRows.slice(start, start + safeLimit).map(formatMessageRow).filter(Boolean);
+
+    return res.json({
+      matches: paged,
+      total: matchedRows.length,
+      page: safePage,
+      limit: safeLimit,
+      hasMore: start + paged.length < matchedRows.length,
+    });
+  } catch {
+    return res.status(500).json({ error: 'Failed to search messages' });
+  }
+});
+
+app.post('/api/messages/media', requireAuth, (req, res) => {
+  try {
+    const viewerId = (req as any).authUserId as string;
+    const { conversationId, candidateIds, otherUserId, type = 'media', page = 1, limit = 36 } = req.body || {};
+    if (!conversationId && (!Array.isArray(candidateIds) || candidateIds.length === 0)) {
+      return res.status(400).json({ error: 'conversationId is required' });
+    }
+
+    const filterType = String(type).trim().toLowerCase();
+    if (!['media', 'links', 'docs'].includes(filterType)) {
+      return res.status(400).json({ error: 'Invalid media filter type' });
+    }
+
+    const allIds = Array.from(
+      new Set([conversationId, ...(Array.isArray(candidateIds) ? candidateIds : [])].filter(Boolean))
+    );
+    const { allowedIds, unauthorized } = verifyCandidateConversationIds(allIds, viewerId, otherUserId);
+    if (unauthorized) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    const placeholders = allowedIds.map(() => '?').join(',');
+    const memberRows = db
+      .prepare(`SELECT user_id, cleared_at FROM conversation_members WHERE conversation_id IN (${placeholders})`)
+      .all(...allowedIds) as { user_id: string; cleared_at?: string | null }[];
+
+    let effectiveClearedAt: string | null = null;
+    for (const m of memberRows) {
+      if (m.user_id === viewerId && m.cleared_at) {
+        if (!effectiveClearedAt || new Date(m.cleared_at).getTime() > new Date(effectiveClearedAt).getTime()) {
+          effectiveClearedAt = m.cleared_at;
+        }
+      }
+    }
+    const clearedMs = effectiveClearedAt ? new Date(effectiveClearedAt).getTime() : 0;
+    const nowIso = new Date().toISOString();
+
+    const rows = db
+      .prepare(
+        `SELECT m.* FROM messages m
+         LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+         WHERE m.conversation_id IN (${placeholders})
+           AND dm.message_id IS NULL
+           AND COALESCE(m.media_type, '') != 'system'
+           AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
+         ORDER BY m.created_at DESC`
+      )
+      .all(...allowedIds, nowIso) as any[];
+
+    const items: any[] = [];
+    for (const r of rows) {
+      if (isBlocked(viewerId, r.sender_id)) continue;
+      if (clearedMs && new Date(r.created_at || 0).getTime() <= clearedMs) continue;
+      const content = String(r.content || '');
+      const sender = getProfileCachedOrDb(r.sender_id);
+      const senderName = sender?.display_name || sender?.username || 'User';
+
+      if (filterType === 'media') {
+        const img = parseMediaBracket(content, '[IMAGE:');
+        if (img && img.url) {
+          items.push({
+            id: `${r.id}_img`,
+            messageId: r.id,
+            kind: 'image',
+            url: img.url,
+            caption: img.caption || '',
+            senderId: r.sender_id,
+            senderName,
+            createdAt: r.created_at,
+          });
+          continue;
+        }
+        const vid = parseMediaBracket(content, '[VIDEO:');
+        if (vid && vid.url) {
+          items.push({
+            id: `${r.id}_vid`,
+            messageId: r.id,
+            kind: 'video',
+            url: vid.url,
+            caption: vid.caption || '',
+            senderId: r.sender_id,
+            senderName,
+            createdAt: r.created_at,
+          });
+        }
+      } else if (filterType === 'links') {
+        const text = stripMessageContentForSearch(content);
+        if (!text) continue;
+        const urlMatches = text.match(/https?:\/\/[^\s<>"'\])]+/gi);
+        if (urlMatches) {
+          urlMatches.forEach((rawUrl, idx) => {
+            const cleaned = rawUrl.replace(/[.,!?;:]+$/, '');
+            try {
+              const parsed = new URL(cleaned);
+              if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                items.push({
+                  id: `${r.id}_lnk_${idx}`,
+                  messageId: r.id,
+                  url: parsed.toString(),
+                  domain: parsed.hostname.replace(/^www\./i, ''),
+                  snippet: text,
+                  senderId: r.sender_id,
+                  senderName,
+                  createdAt: r.created_at,
+                });
+              }
+            } catch {}
+          });
+        }
+      } else if (filterType === 'docs') {
+        const docBracket = parseDocBracket(content);
+        if (docBracket && docBracket.url) {
+          items.push({
+            id: `${r.id}_doc`,
+            messageId: r.id,
+            url: docBracket.url,
+            fileName: r.b2_file_name || docBracket.fileName || 'Document',
+            senderId: r.sender_id,
+            senderName,
+            createdAt: r.created_at,
+          });
+          continue;
+        }
+        if ((r.media_type === 'file' || r.media_type === 'doc') && r.b2_file_id) {
+          items.push({
+            id: `${r.id}_b2doc`,
+            messageId: r.id,
+            url: `/api/media/file/${encodeURIComponent(r.b2_file_id)}`,
+            fileName: r.b2_file_name || r.b2_file_id || 'Document',
+            senderId: r.sender_id,
+            senderName,
+            createdAt: r.created_at,
+          });
+          continue;
+        }
+        const text = stripMessageContentForSearch(content);
+        const urlMatches = text ? text.match(/https?:\/\/[^\s<>"'\])]+/gi) : null;
+        if (urlMatches) {
+          urlMatches.forEach((rawUrl, idx) => {
+            const cleaned = rawUrl.replace(/[.,!?;:]+$/, '');
+            if (isDocUrl(cleaned)) {
+              try {
+                const parsed = new URL(cleaned);
+                const segs = parsed.pathname.split('/').filter(Boolean);
+                const fileName = decodeURIComponent(segs[segs.length - 1] || 'Document');
+                items.push({
+                  id: `${r.id}_urldoc_${idx}`,
+                  messageId: r.id,
+                  url: parsed.toString(),
+                  fileName,
+                  senderId: r.sender_id,
+                  senderName,
+                  createdAt: r.created_at,
+                });
+              } catch {}
+            }
+          });
+        }
+      }
+    }
+
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(Math.max(Number(limit) || 36, 1), 100);
+    const start = (safePage - 1) * safeLimit;
+    const paged = items.slice(start, start + safeLimit);
+
+    return res.json({
+      items: paged,
+      total: items.length,
+      page: safePage,
+      limit: safeLimit,
+      hasMore: start + paged.length < items.length,
+    });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load shared media' });
+  }
+});
+
+app.post('/api/messages/mark-read', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
     let body = req.body;
     if (typeof body === 'string') {
       try { body = JSON.parse(body); } catch {}
     }
-    const { conversationId, userId } = body || {};
-    if (conversationId && userId) {
-      const nowIso = new Date().toISOString();
-      db.prepare('UPDATE messages SET is_read = 1 WHERE conversation_id = ? AND sender_id != ?').run(
-        conversationId,
-        userId
-      );
-      const unreadMsgs = db
-        .prepare('SELECT id FROM messages WHERE conversation_id = ? AND sender_id != ?')
-        .all(conversationId, userId) as { id: string }[];
-      const readStmt = db.prepare(
-        'INSERT OR IGNORE INTO message_reads (message_id, user_id, read_at) VALUES (?, ?, ?)'
-      );
-      for (const m of unreadMsgs) {
-        readStmt.run(m.id, userId, nowIso);
-      }
+    const { conversationId, otherUserId } = body || {};
+    if (!conversationId || typeof conversationId !== 'string') {
+      return res.status(400).json({ error: 'conversationId required' });
     }
+
+    const member = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!member) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE messages SET is_read = 1 WHERE conversation_id = ? AND sender_id != ?').run(
+      conversationId,
+      authUserId
+    );
+    const unreadMsgs = db
+      .prepare('SELECT id FROM messages WHERE conversation_id = ? AND sender_id != ?')
+      .all(conversationId, authUserId) as { id: string }[];
+    const readStmt = db.prepare(
+      'INSERT OR IGNORE INTO message_reads (message_id, user_id, read_at) VALUES (?, ?, ?)'
+    );
+    for (const m of unreadMsgs) {
+      readStmt.run(m.id, authUserId, nowIso);
+    }
+
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to mark messages as read' });
   }
 });
 
-app.post('/api/messages/delete', (req, res) => {
+app.post('/api/messages/delete', requireAuth, (req, res) => {
   try {
+    const authUserId = (req as any).authUserId as string;
     let body = req.body;
     if (typeof body === 'string') {
       try { body = JSON.parse(body); } catch {}
     }
     const { conversationId, messageId } = body || {};
-    if (!messageId) return res.status(400).json({ error: 'messageId required' });
-
-    const targetRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as any;
-    if (targetRow) {
-      let cPublicId = targetRow.cloudinary_public_id || null;
-      const resType =
-        targetRow.media_type === 'video' ? 'video' : targetRow.media_type === 'voice' ? 'raw' : 'image';
-      if (!cPublicId && targetRow.content?.includes('cloudinary.com')) {
-        const parts = targetRow.content.split('/upload/');
-        if (parts[1]) {
-          const fileWithExt = parts[1].replace(/^v\d+\//, '').split('?')[0];
-          cPublicId = fileWithExt.substring(0, fileWithExt.lastIndexOf('.')) || fileWithExt;
-        }
-      }
-      if (cPublicId) {
-        deleteAssetFromCloudinary(cPublicId, resType).catch(() => {});
-      }
+    if (!messageId || typeof messageId !== 'string') {
+      return res.status(400).json({ error: 'messageId required' });
     }
 
-    db.prepare('INSERT OR IGNORE INTO deleted_messages (message_id, deleted_at) VALUES (?, ?)').run(
-      messageId,
-      new Date().toISOString()
-    );
-    db.prepare('DELETE FROM messages WHERE id = ?').run(messageId);
+    const targetRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as any;
+    if (!targetRow) {
+      return res.json({ success: true, messageId, conversationId });
+    }
 
-    return res.json({ success: true, messageId, conversationId });
+    const memberRow = db
+      .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
+      .get(targetRow.conversation_id, authUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    hardDeleteMessageRows([targetRow]);
+
+    return res.json({ success: true, messageId, conversationId: targetRow.conversation_id });
   } catch {
     return res.status(500).json({ error: 'Failed to delete message' });
   }
 });
 
-app.post('/api/messages/clear', async (req, res) => {
+app.post('/api/messages/clear', requireAuth, (req, res) => {
   try {
+    const authUserId = (req as any).authUserId as string;
     let body = req.body;
     if (typeof body === 'string') {
       try { body = JSON.parse(body); } catch {}
     }
-    const { conversationId, userId } = body || {};
-    if (!conversationId) return res.status(400).json({ error: 'conversationId required' });
-
-    const actorId = (await getOptionalAuthUserId(req)) || (userId ? String(userId) : '');
-    const clearedAt = getClearedAtWatermark(conversationId);
-
-    if (actorId) {
-      db.prepare('UPDATE conversation_members SET cleared_at = ? WHERE conversation_id = ? AND user_id = ?').run(
-        clearedAt,
-        conversationId,
-        actorId
-      );
-      return res.json({ success: true, conversationId, clearedAt });
+    const { conversationId, otherUserId } = body || {};
+    if (!conversationId || typeof conversationId !== 'string') {
+      return res.status(400).json({ error: 'conversationId required' });
     }
 
-    const msgs = db.prepare('SELECT id FROM messages WHERE conversation_id = ?').all(conversationId) as { id: string }[];
-    const stmt = db.prepare('INSERT OR IGNORE INTO deleted_messages (message_id, deleted_at) VALUES (?, ?)');
-    for (const m of msgs) stmt.run(m.id, clearedAt);
-    db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
 
+    const clearedAt = getClearedAtWatermark(conversationId);
+    db.prepare('UPDATE conversation_members SET cleared_at = ? WHERE conversation_id = ? AND user_id = ?').run(
+      clearedAt,
+      conversationId,
+      authUserId
+    );
     return res.json({ success: true, conversationId, clearedAt });
   } catch {
     return res.status(500).json({ error: 'Failed to clear conversation messages' });
@@ -6485,43 +7105,130 @@ app.post('/api/messages/translate', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/conversations/delete', async (req, res) => {
+app.post('/api/conversations/delete', requireAuth, (req, res) => {
   try {
+    const authUserId = (req as any).authUserId as string;
     let body = req.body;
     if (typeof body === 'string') {
       try { body = JSON.parse(body); } catch {}
     }
-    const { conversationId, userId } = body || {};
-    if (!conversationId) return res.status(400).json({ error: 'conversationId required' });
+    const { conversationId, otherUserId } = body || {};
+    if (!conversationId || typeof conversationId !== 'string') {
+      return res.status(400).json({ error: 'conversationId required' });
+    }
 
-    const actorId = (await getOptionalAuthUserId(req)) || (userId ? String(userId) : '');
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    const existingConv = db.prepare('SELECT id FROM conversations WHERE id = ? LIMIT 1').get(conversationId);
+    if (!memberRow && existingConv) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
     const nowIso = new Date().toISOString();
     const clearedAt = getClearedAtWatermark(conversationId);
 
-    if (actorId && actorId !== '*') {
-      db.prepare('INSERT OR REPLACE INTO deleted_conversations (user_id, conversation_id, deleted_at) VALUES (?, ?, ?)').run(
-        actorId,
-        conversationId,
-        nowIso
-      );
-      db.prepare(
-        'UPDATE conversation_members SET is_pinned = 0, pinned_at = NULL, cleared_at = ? WHERE conversation_id = ? AND user_id = ?'
-      ).run(clearedAt, conversationId, actorId);
-      return res.json({ success: true, conversationId });
-    }
-
-    db.prepare('INSERT OR IGNORE INTO deleted_conversations (user_id, conversation_id, deleted_at) VALUES (?, ?, ?)').run(
-      '*',
+    db.prepare('INSERT OR REPLACE INTO deleted_conversations (user_id, conversation_id, deleted_at) VALUES (?, ?, ?)').run(
+      authUserId,
       conversationId,
       nowIso
     );
-    db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
-    db.prepare('DELETE FROM conversation_members WHERE conversation_id = ?').run(conversationId);
-    db.prepare('DELETE FROM conversations WHERE id = ?').run(conversationId);
-
+    if (memberRow) {
+      db.prepare(
+        'UPDATE conversation_members SET is_pinned = 0, pinned_at = NULL, cleared_at = ? WHERE conversation_id = ? AND user_id = ?'
+      ).run(clearedAt, conversationId, authUserId);
+    }
     return res.json({ success: true, conversationId });
   } catch {
     return res.status(500).json({ error: 'Failed to delete conversation' });
+  }
+});
+
+// Disappearing Messages setting (either member in 1-to-1 can change; applies only to NEW messages)
+app.post('/api/conversations/disappearing', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationId, seconds, otherUserId } = req.body || {};
+    const numSeconds = Number(seconds);
+
+    if (!conversationId || typeof conversationId !== 'string' || conversationId === OFFICIAL_CHAT_ID) {
+      return res.status(400).json({ error: 'Valid conversationId is required.' });
+    }
+    if (!Number.isInteger(numSeconds) || !VALID_DISAPPEARING_SECONDS.has(numSeconds)) {
+      return res.status(400).json({ error: 'Invalid disappearing duration.' });
+    }
+
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE conversations SET disappearing_seconds = ?, updated_at = ? WHERE id = ?').run(
+      numSeconds,
+      nowIso,
+      conversationId
+    );
+
+    const actorProfile = getProfileCachedOrDb(authUserId);
+    const actorName = actorProfile?.display_name || actorProfile?.username || 'User';
+    const sysText =
+      numSeconds > 0
+        ? `${actorName} turned on disappearing messages: ${formatDisappearingLabel(numSeconds)}`
+        : `${actorName} turned off disappearing messages`;
+
+    const sysId = `sys_${generateUUID()}`;
+    db.prepare(`
+      INSERT INTO messages (
+        id, conversation_id, sender_id, content, media_type, is_read, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'system', 1, ?, ?)
+    `).run(sysId, conversationId, authUserId, sysText, nowIso, nowIso);
+
+    const systemMessage = formatMessageRow(db.prepare('SELECT * FROM messages WHERE id = ?').get(sysId));
+    const updatedConv = buildConversationObject(conversationId, authUserId);
+
+    return res.json({
+      success: true,
+      conversationId,
+      disappearingSeconds: numSeconds,
+      systemMessage,
+      conversation: updatedConv,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update disappearing messages setting' });
+  }
+});
+
+// Per-user Chat Theme selection
+app.post('/api/conversations/theme', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationId, themeId, otherUserId } = req.body || {};
+    const cleanTheme = String(themeId || 'default').trim();
+
+    if (!conversationId || typeof conversationId !== 'string' || conversationId === OFFICIAL_CHAT_ID) {
+      return res.status(400).json({ error: 'Valid conversationId is required.' });
+    }
+    if (!VALID_CHAT_THEMES.has(cleanTheme)) {
+      return res.status(400).json({ error: 'Invalid chat theme ID.' });
+    }
+
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ? AND user_id = ?').run(
+      cleanTheme,
+      conversationId,
+      authUserId
+    );
+
+    return res.json({
+      success: true,
+      conversationId,
+      themeId: cleanTheme,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update chat theme' });
   }
 });
 
@@ -7730,6 +8437,10 @@ async function startServer() {
   }
 
   startModerationScheduler(syncProfileCacheAfterModeration);
+  purgeExpiredMessages();
+  setInterval(() => {
+    purgeExpiredMessages();
+  }, 60_000);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`LiveConnect server listening on http://0.0.0.0:${PORT}`);

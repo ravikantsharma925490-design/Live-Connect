@@ -29,9 +29,12 @@ import {
   updateInboxMuteBatchFs,
   clearUserInboxBatchFs,
   deleteUserInboxBatchFs,
+  setDisappearingMessagesFs,
+  setChatThemeFs,
 } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getDeterministicDirectConvId } from '@/src/lib/utils';
+import { isMessageExpired } from '@/src/lib/messageContentUtils';
 import {
   MAX_PINNED_CHATS,
   computeConvMuteValuesClient,
@@ -425,7 +428,9 @@ export function useConversations(
             if (
               initialSyncDoneRef.current &&
               prevKnownId !== c.last_message.id &&
-              c.last_message.sender_id !== currentUserId
+              c.last_message.sender_id !== currentUserId &&
+              c.last_message.media_type !== 'system' &&
+              !isMessageExpired(c.last_message)
             ) {
               if (isViewing) {
                 markConversationAsRead(c.id);
@@ -505,12 +510,16 @@ export function useConversations(
 
       // Check local message caches for any even newer message
       serverConvs.forEach((conv) => {
+        if (conv.last_message && isMessageExpired(conv.last_message)) {
+          conv.last_message = undefined;
+        }
         try {
           const raw = localStorage.getItem(`liveconnect_msgs_${conv.id}`);
           if (raw) {
             const localMsgs = JSON.parse(raw);
             if (Array.isArray(localMsgs) && localMsgs.length > 0) {
-              const sorted = [...localMsgs].sort(
+              const activeLocalMsgs = localMsgs.filter((m: any) => m && !isMessageExpired(m));
+              const sorted = [...activeLocalMsgs].sort(
                 (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
               );
               const newestLocal = sorted[0];
@@ -565,7 +574,10 @@ export function useConversations(
             });
 
             const convDocs: Record<string, Record<string, any> | null> = {};
-            const lastMessageReadMap: Record<string, boolean> = {};
+            const lastMessageMetaMap: Record<
+              string,
+              { isRead?: boolean; expiresAt?: string | null; mediaType?: string | null }
+            > = {};
             const neededProfileIds = new Set<string>();
 
             await Promise.all(
@@ -574,7 +586,7 @@ export function useConversations(
                 try {
                   const [cSnap, lmSnap] = await Promise.all([
                     getDoc(doc(db, 'conversations', id)),
-                    data.lastMessageId && data.lastMessageSenderId === currentUserId
+                    data.lastMessageId
                       ? getDoc(doc(db, 'users', currentUserId, 'inbox', id, 'messages', data.lastMessageId)).catch(() => null)
                       : Promise.resolve(null),
                   ]);
@@ -586,7 +598,12 @@ export function useConversations(
                     convDocs[id] = null;
                   }
                   if (lmSnap && lmSnap.exists()) {
-                    lastMessageReadMap[id] = Boolean(lmSnap.data()?.isRead);
+                    const lmData = lmSnap.data();
+                    lastMessageMetaMap[id] = {
+                      isRead: Boolean(lmData?.isRead),
+                      expiresAt: lmData?.expiresAt || null,
+                      mediaType: lmData?.mediaType || null,
+                    };
                   }
                 } catch {
                   convDocs[id] = null;
@@ -609,7 +626,7 @@ export function useConversations(
                   data,
                   convDocs[id],
                   profileCacheRef.current,
-                  lastMessageReadMap[id]
+                  lastMessageMetaMap[id]
                 )
               );
 
@@ -812,11 +829,14 @@ export function useConversations(
                       ...c,
                       updated_at: newMsg.created_at,
                       last_message: newMsg,
-                      unread_count: isViewing
-                        ? 0
-                        : isFromOther
-                        ? (c.unread_count || 0) + 1
-                        : c.unread_count || 0,
+                      unread_count:
+                        isViewing || newMsg.media_type === 'system'
+                          ? isViewing
+                            ? 0
+                            : c.unread_count || 0
+                          : isFromOther
+                          ? (c.unread_count || 0) + 1
+                          : c.unread_count || 0,
                     }
                   : c
               )
@@ -898,11 +918,14 @@ export function useConversations(
                 ...c,
                 updated_at: newMsg.created_at,
                 last_message: newMsg,
-                unread_count: isViewing
-                  ? 0
-                  : isFromOther
-                  ? (c.unread_count || 0) + 1
-                  : c.unread_count || 0,
+                unread_count:
+                  isViewing || newMsg.media_type === 'system'
+                    ? isViewing
+                      ? 0
+                      : c.unread_count || 0
+                    : isFromOther
+                    ? (c.unread_count || 0) + 1
+                    : c.unread_count || 0,
               };
             }
             return c;
@@ -1267,16 +1290,17 @@ export function useConversations(
         return true;
       }
 
+      const authHeaders = await getAuthHeaders().catch(() => ({}));
       await fetch('/api/conversations/delete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ conversationId, userId: currentUserId }),
       }).catch(() => {});
 
       if (canonicalId && canonicalId !== conversationId) {
         await fetch('/api/conversations/delete', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({ conversationId: canonicalId, userId: currentUserId }),
         }).catch(() => {});
       }
@@ -1602,6 +1626,113 @@ export function useConversations(
     [updateConversationsState]
   );
 
+  const setDisappearingMessages = useCallback(
+    async (
+      conversationId: string,
+      seconds: number,
+      senderProfile?: Profile | null
+    ): Promise<{ ok: boolean; systemMessage?: Message }> => {
+      if (!currentUserId || !conversationId) return { ok: false };
+      const targetConv = convRef.current.find((c) => c.id === conversationId);
+      const prevSeconds = targetConv?.disappearing_seconds ?? 0;
+
+      updateConversationsState((prev) =>
+        prev.map((c) => (c.id === conversationId ? { ...c, disappearing_seconds: seconds } : c))
+      );
+
+      try {
+        if (isFirebaseSessionActive(currentUserId)) {
+          const fallbackSender: Profile = senderProfile || {
+            id: currentUserId,
+            username: 'user',
+            display_name: 'User',
+            avatar_url: null,
+            bio: null,
+            is_online: true,
+            last_seen: new Date().toISOString(),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          };
+          const sysMsg = await setDisappearingMessagesFs({
+            conversationId,
+            senderProfile: fallbackSender,
+            receiverProfile: targetConv?.other_member,
+            seconds,
+          });
+          return { ok: true, systemMessage: sysMsg };
+        }
+
+        const authHeaders = await getAuthHeaders();
+        const res = await fetch('/api/conversations/disappearing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            conversationId,
+            seconds,
+            otherUserId: targetConv?.other_member?.id,
+          }),
+        });
+        if (!res.ok) {
+          throw new Error('Failed to update disappearing messages');
+        }
+        const data = await res.json().catch(() => null);
+        if (data?.systemMessage) {
+          msgBusRef.current?.postMessage({
+            type: 'new_message',
+            conversationId,
+            message: data.systemMessage,
+          });
+        }
+        return { ok: true, systemMessage: data?.systemMessage };
+      } catch (err: any) {
+        console.error('Error setting disappearing messages:', err?.message);
+        updateConversationsState((prev) =>
+          prev.map((c) => (c.id === conversationId ? { ...c, disappearing_seconds: prevSeconds } : c))
+        );
+        return { ok: false };
+      }
+    },
+    [currentUserId, updateConversationsState]
+  );
+
+  const setChatTheme = useCallback(
+    async (conversationId: string, themeId: string): Promise<boolean> => {
+      if (!currentUserId || !conversationId) return false;
+      const targetConv = convRef.current.find((c) => c.id === conversationId);
+      const prevTheme = targetConv?.theme_id || 'default';
+
+      updateConversationsState((prev) =>
+        prev.map((c) => (c.id === conversationId ? { ...c, theme_id: themeId } : c))
+      );
+
+      try {
+        if (isFirebaseSessionActive(currentUserId)) {
+          await setChatThemeFs(conversationId, currentUserId, themeId);
+          return true;
+        }
+        const authHeaders = await getAuthHeaders();
+        const res = await fetch('/api/conversations/theme', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            conversationId,
+            themeId,
+            otherUserId: targetConv?.other_member?.id,
+          }),
+        });
+        if (!res.ok) throw new Error('Failed to update theme');
+        return true;
+      } catch (err: any) {
+        console.error('Error updating chat theme:', err?.message);
+        updateConversationsState((prev) =>
+          prev.map((c) => (c.id === conversationId ? { ...c, theme_id: prevTheme } : c))
+        );
+        return false;
+      }
+    },
+    [currentUserId, updateConversationsState]
+  );
+
   return {
     conversations,
     loading,
@@ -1616,6 +1747,8 @@ export function useConversations(
     muteConversations,
     clearConversations,
     batchDeleteConversations,
+    setDisappearingMessages,
+    setChatTheme,
     markConversationAsRead,
     updateConversation,
   };

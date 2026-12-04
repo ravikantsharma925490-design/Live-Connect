@@ -4,6 +4,7 @@ import { generateUUID } from '@/src/lib/utils';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, auth, isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { sendMessageToFirestoreFs } from '@/src/lib/firebase/services';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 export interface CallLogMessageMeta {
   callId?: string;
@@ -130,16 +131,21 @@ export async function insertCallLogIntoChat({
     }
   } else {
     // Legacy SQLite Server Message Relay
-    fetch('/api/messages/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message: messageObj,
-        recipientId: callee.id,
-        senderProfile: caller,
-        recipientProfile: callee,
-      }),
-    }).catch(() => {});
+    void (async () => {
+      try {
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
+        await fetch('/api/messages/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            message: messageObj,
+            recipientId: callee.id,
+            senderProfile: caller,
+            recipientProfile: callee,
+          }),
+        });
+      } catch {}
+    })();
   }
 
   // Cache in local storage for instant reactivity

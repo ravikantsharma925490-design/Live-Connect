@@ -15,6 +15,7 @@ import {
 import {
   Conversation,
   ConversationMuteDuration,
+  Message,
   Profile,
   CallType,
   UserRelationStatus,
@@ -79,6 +80,12 @@ interface MessagesTabProps {
   onClearConversations?: (conversationIds: string[]) => Promise<boolean>;
   onBatchDeleteConversations?: (conversationIds: string[]) => Promise<boolean>;
   onBlockUser?: (peerId: string) => Promise<boolean>;
+  onSetDisappearing?: (
+    conversationId: string,
+    seconds: number,
+    senderProfile?: Profile | null
+  ) => Promise<{ ok: boolean; systemMessage?: Message }>;
+  onSetChatTheme?: (conversationId: string, themeId: string) => Promise<boolean>;
   isUserOnline: (profile?: Profile | null) => boolean;
   getUserLastSeen: (profile?: Profile | null) => string;
   getRelationStatus?: (userId: string) => UserRelationStatus;
@@ -130,6 +137,8 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   onClearConversations,
   onBatchDeleteConversations,
   onBlockUser,
+  onSetDisappearing,
+  onSetChatTheme,
   isUserOnline,
   getUserLastSeen,
   getRelationStatus,
@@ -1192,6 +1201,11 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
             onStartCall={onStartCall}
             onOpenProfileView={onOpenProfileView}
             onDeleteConversation={onDeleteConversation}
+            onMuteConversations={onMuteConversations}
+            onBlockUser={onBlockUser}
+            onSetDisappearing={onSetDisappearing}
+            onSetChatTheme={onSetChatTheme}
+            onShowToast={showToast}
             onOpenForwardModal={onOpenForwardModal}
             relationStatus={activeRelationStatus}
             onFollow={onFollow}

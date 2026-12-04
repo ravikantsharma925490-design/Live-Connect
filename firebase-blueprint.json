@@ -129,6 +129,7 @@
         "memberRoles": { "type": "object" },
         "removedMembers": { "type": "object" },
         "pinnedMessageId": { "type": "string", "maxLength": 128 },
+        "disappearingSeconds": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -180,6 +181,7 @@
         "mutedUntil": { "type": "string", "maxLength": 64 },
         "isMutedAlways": { "type": "boolean" },
         "clearedAt": { "type": "string", "maxLength": 64 },
+        "themeId": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -204,6 +206,7 @@
         "cloudinaryPublicId": { "type": "string", "maxLength": 256 },
         "b2FileId": { "type": "string", "maxLength": 256 },
         "b2FileName": { "type": "string", "maxLength": 256 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
         "isRead": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

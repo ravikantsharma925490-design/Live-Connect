@@ -234,13 +234,14 @@ service cloud.firestore {
 
     function isValidConversation(data, convId) {
       return data.keys().hasAll(['id', 'type', 'ownerId', 'memberRoles', 'createdAt', 'updatedAt']) &&
-             data.keys().hasOnly(['id', 'type', 'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'type', 'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'disappearingSeconds', 'createdAt', 'updatedAt']) &&
              data.id == convId && isValidId(data.id) &&
              data.type in ['direct', 'group'] &&
              isOptionalString(data, 'name', 100) &&
              isOptionalString(data, 'description', 500) &&
              isOptionalString(data, 'avatarUrl', 1024) &&
              isOptionalString(data, 'pinnedMessageId', 128) &&
+             (!('disappearingSeconds' in data) || data.disappearingSeconds == null || (data.disappearingSeconds is int && data.disappearingSeconds in [0, 86400, 604800, 7776000])) &&
              isValidId(data.ownerId) &&
              data.memberRoles is map && data.memberRoles.size() >= 1 && data.memberRoles.size() <= 50 &&
              (!('removedMembers' in data) || (data.removedMembers is map && data.removedMembers.size() <= 100)) &&
@@ -267,7 +268,7 @@ service cloud.firestore {
                'name', 'description', 'avatarUrl', 'groupOwnerId', 'myRole',
                'lastMessageId', 'lastMessageContent', 'lastMessageSenderId', 'lastMessageAt',
                'unreadCount', 'isRemoved', 'removalAdminName', 'removalAdminUsername', 'removedAt',
-               'isPinned', 'pinnedAt', 'mutedUntil', 'isMutedAlways', 'clearedAt',
+               'isPinned', 'pinnedAt', 'mutedUntil', 'isMutedAlways', 'clearedAt', 'themeId',
                'createdAt', 'updatedAt'
              ]) &&
              data.id == convId && isValidId(data.id) &&
@@ -296,6 +297,7 @@ service cloud.firestore {
              isOptionalString(data, 'mutedUntil', 64) &&
              (!('isMutedAlways' in data) || data.isMutedAlways is bool) &&
              isOptionalString(data, 'clearedAt', 64) &&
+             isOptionalString(data, 'themeId', 32) &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
@@ -305,7 +307,7 @@ service cloud.firestore {
              data.keys().hasOnly([
                'id', 'conversationId', 'senderId', 'senderDisplayName', 'senderUsername', 'senderAvatarUrl',
                'content', 'replyToMessageId', 'reactions', 'mentions', 'mediaType',
-               'cloudinaryPublicId', 'b2FileId', 'b2FileName', 'isRead', 'createdAt', 'updatedAt'
+               'cloudinaryPublicId', 'b2FileId', 'b2FileName', 'expiresAt', 'isRead', 'createdAt', 'updatedAt'
              ]) &&
              data.id == msgId && isValidId(data.id) &&
              data.conversationId == convId && isValidId(data.conversationId) &&
@@ -321,6 +323,7 @@ service cloud.firestore {
              isOptionalString(data, 'cloudinaryPublicId', 256) &&
              isOptionalString(data, 'b2FileId', 256) &&
              isOptionalString(data, 'b2FileName', 256) &&
+             isOptionalString(data, 'expiresAt', 64) &&
              data.isRead is bool &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
@@ -765,12 +768,12 @@ service cloud.firestore {
                          // Tier 1: Conversation admin or owner updates group info / roles / removals
                          (isConversationAdmin(conversationId) &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
-                            'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'updatedAt'
+                            'name', 'description', 'avatarUrl', 'ownerId', 'memberRoles', 'removedMembers', 'pinnedMessageId', 'disappearingSeconds', 'updatedAt'
                           ])) ||
-                         // Tier 2: Any active member updates timestamp on new message or pin
+                         // Tier 2: Any active member updates timestamp on new message, pin, or disappearing setting
                          (isConversationMember(conversationId) &&
                           incoming().ownerId == existing().ownerId &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['pinnedMessageId', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['pinnedMessageId', 'disappearingSeconds', 'updatedAt'])) ||
                          // Tier 3: Active member leaves group (may only remove their own UID key from memberRoles)
                          (isConversationMember(conversationId) &&
                           incoming().ownerId == existing().ownerId &&
@@ -838,13 +841,13 @@ service cloud.firestore {
                        incoming().ownerId == existing().ownerId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt == request.time && (
-                         // Tier 1: Inbox owner updates unreadCount, removal flags, pin/mute/clear state, or local summary
+                         // Tier 1: Inbox owner updates unreadCount, removal flags, pin/mute/clear/theme state, or local summary
                          (isOwner(userId) &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
                             'unreadCount', 'lastMessageId', 'lastMessageContent', 'lastMessageSenderId',
                             'lastMessageAt', 'isRemoved', 'removalAdminName', 'removalAdminUsername', 'removedAt',
                             'name', 'description', 'avatarUrl', 'myRole', 'otherDisplayName', 'otherUsername', 'otherAvatarUrl',
-                            'isPinned', 'pinnedAt', 'mutedUntil', 'isMutedAlways', 'clearedAt', 'updatedAt'
+                            'isPinned', 'pinnedAt', 'mutedUntil', 'isMutedAlways', 'clearedAt', 'themeId', 'updatedAt'
                           ])) ||
                          // Tier 2: Active conversation member updates peer's last message preview & unread count
                          (isConversationMember(conversationId) &&

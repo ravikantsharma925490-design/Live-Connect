@@ -16,10 +16,19 @@ import {
   Languages,
   Globe,
   Check,
+  Search,
+  Image as ImageIcon,
+  BellOff,
+  Bell,
+  Timer,
+  Palette,
+  ChevronRight,
+  Ban,
 } from 'lucide-react';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import {
   Conversation,
+  ConversationMuteDuration,
   Profile,
   CallType,
   UserRelationStatus,
@@ -30,6 +39,9 @@ import { MessageBubble } from './MessageBubble';
 import { TypingBubble } from './TypingBubble';
 import { ChatInput } from './ChatInput';
 import { ImageViewerModal } from './ImageViewerModal';
+import { ChatSearchBar } from './ChatSearchBar';
+import { SharedMediaModal } from './SharedMediaModal';
+import { ChatThemePickerModal } from './ChatThemePickerModal';
 import { ChatSkeleton } from '../ui/LoadingSkeleton';
 import { EmptyState } from '../ui/EmptyState';
 import {
@@ -58,6 +70,12 @@ import {
   resolveWorldLanguage,
 } from '@/src/lib/messageTranslation';
 import { TranslateLanguageModal } from './TranslateLanguageModal';
+import { CONV_MUTE_OPTIONS, isConversationMuted } from '@/src/lib/conversationState';
+import { getChatTheme } from '@/src/lib/chatThemes';
+import {
+  DISAPPEARING_OPTIONS,
+  formatDisappearingShortBadge,
+} from '@/src/lib/messageContentUtils';
 
 interface ChatWindowProps {
   conversation: Conversation | null;
@@ -68,6 +86,18 @@ interface ChatWindowProps {
   onStartCall: (peer: Profile, type: CallType) => void;
   onOpenProfileView?: (profile: Profile) => void;
   onDeleteConversation?: (conversationId: string) => void;
+  onMuteConversations?: (
+    conversationIds: string[],
+    duration: ConversationMuteDuration
+  ) => Promise<boolean>;
+  onBlockUser?: (peerId: string) => Promise<boolean>;
+  onSetDisappearing?: (
+    conversationId: string,
+    seconds: number,
+    senderProfile?: Profile | null
+  ) => Promise<{ ok: boolean; systemMessage?: Message }>;
+  onSetChatTheme?: (conversationId: string, themeId: string) => Promise<boolean>;
+  onShowToast?: (type: 'info' | 'success' | 'error', message: string) => void;
   onOpenForwardModal?: (message: any) => void;
   relationStatus?: UserRelationStatus;
   onFollow?: (peer: Profile) => Promise<boolean>;
@@ -88,6 +118,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onStartCall,
   onOpenProfileView,
   onDeleteConversation,
+  onMuteConversations,
+  onBlockUser,
+  onSetDisappearing,
+  onSetChatTheme,
+  onShowToast,
   onOpenForwardModal,
   relationStatus,
   onFollow,
@@ -96,13 +131,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 }) => {
   const { t, currentLanguage } = useLanguage();
   const [showOptionsDropdown, setShowOptionsDropdown] = useState(false);
-  const [confirmAction, setConfirmAction] = useState<'clear' | 'delete' | null>(null);
+  const [optionsMenuView, setOptionsMenuView] = useState<'main' | 'more'>('main');
+  const [confirmAction, setConfirmAction] = useState<'clear' | 'delete' | 'block' | null>(null);
+  const [showSearchBar, setShowSearchBar] = useState(false);
+  const [searchHighlightQuery, setSearchHighlightQuery] = useState('');
+  const [showSharedMedia, setShowSharedMedia] = useState(false);
+  const [showMuteSheet, setShowMuteSheet] = useState(false);
+  const [showDisappearingSheet, setShowDisappearingSheet] = useState(false);
+  const [showThemePicker, setShowThemePicker] = useState(false);
+  const [savingOption, setSavingOption] = useState(false);
   const [followLoading, setFollowLoading] = useState(false);
   const [localFollowed, setLocalFollowed] = useState(false);
   const [liveRelation, setLiveRelation] = useState<UserRelationStatus | null>(null);
   const [viewingImage, setViewingImage] = useState<{ url: string; caption?: string } | null>(null);
   const [livePinnedMessageId, setLivePinnedMessageId] = useState<string | null>(
     conversation?.pinned_message_id || null
+  );
+  const [liveDisappearingSeconds, setLiveDisappearingSeconds] = useState<number>(
+    conversation?.disappearing_seconds || 0
+  );
+  const [liveThemeId, setLiveThemeId] = useState<string>(conversation?.theme_id || 'default');
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : false
   );
   const [remotePinnedFallback, setRemotePinnedFallback] = useState<Message | null>(
     conversation?.pinned_message || null
@@ -123,6 +173,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const prevLastMessageKeyRef = useRef<string | null>(null);
   const isProgrammaticScrollRef = useRef(false);
   const programmaticRafRef = useRef<number | null>(null);
+  const historyPushedForOverlayRef = useRef(false);
 
   const isChatVisible = Boolean(conversation?.id) && (typeof document === 'undefined' || !document.hidden);
 
@@ -135,6 +186,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     deleteMessage,
     clearAllMessages,
     fetchMessages,
+    loadMessagesAround,
     markMessagesAsRead,
     typingUserId,
     sendTypingSignal,
@@ -170,19 +222,42 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const lastMessage = messages[messages.length - 1];
   const lastMessageKey = lastMessage ? (lastMessage.client_id || lastMessage.id) : null;
 
+  // Track dark mode class on <html> live
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const root = document.documentElement;
+    setIsDarkMode(root.classList.contains('dark'));
+    const observer = new MutationObserver(() => {
+      setIsDarkMode(root.classList.contains('dark'));
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+
   // Reset transient state on conversation change
   useEffect(() => {
     setLivePinnedMessageId(conversation?.pinned_message_id || null);
+    setLiveDisappearingSeconds(conversation?.disappearing_seconds || 0);
+    setLiveThemeId(conversation?.theme_id || 'default');
     setRemotePinnedFallback(conversation?.pinned_message || null);
     setReplyingToMessage(null);
     setTranslationSettings(getChatTranslationSettings(conversation?.id));
     setTranslatePickerState({ isOpen: false, selectedCode: currentLanguage.code });
+    setShowSearchBar(false);
+    setSearchHighlightQuery('');
+    setShowSharedMedia(false);
+    setShowMuteSheet(false);
+    setShowDisappearingSheet(false);
+    setShowThemePicker(false);
+    setShowOptionsDropdown(false);
+    setOptionsMenuView('main');
+    setConfirmAction(null);
     isNearBottomRef.current = true;
     justSentRef.current = false;
     prevLastMessageKeyRef.current = null;
   }, [conversation?.id, currentLanguage.code]);
 
-  // Keep livePinnedMessageId synced with conversation prop updates (e.g. SQLite polling)
+  // Keep livePinnedMessageId, disappearing, and theme synced with conversation prop updates
   useEffect(() => {
     if (conversation?.pinned_message_id !== undefined) {
       setLivePinnedMessageId(conversation.pinned_message_id || null);
@@ -190,9 +265,20 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     if (conversation?.pinned_message) {
       setRemotePinnedFallback(conversation.pinned_message);
     }
-  }, [conversation?.pinned_message_id, conversation?.pinned_message]);
+    if (typeof conversation?.disappearing_seconds === 'number') {
+      setLiveDisappearingSeconds(conversation.disappearing_seconds);
+    }
+    if (conversation?.theme_id !== undefined) {
+      setLiveThemeId(conversation.theme_id || 'default');
+    }
+  }, [
+    conversation?.pinned_message_id,
+    conversation?.pinned_message,
+    conversation?.disappearing_seconds,
+    conversation?.theme_id,
+  ]);
 
-  // Real-time Firestore listener on conversations/{id} so pin/unpin syncs immediately for both peers
+  // Real-time Firestore listener on conversations/{id} so pin/unpin & disappearing sync immediately for both peers
   useEffect(() => {
     if (!conversation?.id || !currentUser?.id) return;
 
@@ -202,8 +288,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         convRef,
         (snap) => {
           if (!snap.exists()) return;
-          const nextPinnedId = (snap.data()?.pinnedMessageId as string | null) || null;
+          const data = snap.data();
+          const nextPinnedId = (data?.pinnedMessageId as string | null) || null;
           setLivePinnedMessageId(nextPinnedId);
+          if (typeof data?.disappearingSeconds === 'number') {
+            setLiveDisappearingSeconds(data.disappearingSeconds);
+          }
         },
         () => {}
       );
@@ -597,6 +687,193 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     [conversation?.id, onReportUser, isSelf, otherUser]
   );
 
+  const activeTheme = useMemo(() => getChatTheme(liveThemeId), [liveThemeId]);
+  const isThemedFeed = activeTheme.id !== 'default';
+  const useDarkFeed = Boolean(activeTheme.forcesDarkFeed || isDarkMode);
+  const feedStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (!isThemedFeed) return undefined;
+    return {
+      backgroundColor: useDarkFeed ? activeTheme.darkFeedBg : activeTheme.lightFeedBg,
+      backgroundImage: useDarkFeed ? activeTheme.darkFeedImage : activeTheme.lightFeedImage,
+      backgroundSize: useDarkFeed ? activeTheme.darkFeedSize : activeTheme.lightFeedSize,
+      backgroundRepeat: 'repeat',
+    };
+  }, [isThemedFeed, useDarkFeed, activeTheme]);
+
+  const isMuted = !isSelf && isConversationMuted(conversation);
+  const disappearingBadge =
+    liveDisappearingSeconds > 0 ? formatDisappearingShortBadge(liveDisappearingSeconds) : null;
+
+  const candidateIds = useMemo(() => {
+    if (!conversation?.id) return [];
+    const list = [conversation.id];
+    const orig = (conversation as Conversation & { original_id?: string }).original_id;
+    if (orig && !list.includes(orig)) list.push(orig);
+    if (currentUser?.id && otherUser?.id) {
+      const sorted = [currentUser.id, otherUser.id].sort().join('_');
+      if (!list.includes(sorted)) list.push(sorted);
+    }
+    return list;
+  }, [conversation, currentUser?.id, otherUser?.id]);
+
+  const hasOpenOverlay = Boolean(
+    viewingImage ||
+      translatePickerState.isOpen ||
+      confirmAction ||
+      showThemePicker ||
+      showDisappearingSheet ||
+      showMuteSheet ||
+      showSharedMedia ||
+      showOptionsDropdown ||
+      showSearchBar
+  );
+
+  const closeTopOverlay = useCallback(() => {
+    if (viewingImage) {
+      setViewingImage(null);
+      return true;
+    }
+    if (translatePickerState.isOpen) {
+      setTranslatePickerState((prev) => ({ ...prev, isOpen: false }));
+      return true;
+    }
+    if (confirmAction) {
+      setConfirmAction(null);
+      return true;
+    }
+    if (showThemePicker) {
+      setShowThemePicker(false);
+      return true;
+    }
+    if (showDisappearingSheet) {
+      setShowDisappearingSheet(false);
+      return true;
+    }
+    if (showMuteSheet) {
+      setShowMuteSheet(false);
+      return true;
+    }
+    if (showSharedMedia) {
+      setShowSharedMedia(false);
+      return true;
+    }
+    if (showOptionsDropdown) {
+      if (optionsMenuView === 'more') {
+        setOptionsMenuView('main');
+      } else {
+        setShowOptionsDropdown(false);
+      }
+      return true;
+    }
+    if (showSearchBar) {
+      setShowSearchBar(false);
+      setSearchHighlightQuery('');
+      return true;
+    }
+    return false;
+  }, [
+    viewingImage,
+    translatePickerState.isOpen,
+    confirmAction,
+    showThemePicker,
+    showDisappearingSheet,
+    showMuteSheet,
+    showSharedMedia,
+    showOptionsDropdown,
+    optionsMenuView,
+    showSearchBar,
+  ]);
+
+  // Handle Escape key, browser popstate, and Capacitor Android hardware backbutton for open overlays
+  useEffect(() => {
+    if (!hasOpenOverlay) {
+      if (historyPushedForOverlayRef.current) {
+        historyPushedForOverlayRef.current = false;
+        try {
+          if (typeof window !== 'undefined' && window.history?.state?.liveconnectChatOverlay) {
+            window.history.back();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      window.history?.pushState &&
+      !historyPushedForOverlayRef.current
+    ) {
+      try {
+        window.history.pushState(
+          { ...(window.history.state || {}), liveconnectChatOverlay: true },
+          ''
+        );
+        historyPushedForOverlayRef.current = true;
+      } catch {
+        // ignore
+      }
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeTopOverlay();
+      }
+    };
+
+    const onPopState = () => {
+      if (historyPushedForOverlayRef.current) {
+        historyPushedForOverlayRef.current = false;
+        closeTopOverlay();
+      }
+    };
+
+    const onCordovaBack = (e: Event) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closeTopOverlay();
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('popstate', onPopState);
+    document.addEventListener('backbutton', onCordovaBack, true);
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('popstate', onPopState);
+      document.removeEventListener('backbutton', onCordovaBack, true);
+    };
+  }, [hasOpenOverlay, closeTopOverlay]);
+
+  const handleJumpToSearchMatch = useCallback(
+    async (targetMessage: Message, queryStr: string) => {
+      setSearchHighlightQuery(queryStr);
+      if (!messages.some((m) => m.id === targetMessage.id)) {
+        await loadMessagesAround(targetMessage.id);
+      }
+      const tryScrollHighlight = (attempt: number) => {
+        const el = document.getElementById(`msg-${targetMessage.id}`);
+        if (el) {
+          isProgrammaticScrollRef.current = false;
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.classList.add('ring-2', 'ring-amber-400', 'bg-amber-100/50', 'dark:bg-amber-900/40');
+          setTimeout(() => {
+            el.classList.remove('ring-2', 'ring-amber-400', 'bg-amber-100/50', 'dark:bg-amber-900/40');
+          }, 2000);
+          return;
+        }
+        if (attempt < 4) {
+          setTimeout(() => tryScrollHighlight(attempt + 1), 80);
+        }
+      };
+      setTimeout(() => tryScrollHighlight(0), 60);
+    },
+    [messages, loadMessagesAround]
+  );
+
   if (!conversation) {
     return (
       <div className="flex-1 flex flex-col h-full bg-white dark:bg-neutral-900 items-center justify-center">
@@ -624,6 +901,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     await clearAllMessages();
     setConfirmAction(null);
     setShowOptionsDropdown(false);
+    setOptionsMenuView('main');
+    onShowToast?.('success', t('desc.chatCleared', 'Chat cleared for you'));
   };
 
   const handleDeleteConversation = async () => {
@@ -632,6 +911,83 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
     setConfirmAction(null);
     setShowOptionsDropdown(false);
+    setOptionsMenuView('main');
+  };
+
+  const handleBlockUserConfirm = async () => {
+    if (!otherUser?.id || !onBlockUser || savingOption) return;
+    setSavingOption(true);
+    try {
+      const ok = await onBlockUser(otherUser.id);
+      if (ok) {
+        onShowToast?.('info', t('desc.userBlocked', 'User blocked'));
+        await checkLiveRelation();
+      } else {
+        onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+      }
+    } finally {
+      setSavingOption(false);
+      setConfirmAction(null);
+      setShowOptionsDropdown(false);
+      setOptionsMenuView('main');
+    }
+  };
+
+  const handleSelectMute = async (duration: ConversationMuteDuration) => {
+    if (!conversation?.id || !onMuteConversations || savingOption) return;
+    setSavingOption(true);
+    try {
+      const ok = await onMuteConversations([conversation.id], duration);
+      if (ok) {
+        onShowToast?.(
+          'success',
+          duration === 'off'
+            ? t('desc.chatUnmuted', 'Notifications unmuted')
+            : t('desc.chatMuted', 'Notifications muted')
+        );
+        setShowMuteSheet(false);
+      } else {
+        onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+      }
+    } finally {
+      setSavingOption(false);
+    }
+  };
+
+  const handleSelectDisappearing = async (seconds: number) => {
+    if (!conversation?.id || !onSetDisappearing || savingOption) return;
+    if (seconds === liveDisappearingSeconds) {
+      setShowDisappearingSheet(false);
+      return;
+    }
+    const prev = liveDisappearingSeconds;
+    setLiveDisappearingSeconds(seconds);
+    setSavingOption(true);
+    try {
+      const res = await onSetDisappearing(conversation.id, seconds, currentUser);
+      if (res?.ok) {
+        setShowDisappearingSheet(false);
+        await fetchMessages();
+      } else {
+        setLiveDisappearingSeconds(prev);
+        onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+      }
+    } finally {
+      setSavingOption(false);
+    }
+  };
+
+  const handleApplyChatTheme = async (themeId: string): Promise<boolean> => {
+    if (!conversation?.id || !onSetChatTheme) return false;
+    const prevTheme = liveThemeId;
+    setLiveThemeId(themeId);
+    const ok = await onSetChatTheme(conversation.id, themeId);
+    if (!ok) {
+      setLiveThemeId(prevTheme);
+      onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+      return false;
+    }
+    return true;
   };
 
   const handleFollowAction = async () => {
@@ -720,35 +1076,73 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
       {/* Confirmation Modal */}
       {confirmAction && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+        <div
+          onClick={() => setConfirmAction(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4"
+          >
             <div className="w-12 h-12 rounded-2xl bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
-              <Trash2 className="w-6 h-6" />
+              {confirmAction === 'clear' ? (
+                <Eraser className="w-6 h-6" />
+              ) : confirmAction === 'block' ? (
+                <Ban className="w-6 h-6" />
+              ) : (
+                <Trash2 className="w-6 h-6" />
+              )}
             </div>
 
-            <div className="text-center space-y-1">
+            <div className="text-center space-y-1.5">
               <h3 className="text-base font-bold text-neutral-900 dark:text-neutral-100">
                 {confirmAction === 'clear'
-                  ? t('desc.clearMessagesTitle', 'Clear All Messages?')
+                  ? t('desc.clearChatTitle', 'Clear Chat?')
+                  : confirmAction === 'block'
+                  ? t('desc.blockUserTitle', 'Block this user?')
                   : t('desc.deleteConversationTitle', 'Delete Conversation?')}
               </h3>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                {displayName}
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                {confirmAction === 'clear'
+                  ? t(
+                      'desc.clearChatBody',
+                      'This clears messages for you only. New messages sent later will appear normally.'
+                    )
+                  : confirmAction === 'block'
+                  ? t(
+                      'desc.blockUserConfirm',
+                      'Block this user? They will not be able to message or call you.'
+                    )
+                  : displayName}
               </p>
             </div>
 
             <div className="grid grid-cols-2 gap-2 pt-2">
               <button
+                type="button"
+                disabled={savingOption}
                 onClick={() => setConfirmAction(null)}
                 className="py-2.5 px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 font-semibold text-xs text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
               >
                 {t('action.cancel', 'Cancel')}
               </button>
               <button
-                onClick={confirmAction === 'clear' ? handleClearMessages : handleDeleteConversation}
-                className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 transition-all active:scale-95 cursor-pointer"
+                type="button"
+                disabled={savingOption}
+                onClick={
+                  confirmAction === 'clear'
+                    ? handleClearMessages
+                    : confirmAction === 'block'
+                    ? handleBlockUserConfirm
+                    : handleDeleteConversation
+                }
+                className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 transition-all active:scale-95 disabled:opacity-60 cursor-pointer"
               >
-                {confirmAction === 'clear' ? t('action.clearAll', 'Clear All') : t('action.delete', 'Delete')}
+                {confirmAction === 'clear'
+                  ? t('action.clearChat', 'Clear Chat')
+                  : confirmAction === 'block'
+                  ? t('action.block', 'Block')
+                  : t('action.delete', 'Delete')}
               </button>
             </div>
           </div>
@@ -756,7 +1150,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       )}
 
       {/* Chat Header */}
-      <header className="px-4 py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between shadow-xs z-10">
+      <header className="px-4 py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between shadow-xs z-20">
         <div className="flex items-center gap-3 min-w-0">
           {/* Mobile Back Button */}
           <button
@@ -799,8 +1193,25 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 {displayName}
               </h3>
               {otherUser?.is_verified && <VerifiedBadge size="sm" />}
+              {isMuted && (
+                <span
+                  title={t('desc.chatMuted', 'Notifications muted')}
+                  className="inline-flex items-center justify-center text-neutral-400 dark:text-neutral-500 shrink-0"
+                >
+                  <BellOff className="w-3.5 h-3.5" />
+                </span>
+              )}
+              {disappearingBadge && (
+                <span
+                  title={t('action.disappearingMessages', 'Disappearing Messages')}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20 shrink-0"
+                >
+                  <Timer className="w-2.5 h-2.5" />
+                  <span>{disappearingBadge}</span>
+                </span>
+              )}
               {!isSelf && isMutual && !isBlocked ? (
-                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 shrink-0">
                   <UserCheck className="w-3 h-3" /> {t('action.mutual', 'Friends (Mutual)')}
                 </span>
               ) : null}
@@ -880,9 +1291,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           {/* More Options Dropdown Toggle */}
           <div className="relative">
             <button
-              onClick={() => setShowOptionsDropdown(!showOptionsDropdown)}
-              title="Chat Options"
-              className="p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-300 transition-colors"
+              type="button"
+              onClick={() => {
+                setOptionsMenuView('main');
+                setShowOptionsDropdown((prev) => !prev);
+              }}
+              title={t('label.chatOptions', 'Chat Options')}
+              className="p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-300 transition-colors cursor-pointer"
             >
               <MoreVertical className="w-4 h-4" />
             </button>
@@ -892,85 +1307,260 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               <>
                 <div
                   className="fixed inset-0 z-20"
-                  onClick={() => setShowOptionsDropdown(false)}
+                  onClick={() => {
+                    setShowOptionsDropdown(false);
+                    setOptionsMenuView('main');
+                  }}
                 />
-                <div className="absolute end-0 top-full mt-1.5 w-60 bg-white dark:bg-neutral-900 rounded-2xl border border-neutral-200 dark:border-neutral-800 shadow-xl py-1.5 z-30 animate-in fade-in slide-in-from-top-2 duration-150">
-                  <button
-                    type="button"
-                    onClick={handleToggleAutoTranslate}
-                    className="w-full px-3.5 py-2 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <Languages className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                      <span className="truncate">{t('action.autoTranslate', 'Auto-Translate')}</span>
-                    </span>
-                    <span
-                      className={cn(
-                        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0',
-                        translationSettings.autoTranslate
-                          ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-500'
+                <div className="absolute end-0 top-full mt-1.5 w-64 bg-white dark:bg-neutral-900 rounded-2xl border border-neutral-200 dark:border-neutral-800 shadow-xl py-1.5 z-30 animate-in fade-in slide-in-from-top-2 duration-150">
+                  {optionsMenuView === 'main' ? (
+                    <>
+                      {/* 1. Search */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOptionsDropdown(false);
+                          setShowSearchBar(true);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2.5 transition-colors cursor-pointer"
+                      >
+                        <Search className="w-4 h-4 text-neutral-500 shrink-0" />
+                        <span className="truncate">{t('action.search', 'Search')}</span>
+                      </button>
+
+                      {/* 2. Media, Links, Docs */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOptionsDropdown(false);
+                          setShowSharedMedia(true);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2.5 transition-colors cursor-pointer"
+                      >
+                        <ImageIcon className="w-4 h-4 text-blue-500 shrink-0" />
+                        <span className="truncate">
+                          {t('action.mediaLinksDocs', 'Media, Links, Docs')}
+                        </span>
+                      </button>
+
+                      {/* 3. Mute Notifications (hidden in self-chat) */}
+                      {!isSelf && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowOptionsDropdown(false);
+                            setShowMuteSheet(true);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            {isMuted ? (
+                              <BellOff className="w-4 h-4 text-amber-500 shrink-0" />
+                            ) : (
+                              <Bell className="w-4 h-4 text-neutral-500 shrink-0" />
+                            )}
+                            <span className="truncate">
+                              {t('action.muteNotifications', 'Mute Notifications')}
+                            </span>
+                          </span>
+                          {isMuted && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 shrink-0">
+                              {t('label.muted', 'Muted')}
+                            </span>
+                          )}
+                        </button>
                       )}
-                    >
-                      {translationSettings.autoTranslate && <Check className="w-2.5 h-2.5" />}
-                      {translationSettings.autoTranslate ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
 
-                  <button
-                    type="button"
-                    onClick={handleOpenChatTranslationLangPicker}
-                    className="w-full px-3.5 py-2 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors border-b border-neutral-100 dark:border-neutral-800 cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <Globe className="w-3.5 h-3.5 text-sky-500 shrink-0" />
-                      <span className="truncate">{t('action.translationLang', 'Translate To')}</span>
-                    </span>
-                    <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 truncate max-w-[92px]">
-                      {activeTargetLang.flag} {activeTargetLang.nativeName}
-                    </span>
-                  </button>
+                      {/* 4. Disappearing Messages */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOptionsDropdown(false);
+                          setShowDisappearingSheet(true);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Timer className="w-4 h-4 text-sky-500 shrink-0" />
+                          <span className="truncate">
+                            {t('action.disappearingMessages', 'Disappearing Messages')}
+                          </span>
+                        </span>
+                        <span
+                          className={cn(
+                            'text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0',
+                            disappearingBadge
+                              ? 'bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300'
+                              : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-500'
+                          )}
+                        >
+                          {disappearingBadge || t('disappearing.off', 'Off')}
+                        </span>
+                      </button>
 
-                  <button
-                    onClick={() => {
-                      setShowOptionsDropdown(false);
-                      setConfirmAction('clear');
-                    }}
-                    className="w-full px-3.5 py-2 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2 transition-colors"
-                  >
-                    <Eraser className="w-3.5 h-3.5 text-neutral-400" />
-                    <span>{t('action.clearAll', 'Clear All')}</span>
-                  </button>
+                      {/* 5. Chat Theme */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOptionsDropdown(false);
+                          setShowThemePicker(true);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors border-b border-neutral-100 dark:border-neutral-800 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Palette className="w-4 h-4 text-purple-500 shrink-0" />
+                          <span className="truncate">{t('action.chatTheme', 'Chat Theme')}</span>
+                        </span>
+                        <span
+                          className="w-4 h-4 rounded-full border border-black/15 dark:border-white/20 shrink-0"
+                          style={{ background: activeTheme.swatchBackground }}
+                        />
+                      </button>
 
-                  {!isSelf && otherUser && onReportUser && (
-                    <button
-                      onClick={() => {
-                        setShowOptionsDropdown(false);
-                        onReportUser(otherUser, conversation.id);
-                      }}
-                      className="w-full px-3.5 py-2 text-start text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 flex items-center gap-2 transition-colors border-t border-neutral-100 dark:border-neutral-800 cursor-pointer"
-                    >
-                      <Flag className="w-3.5 h-3.5" />
-                      <span>{t('action.reportUser', 'Report User')}</span>
-                    </button>
+                      {/* 6. Auto-Translate (existing) */}
+                      <button
+                        type="button"
+                        onClick={handleToggleAutoTranslate}
+                        className="w-full px-3.5 py-2 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Languages className="w-4 h-4 text-indigo-500 shrink-0" />
+                          <span className="truncate">{t('action.autoTranslate', 'Auto-Translate')}</span>
+                        </span>
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0',
+                            translationSettings.autoTranslate
+                              ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-500'
+                          )}
+                        >
+                          {translationSettings.autoTranslate && <Check className="w-2.5 h-2.5" />}
+                          {translationSettings.autoTranslate ? 'ON' : 'OFF'}
+                        </span>
+                      </button>
+
+                      {/* 7. Translate To (existing) */}
+                      <button
+                        type="button"
+                        onClick={handleOpenChatTranslationLangPicker}
+                        className="w-full px-3.5 py-2 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors border-b border-neutral-100 dark:border-neutral-800 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Globe className="w-4 h-4 text-sky-500 shrink-0" />
+                          <span className="truncate">{t('action.translationLang', 'Translate To')}</span>
+                        </span>
+                        <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 truncate max-w-[92px]">
+                          {activeTargetLang.flag} {activeTargetLang.nativeName}
+                        </span>
+                      </button>
+
+                      {/* 8. More -> Sub-menu */}
+                      <button
+                        type="button"
+                        onClick={() => setOptionsMenuView('more')}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                      >
+                        <span className="truncate">{t('action.more', 'More')}</span>
+                        <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 rtl:rotate-180" />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {/* More Sub-menu Header */}
+                      <button
+                        type="button"
+                        onClick={() => setOptionsMenuView('main')}
+                        className="w-full px-3.5 py-2 text-start text-xs font-bold text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5 rtl:rotate-180" />
+                        <span>{t('action.more', 'More')}</span>
+                      </button>
+
+                      {/* Report (hidden in self-chat) */}
+                      {!isSelf && otherUser && onReportUser && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowOptionsDropdown(false);
+                            setOptionsMenuView('main');
+                            onReportUser(otherUser, conversation.id);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 flex items-center gap-2.5 transition-colors cursor-pointer"
+                        >
+                          <Flag className="w-4 h-4 shrink-0" />
+                          <span>{t('action.report', 'Report')}</span>
+                        </button>
+                      )}
+
+                      {/* Block (hidden in self-chat or already blocked) */}
+                      {!isSelf && !isBlocked && otherUser && onBlockUser && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowOptionsDropdown(false);
+                            setOptionsMenuView('main');
+                            setConfirmAction('block');
+                          }}
+                          className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center gap-2.5 transition-colors cursor-pointer"
+                        >
+                          <Ban className="w-4 h-4 shrink-0" />
+                          <span>{t('action.block', 'Block')}</span>
+                        </button>
+                      )}
+
+                      {/* Clear Chat */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOptionsDropdown(false);
+                          setOptionsMenuView('main');
+                          setConfirmAction('clear');
+                        }}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2.5 transition-colors border-t border-neutral-100 dark:border-neutral-800 cursor-pointer"
+                      >
+                        <Eraser className="w-4 h-4 text-neutral-400 shrink-0" />
+                        <span>{t('action.clearChat', 'Clear Chat')}</span>
+                      </button>
+
+                      {/* Delete */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOptionsDropdown(false);
+                          setOptionsMenuView('main');
+                          setConfirmAction('delete');
+                        }}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-2.5 transition-colors border-t border-neutral-100 dark:border-neutral-800 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0" />
+                        <span>{t('action.delete', 'Delete')}</span>
+                      </button>
+                    </>
                   )}
-
-                  <button
-                    onClick={() => {
-                      setShowOptionsDropdown(false);
-                      setConfirmAction('delete');
-                    }}
-                    className="w-full px-3.5 py-2 text-start text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-2 transition-colors border-t border-neutral-100 dark:border-neutral-800 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>{t('action.delete', 'Delete')}</span>
-                  </button>
                 </div>
               </>
             )}
           </div>
         </div>
       </header>
+
+      {/* In-Chat Search Bar */}
+      {showSearchBar && (
+        <ChatSearchBar
+          conversationId={conversation.id}
+          currentUserId={currentUser?.id}
+          otherUserId={otherUser?.id}
+          clearedAt={conversation.cleared_at}
+          candidateIds={candidateIds}
+          onSelectMatch={handleJumpToSearchMatch}
+          onQueryChange={setSearchHighlightQuery}
+          onClose={() => {
+            setShowSearchBar(false);
+            setSearchHighlightQuery('');
+          }}
+        />
+      )}
 
       {/* Pinned Message Banner */}
       {pinnedMessage && (
@@ -1053,7 +1643,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onTouchMove={() => {
           isProgrammaticScrollRef.current = false;
         }}
-        className="flex-1 overflow-y-auto p-4 [scrollbar-gutter:stable] [overflow-anchor:none]"
+        style={feedStyle}
+        className="flex-1 overflow-y-auto p-4 [scrollbar-gutter:stable] [overflow-anchor:none] transition-colors"
       >
         <div className="flex flex-col min-h-full">
           {/* Spacer pushing short message lists to bottom naturally without flex margin bugs */}
@@ -1071,7 +1662,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   <React.Fragment key={msg.client_id || msg.id}>
                     {showDateHeader && (
                       <div className="flex items-center justify-center my-3 select-none">
-                        <div className="px-3 py-1 rounded-full bg-neutral-200/90 dark:bg-neutral-800/90 text-[11px] font-semibold text-neutral-600 dark:text-neutral-300 shadow-2xs border border-neutral-300/40 dark:border-neutral-700/60 backdrop-blur-xs">
+                        <div
+                          className={cn(
+                            'px-3 py-1 rounded-full text-[11px] font-semibold shadow-2xs border backdrop-blur-xs',
+                            activeTheme.forcesDarkFeed
+                              ? 'bg-white/15 text-neutral-100 border-white/15'
+                              : 'bg-neutral-200/90 dark:bg-neutral-800/90 text-neutral-600 dark:text-neutral-300 border-neutral-300/40 dark:border-neutral-700/60'
+                          )}
+                        >
                           {formatChatDateHeader(msg.created_at)}
                         </div>
                       </div>
@@ -1096,6 +1694,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       defaultTargetLang={activeTargetLang}
                       autoTranslate={translationSettings.autoTranslate}
                       onOpenTranslatePicker={handleOpenTranslatePicker}
+                      chatTheme={isThemedFeed ? activeTheme : undefined}
+                      highlightQuery={showSearchBar ? searchHighlightQuery : undefined}
                     />
                   </React.Fragment>
                 );
@@ -1117,7 +1717,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               </button>
             </div>
           ) : (
-            <div className="my-auto flex flex-col items-center justify-center">
+            <div
+              className={cn(
+                'my-auto flex flex-col items-center justify-center',
+                activeTheme.forcesDarkFeed && '[&_h3]:text-neutral-200'
+              )}
+            >
               <EmptyState type="no-messages" />
             </div>
           )}
@@ -1240,6 +1845,145 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             isOpen: false,
           }))
         }
+      />
+
+      {/* Media, Links, Docs Modal */}
+      <SharedMediaModal
+        isOpen={showSharedMedia}
+        conversationId={conversation.id}
+        currentUserId={currentUser?.id}
+        otherUserId={otherUser?.id}
+        partnerName={displayName}
+        clearedAt={conversation.cleared_at}
+        candidateIds={candidateIds}
+        onOpenImage={handleViewImage}
+        onClose={() => setShowSharedMedia(false)}
+      />
+
+      {/* Mute Notifications Bottom Sheet / Modal */}
+      {showMuteSheet && (
+        <div
+          onClick={() => setShowMuteSheet(false)}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4 animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-white dark:bg-neutral-900 border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          >
+            <div className="px-5 py-4 border-b border-neutral-200/80 dark:border-neutral-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                  <BellOff className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-neutral-900 dark:text-neutral-100">
+                    {t('action.muteNotifications', 'Mute Notifications')}
+                  </h3>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate max-w-[200px]">
+                    {displayName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMuteSheet(false)}
+                className="p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-2 space-y-1">
+              {CONV_MUTE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={savingOption}
+                  onClick={() => void handleSelectMute(opt.id)}
+                  className="w-full px-4 py-3 text-start text-sm font-medium text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-2xl flex items-center justify-between transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <span>{t(opt.labelKey, opt.defaultLabel)}</span>
+                </button>
+              ))}
+              {isMuted && (
+                <button
+                  type="button"
+                  disabled={savingOption}
+                  onClick={() => void handleSelectMute('off')}
+                  className="w-full px-4 py-3 text-start text-sm font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-2xl flex items-center gap-2 transition-colors border-t border-neutral-100 dark:border-neutral-800 mt-1 cursor-pointer disabled:opacity-60"
+                >
+                  <Bell className="w-4 h-4" />
+                  <span>{t('action.unmute', 'Unmute')}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Disappearing Messages Bottom Sheet / Modal */}
+      {showDisappearingSheet && (
+        <div
+          onClick={() => setShowDisappearingSheet(false)}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4 animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-white dark:bg-neutral-900 border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          >
+            <div className="px-5 py-4 border-b border-neutral-200/80 dark:border-neutral-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-sky-50 dark:bg-sky-950/50 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+                  <Timer className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-neutral-900 dark:text-neutral-100">
+                    {t('action.disappearingMessages', 'Disappearing Messages')}
+                  </h3>
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {t('desc.disappearingAppliesNew', 'Applies to new messages sent in this chat.')}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDisappearingSheet(false)}
+                className="p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-2 space-y-1">
+              {DISAPPEARING_OPTIONS.map((opt) => {
+                const selected = liveDisappearingSeconds === opt.seconds;
+                return (
+                  <button
+                    key={opt.seconds}
+                    type="button"
+                    disabled={savingOption}
+                    onClick={() => void handleSelectDisappearing(opt.seconds)}
+                    className={cn(
+                      'w-full px-4 py-3 text-start text-sm font-medium rounded-2xl flex items-center justify-between transition-colors cursor-pointer disabled:opacity-60',
+                      selected
+                        ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 font-semibold'
+                        : 'text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                    )}
+                  >
+                    <span>{t(opt.labelKey, opt.defaultLabel)}</span>
+                    {selected && <Check className="w-4 h-4 text-sky-600 dark:text-sky-400" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Chat Theme Picker Modal */}
+      <ChatThemePickerModal
+        isOpen={showThemePicker}
+        currentThemeId={liveThemeId}
+        onApply={handleApplyChatTheme}
+        onClose={() => setShowThemePicker(false)}
       />
     </div>
   );

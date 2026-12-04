@@ -4,6 +4,7 @@ import { Conversation, Message, Profile } from '@/src/types';
 import { UserAvatar } from '../ui/UserAvatar';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { sendMessageToFirestoreFs } from '@/src/lib/firebase/services';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
 interface ForwardMessageModalProps {
@@ -51,9 +52,10 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
           receiverProfile: targetConv.other_member,
         });
       } else {
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
         const res = await fetch('/api/messages/send', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             message: {
               id: `fw-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,

@@ -73,6 +73,35 @@ export type TranslationKeys = {
   'action.clearChat'?: string;
   'action.selectAll'?: string;
   'action.deselectAll'?: string;
+  'action.mediaLinksDocs'?: string;
+  'action.muteNotifications'?: string;
+  'action.disappearingMessages'?: string;
+  'action.chatTheme'?: string;
+  'action.more'?: string;
+  'action.clearChatConfirm'?: string;
+  'action.apply'?: string;
+  'action.resetDefault'?: string;
+  'chat.searchPlaceholder'?: string;
+  'chat.searchResultsCount'?: string;
+  'chat.noSearchResults'?: string;
+  'chat.media'?: string;
+  'chat.links'?: string;
+  'chat.docs'?: string;
+  'chat.noMedia'?: string;
+  'chat.noLinks'?: string;
+  'chat.noDocs'?: string;
+  'chat.loadMore'?: string;
+  'chat.disappearingOff'?: string;
+  'chat.disappearing24h'?: string;
+  'chat.disappearing7d'?: string;
+  'chat.disappearing90d'?: string;
+  'chat.disappearingNote'?: string;
+  'chat.themeSolid'?: string;
+  'chat.themeGradient'?: string;
+  'chat.themePattern'?: string;
+  'chat.themePreviewSent'?: string;
+  'chat.themePreviewReceived'?: string;
+  'chat.blockConfirmDesc'?: string;
 
   // Screen Titles & Headers
   'title.messages': string;
@@ -276,6 +305,35 @@ export const EN_DICT: TranslationKeys = {
   'action.clearChat': 'Clear Chat',
   'action.selectAll': 'Select all',
   'action.deselectAll': 'Deselect all',
+  'action.mediaLinksDocs': 'Media, Links, Docs',
+  'action.muteNotifications': 'Mute Notifications',
+  'action.disappearingMessages': 'Disappearing Messages',
+  'action.chatTheme': 'Chat Theme',
+  'action.more': 'More',
+  'action.clearChatConfirm': 'Clear Chat',
+  'action.apply': 'Apply',
+  'action.resetDefault': 'Default',
+  'chat.searchPlaceholder': 'Search in conversation...',
+  'chat.searchResultsCount': '{current} of {total}',
+  'chat.noSearchResults': 'No results',
+  'chat.media': 'Media',
+  'chat.links': 'Links',
+  'chat.docs': 'Docs',
+  'chat.noMedia': 'No photos or videos shared yet',
+  'chat.noLinks': 'No links shared yet',
+  'chat.noDocs': 'No documents shared yet',
+  'chat.loadMore': 'Load more',
+  'chat.disappearingOff': 'Off',
+  'chat.disappearing24h': '24 hours',
+  'chat.disappearing7d': '7 days',
+  'chat.disappearing90d': '90 days',
+  'chat.disappearingNote': 'Applies to new messages sent in this chat.',
+  'chat.themeSolid': 'Solid',
+  'chat.themeGradient': 'Gradient',
+  'chat.themePattern': 'Pattern',
+  'chat.themePreviewSent': 'Looks awesome! Let’s use this theme.',
+  'chat.themePreviewReceived': 'Hey! How does this chat look?',
+  'chat.blockConfirmDesc': 'Block this user? They will not be able to message or call you.',
   'title.messages': 'Messages',
   'title.callsAndContacts': 'Calls & Contacts',
   'title.callHistory': 'Call History',

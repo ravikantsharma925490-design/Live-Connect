@@ -154,6 +154,20 @@ export interface Profile {
 }
 
 export type ConversationMuteDuration = '1h' | '8h' | '1w' | 'always' | 'off';
+export type DisappearingDurationSeconds = 0 | 86400 | 604800 | 7776000;
+export type ChatThemeId =
+  | 'default'
+  | 'ocean_blue'
+  | 'rose_pink'
+  | 'forest_green'
+  | 'sunset_orange'
+  | 'royal_purple'
+  | 'grad_sunset'
+  | 'grad_aurora'
+  | 'grad_cotton_candy'
+  | 'grad_midnight'
+  | 'pat_doodles'
+  | 'pat_stars_night';
 
 export interface Conversation {
   id: string;
@@ -162,6 +176,8 @@ export interface Conversation {
   avatar_url?: string | null;
   pinned_message_id?: string | null;
   pinned_message?: Message | null;
+  disappearing_seconds?: number;
+  theme_id?: ChatThemeId | string;
   created_at: string;
   updated_at: string;
   other_member?: Profile;
@@ -192,6 +208,8 @@ export interface Message {
   reactions?: Record<string, string[]>;
   mentions?: string[];
   is_pinned?: boolean;
+  media_type?: string | null;
+  expires_at?: string | null;
 }
 
 export interface MessageRead {

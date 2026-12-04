@@ -32,6 +32,7 @@ import { useLanguage } from '@/src/lib/LanguageContext';
 import { FAMILY_QUICK_REACTIONS } from '@/src/lib/family/constants';
 import { WorldLanguage } from '@/src/lib/worldData';
 import { getCachedTranslation, translateChatText } from '@/src/lib/messageTranslation';
+import { ChatThemeConfig } from '@/src/lib/chatThemes';
 
 // WhatsApp-style accurate SVG call icons
 const WhatsAppMissedVoiceIcon = ({ className }: { className?: string }) => (
@@ -247,10 +248,12 @@ const VoiceNotePlayer = ({
   audioSrc,
   durationSec,
   isMine,
+  chatTheme,
 }: {
   audioSrc: string;
   durationSec: number;
   isMine: boolean;
+  chatTheme?: ChatThemeConfig;
 }) => {
   const [playableSrc, setPlayableSrc] = useState<string>(audioSrc);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -467,13 +470,23 @@ const VoiceNotePlayer = ({
         onClick={togglePlay}
         disabled={isRecovering}
         title={isRecovering ? 'Decoding audio...' : hasError ? 'Retry voice message' : isPlaying ? 'Pause' : 'Play voice message'}
+        style={
+          isMine && chatTheme
+            ? {
+                backgroundColor: chatTheme.sentAudioBtnBg,
+                color: chatTheme.sentAudioBtnText,
+              }
+            : undefined
+        }
         className={cn(
           'w-9 h-9 rounded-full flex items-center justify-center shadow-xs transition-transform active:scale-95 cursor-pointer shrink-0',
-          isMine
+          isMine && !chatTheme
             ? 'bg-white text-blue-600 hover:bg-blue-50'
-            : hasError
+            : !isMine && hasError
             ? 'bg-amber-600 text-white hover:bg-amber-700'
-            : 'bg-blue-600 text-white hover:bg-blue-700',
+            : !isMine
+            ? 'bg-blue-600 text-white hover:bg-blue-700'
+            : 'hover:opacity-90',
           isRecovering && 'opacity-80 cursor-wait'
         )}
       >
@@ -501,10 +514,21 @@ const VoiceNotePlayer = ({
             return (
               <div
                 key={i}
-                style={{ height: `${h}%` }}
+                style={{
+                  height: `${h}%`,
+                  ...(isMine && chatTheme
+                    ? {
+                        backgroundColor: isFilled
+                          ? chatTheme.sentAudioTrackFilled
+                          : chatTheme.sentAudioTrackEmpty,
+                      }
+                    : {}),
+                }}
                 className={cn(
                   'w-1 rounded-full transition-colors group-hover/seek:opacity-90',
-                  isMine
+                  isMine && chatTheme
+                    ? ''
+                    : isMine
                     ? isFilled
                       ? 'bg-white'
                       : 'bg-blue-400/60'
@@ -518,7 +542,10 @@ const VoiceNotePlayer = ({
         </div>
 
         <div className="flex items-center justify-between text-[11px] font-mono leading-none">
-          <span className={isMine ? 'text-blue-100' : 'text-neutral-500 dark:text-neutral-400'}>
+          <span
+            style={isMine && chatTheme ? { color: chatTheme.sentSubtextColor } : undefined}
+            className={!isMine ? 'text-neutral-500 dark:text-neutral-400' : !chatTheme ? 'text-blue-100' : undefined}
+          >
             {formatAudioTime(isPlaying ? currentTime : totalDuration)}
           </span>
 
@@ -528,7 +555,9 @@ const VoiceNotePlayer = ({
             className={cn(
               'text-[10px] px-1 py-0.5 rounded-md font-bold cursor-pointer transition-colors',
               isMine
-                ? 'bg-white/20 text-white hover:bg-white/30'
+                ? chatTheme?.sentTextColor === '#1F2937'
+                  ? 'bg-black/10 text-neutral-900 hover:bg-black/20'
+                  : 'bg-white/20 text-white hover:bg-white/30'
                 : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-300'
             )}
           >
@@ -575,6 +604,8 @@ interface MessageBubbleProps {
   isDeletedTombstone?: boolean;
   seenCount?: number;
   onShowSeenDetails?: (messageId: string) => void;
+  chatTheme?: ChatThemeConfig;
+  highlightQuery?: string;
 }
 
 const SWIPE_REPLY_THRESHOLD = 52;
@@ -584,6 +615,28 @@ const HOLD_DURATION_MS = 1000;
 const isInteractiveTarget = (target: EventTarget | null): boolean => {
   if (!target || !(target instanceof Element)) return false;
   return Boolean(target.closest('button, a, video, audio, input, textarea'));
+};
+
+const renderHighlightedText = (text: string, query?: string): React.ReactNode => {
+  const q = (query || '').trim();
+  if (!q || !text) return text;
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!escaped) return text;
+  const regex = new RegExp(`(${escaped})`, 'gi');
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark
+        key={idx}
+        className="bg-amber-300 text-neutral-950 rounded-xs px-0.5 font-semibold"
+      >
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
 };
 
 const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
@@ -614,7 +667,14 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
   isDeletedTombstone = false,
   seenCount = 0,
   onShowSeenDetails,
+  chatTheme,
+  highlightQuery,
 }) => {
+  const effectiveIsSystemMessage = isSystemMessage || message.media_type === 'system';
+  const activeSentTheme = isMine && chatTheme && chatTheme.id !== 'default' ? chatTheme : undefined;
+  const isLightSentBubble = Boolean(
+    activeSentTheme && activeSentTheme.sentTextColor.toUpperCase() === '#1F2937'
+  );
   const { t, currentLanguage } = useLanguage();
   const resolvedTargetLang = defaultTargetLang || currentLanguage;
   const [shouldAnimateOnMount] = useState(
@@ -1305,13 +1365,16 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
   const renderTranslationBlock = (onColoredBubble: boolean) => {
     if (!showTranslation && !isTranslating && !translateError) return null;
     const activeLang = translation?.lang || resolvedTargetLang;
+    const onLightColored = onColoredBubble && isLightSentBubble;
 
     return (
       <div
         onClick={(e) => e.stopPropagation()}
         className={cn(
           'mt-2 pt-2 border-t space-y-1 text-xs',
-          onColoredBubble
+          onLightColored
+            ? 'border-black/15 text-neutral-900'
+            : onColoredBubble
             ? 'border-white/25 text-white'
             : 'border-neutral-200 dark:border-neutral-700/80 text-neutral-800 dark:text-neutral-100'
         )}
@@ -1332,7 +1395,9 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
             className={cn(
               'inline-flex items-center gap-1 font-semibold px-1.5 py-0.5 rounded-md transition-colors',
               onOpenTranslatePicker && 'cursor-pointer',
-              onColoredBubble
+              onLightColored
+                ? 'bg-black/10 hover:bg-black/15 text-neutral-900'
+                : onColoredBubble
                 ? 'bg-white/15 hover:bg-white/25 text-blue-50'
                 : 'bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-600 dark:text-blue-400'
             )}
@@ -1351,14 +1416,16 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 onClick={handleCopyTranslation}
                 className={cn(
                   'p-1 rounded-md transition-colors cursor-pointer',
-                  onColoredBubble
+                  onLightColored
+                    ? 'hover:bg-black/10 text-neutral-700'
+                    : onColoredBubble
                     ? 'hover:bg-white/20 text-blue-100'
                     : 'hover:bg-neutral-200/70 dark:hover:bg-neutral-700 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200'
                 )}
                 title="Copy translation"
               >
                 {copiedTranslation ? (
-                  <Check className="w-3 h-3 text-emerald-400" />
+                  <Check className="w-3 h-3 text-emerald-500" />
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
@@ -1375,7 +1442,9 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               }}
               className={cn(
                 'p-1 rounded-md transition-colors cursor-pointer',
-                onColoredBubble
+                onLightColored
+                  ? 'hover:bg-black/10 text-neutral-700'
+                  : onColoredBubble
                   ? 'hover:bg-white/20 text-blue-100'
                   : 'hover:bg-neutral-200/70 dark:hover:bg-neutral-700 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200'
               )}
@@ -1390,7 +1459,11 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           <div
             className={cn(
               'flex items-center gap-1.5 text-xs py-0.5',
-              onColoredBubble ? 'text-blue-100' : 'text-neutral-500 dark:text-neutral-400'
+              onLightColored
+                ? 'text-neutral-700'
+                : onColoredBubble
+                ? 'text-blue-100'
+                : 'text-neutral-500 dark:text-neutral-400'
             )}
           >
             <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -1398,7 +1471,15 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           </div>
         ) : translateError ? (
           <div className="flex items-center justify-between gap-2 text-[11px] py-0.5">
-            <span className={onColoredBubble ? 'text-amber-200' : 'text-rose-600 dark:text-rose-400'}>
+            <span
+              className={
+                onLightColored
+                  ? 'text-rose-700'
+                  : onColoredBubble
+                  ? 'text-amber-200'
+                  : 'text-rose-600 dark:text-rose-400'
+              }
+            >
               {translateError}
             </span>
             <button
@@ -1409,7 +1490,11 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               }}
               className={cn(
                 'font-bold underline shrink-0 cursor-pointer',
-                onColoredBubble ? 'text-white' : 'text-blue-600 dark:text-blue-400'
+                onLightColored
+                  ? 'text-neutral-900'
+                  : onColoredBubble
+                  ? 'text-white'
+                  : 'text-blue-600 dark:text-blue-400'
               )}
             >
               Retry
@@ -1506,9 +1591,15 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     return (
       <span className="inline-flex items-center ml-0.5">
         {message.is_read ? (
-          <CheckCheck className="w-4 h-4 text-green-300" strokeWidth={2.5} />
+          <CheckCheck
+            className={cn('w-4 h-4', isLightSentBubble ? 'text-emerald-700' : 'text-green-300')}
+            strokeWidth={2.5}
+          />
         ) : (
-          <Check className="w-3.5 h-3.5 text-blue-200/70" strokeWidth={2} />
+          <Check
+            className={cn('w-3.5 h-3.5', isLightSentBubble ? 'text-neutral-700/70' : 'text-blue-200/70')}
+            strokeWidth={2}
+          />
         )}
       </span>
     );
@@ -1578,10 +1669,10 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     );
   };
 
-  if (isSystemMessage) {
+  if (effectiveIsSystemMessage) {
     return (
       <div id={`msg-${message.id}`} className="flex justify-center my-2.5 px-4">
-        <span className="px-3 py-1 rounded-full bg-neutral-200/80 dark:bg-neutral-800/90 text-neutral-600 dark:text-neutral-300 text-[11.5px] font-medium text-center">
+        <span className="px-3.5 py-1 rounded-full bg-neutral-200/85 dark:bg-neutral-800/90 text-neutral-700 dark:text-neutral-200 text-[11.5px] font-medium text-center border border-black/5 dark:border-white/10 shadow-2xs">
           {message.content}
         </span>
       </div>
@@ -1720,10 +1811,21 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           ) : isImage ? (
             /* Render Photo / Image Attachment */
             <div
+              style={
+                activeSentTheme
+                  ? {
+                      background: activeSentTheme.sentBubbleBackground,
+                      color: activeSentTheme.sentTextColor,
+                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                    }
+                  : undefined
+              }
               className={cn(
                 'rounded-2xl shadow-xs overflow-hidden w-[280px] sm:w-[320px] border transition-all select-none',
                 isMine
-                  ? 'bg-blue-600 text-white rounded-br-xs border-blue-500'
+                  ? activeSentTheme
+                    ? 'rounded-br-xs'
+                    : 'bg-blue-600 text-white rounded-br-xs border-blue-500'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
               )}
             >
@@ -1749,14 +1851,17 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               <div className="p-2.5 space-y-1">
                 {imageCaption && (
                   <>
-                    <p className="text-sm whitespace-pre-wrap leading-relaxed">{imageCaption}</p>
+                    <p className="text-sm whitespace-pre-wrap leading-relaxed">
+                      {renderHighlightedText(imageCaption, highlightQuery)}
+                    </p>
                     {renderTranslationBlock(isMine)}
                   </>
                 )}
                 <div
+                  style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
                   className={cn(
                     'flex items-center justify-end gap-1 text-[10px] select-none',
-                    isMine ? 'text-blue-100/90' : 'text-neutral-400'
+                    isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
                   )}
                 >
                   {renderPinnedPill(isMine)}
@@ -1764,9 +1869,15 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                   {isMine && (
                     <span className="inline-flex items-center ml-0.5">
                       {message.is_read ? (
-                        <CheckCheck className="w-4 h-4 text-green-300" strokeWidth={2.5} />
+                        <CheckCheck
+                          className={cn('w-4 h-4', isLightSentBubble ? 'text-emerald-700' : 'text-green-300')}
+                          strokeWidth={2.5}
+                        />
                       ) : (
-                        <Check className="w-3.5 h-3.5 text-blue-200/70" strokeWidth={2} />
+                        <Check
+                          className={cn('w-3.5 h-3.5', isLightSentBubble ? 'text-neutral-700/70' : 'text-blue-200/70')}
+                          strokeWidth={2}
+                        />
                       )}
                     </span>
                   )}
@@ -1776,10 +1887,21 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           ) : isVideo ? (
             /* Render Video Attachment */
             <div
+              style={
+                activeSentTheme
+                  ? {
+                      background: activeSentTheme.sentBubbleBackground,
+                      color: activeSentTheme.sentTextColor,
+                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                    }
+                  : undefined
+              }
               className={cn(
                 'rounded-2xl shadow-xs overflow-hidden w-[280px] sm:w-[340px] border transition-all select-none',
                 isMine
-                  ? 'bg-blue-600 text-white rounded-br-xs border-blue-500'
+                  ? activeSentTheme
+                    ? 'rounded-br-xs'
+                    : 'bg-blue-600 text-white rounded-br-xs border-blue-500'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
               )}
             >
@@ -1797,14 +1919,17 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               <div className="p-2.5 space-y-1">
                 {videoCaption && (
                   <>
-                    <p className="text-sm whitespace-pre-wrap leading-relaxed">{videoCaption}</p>
+                    <p className="text-sm whitespace-pre-wrap leading-relaxed">
+                      {renderHighlightedText(videoCaption, highlightQuery)}
+                    </p>
                     {renderTranslationBlock(isMine)}
                   </>
                 )}
                 <div
+                  style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
                   className={cn(
                     'flex items-center justify-end gap-1 text-[10px] select-none',
-                    isMine ? 'text-blue-100/90' : 'text-neutral-400'
+                    isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
                   )}
                 >
                   {renderPinnedPill(isMine)}
@@ -1812,9 +1937,15 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                   {isMine && (
                     <span className="inline-flex items-center ml-0.5">
                       {message.is_read ? (
-                        <CheckCheck className="w-4 h-4 text-green-300" strokeWidth={2.5} />
+                        <CheckCheck
+                          className={cn('w-4 h-4', isLightSentBubble ? 'text-emerald-700' : 'text-green-300')}
+                          strokeWidth={2.5}
+                        />
                       ) : (
-                        <Check className="w-3.5 h-3.5 text-blue-200/70" strokeWidth={2} />
+                        <Check
+                          className={cn('w-3.5 h-3.5', isLightSentBubble ? 'text-neutral-700/70' : 'text-blue-200/70')}
+                          strokeWidth={2}
+                        />
                       )}
                     </span>
                   )}
@@ -1824,10 +1955,22 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           ) : isVoice ? (
             /* Render Voice Note Player */
             <div
+              style={
+                activeSentTheme
+                  ? {
+                      background: activeSentTheme.sentBubbleBackground,
+                      color: activeSentTheme.sentTextColor,
+                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                    }
+                  : undefined
+              }
               className={cn(
                 'px-3.5 py-2.5 rounded-2xl shadow-xs relative text-sm select-none transition-all',
+                activeSentTheme && 'border',
                 isMine
-                  ? 'bg-blue-600 text-white rounded-br-xs'
+                  ? activeSentTheme
+                    ? 'rounded-br-xs'
+                    : 'bg-blue-600 text-white rounded-br-xs'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
               )}
             >
@@ -1835,11 +1978,13 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 audioSrc={voiceAudioSrc}
                 durationSec={voiceDuration}
                 isMine={isMine}
+                chatTheme={activeSentTheme}
               />
               <div
+                style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
                 className={cn(
                   'flex items-center justify-end gap-1 mt-1 text-[10px] select-none',
-                  isMine ? 'text-blue-100/90' : 'text-neutral-400'
+                  isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
                 )}
               >
                 {renderPinnedPill(isMine)}
@@ -1848,9 +1993,15 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 {isMine && (
                   <span className="inline-flex items-center ml-0.5">
                     {message.is_read ? (
-                      <CheckCheck className="w-4 h-4 text-green-300" strokeWidth={2.5} />
+                      <CheckCheck
+                        className={cn('w-4 h-4', isLightSentBubble ? 'text-emerald-700' : 'text-green-300')}
+                        strokeWidth={2.5}
+                      />
                     ) : (
-                      <Check className="w-3.5 h-3.5 text-blue-200/70" strokeWidth={2} />
+                      <Check
+                        className={cn('w-3.5 h-3.5', isLightSentBubble ? 'text-neutral-700/70' : 'text-blue-200/70')}
+                        strokeWidth={2}
+                      />
                     )}
                   </span>
                 )}
@@ -1859,10 +2010,22 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           ) : (
             /* Render Standard Text Message */
             <div
+              style={
+                activeSentTheme
+                  ? {
+                      background: activeSentTheme.sentBubbleBackground,
+                      color: activeSentTheme.sentTextColor,
+                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                    }
+                  : undefined
+              }
               className={cn(
                 'px-4 py-2.5 rounded-2xl shadow-xs relative text-sm leading-relaxed break-words select-none [-webkit-touch-callout:none] transition-all',
+                activeSentTheme && 'border',
                 isMine
-                  ? 'bg-blue-600 text-white rounded-br-xs'
+                  ? activeSentTheme
+                    ? 'rounded-br-xs'
+                    : 'bg-blue-600 text-white rounded-br-xs'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
               )}
             >
@@ -1880,15 +2043,26 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                       }, 2000);
                     }
                   }}
+                  style={
+                    activeSentTheme
+                      ? {
+                          backgroundColor: activeSentTheme.sentQuoteBg,
+                          borderLeftColor: activeSentTheme.sentQuoteBorder,
+                          color: activeSentTheme.sentTextColor,
+                        }
+                      : undefined
+                  }
                   className={cn(
                     'mb-2 p-2 rounded-xl border-l-3 text-xs cursor-pointer select-none transition-all hover:opacity-90',
-                    isMine
+                    isMine && !activeSentTheme
                       ? 'bg-black/15 dark:bg-white/10 border-blue-200 text-white'
-                      : 'bg-neutral-100 dark:bg-neutral-700/80 border-blue-500 text-neutral-800 dark:text-neutral-200'
+                      : !isMine
+                      ? 'bg-neutral-100 dark:bg-neutral-700/80 border-blue-500 text-neutral-800 dark:text-neutral-200'
+                      : ''
                   )}
                 >
                   <div className="font-bold text-[11px] flex items-center gap-1 opacity-90">
-                    <Reply className="w-3 h-3 text-blue-400" />
+                    <Reply className={cn('w-3 h-3', isLightSentBubble ? 'text-rose-600' : 'text-blue-400')} />
                     <span>{replySender}</span>
                   </div>
                   {replySnippet && (
@@ -1899,13 +2073,14 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 </div>
               )}
 
-              <p className="whitespace-pre-wrap">{textBody}</p>
+              <p className="whitespace-pre-wrap">{renderHighlightedText(textBody, highlightQuery)}</p>
               {renderTranslationBlock(isMine)}
 
               <div
+                style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
                 className={cn(
                   'flex items-center justify-end gap-1 mt-1 text-[10px] select-none',
-                  isMine ? 'text-blue-100/90' : 'text-neutral-400'
+                  isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
                 )}
               >
                 {renderPinnedPill(isMine)}

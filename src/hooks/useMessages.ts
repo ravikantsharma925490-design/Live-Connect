@@ -27,9 +27,11 @@ import {
   deleteMessageForAllFs,
   clearUserInboxMessagesFs,
   markMessagesAsReadFs,
+  deleteExpiredInboxMessagesFs,
 } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { validateTextAgainstBannedWords, reportTelemetry } from '@/src/lib/bannedWordsCheck';
+import { isMessageExpired } from '@/src/lib/messageContentUtils';
 
 export type ClientMessage = Message & {
   client_id?: string;
@@ -99,8 +101,10 @@ function cleanAndDeduplicateMessages(msgs: ClientMessage[], convId: string | nul
     (a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime()
   );
 
+  const nowMs = Date.now();
   for (const m of sorted) {
     if (!m || !m.id || deleted.has(m.id)) continue;
+    if (!isMessagePending(m) && isMessageExpired(m, nowMs)) continue;
 
     let existingIdx = deduplicated.findIndex((prev) => prev.id === m.id);
 
@@ -344,7 +348,7 @@ export function useMessages(
       const candidateIds = getCandidateConvIdsRef.current();
       const clearedMs = getEffectiveClearedAtMs(conversationId, conversationObjRef.current?.cleared_at, candidateIds);
       const cached = loadCombinedLocalMessages(candidateIds).filter(
-        (m) => !clearedMs || new Date(m.created_at || 0).getTime() > clearedMs
+        (m) => (!clearedMs || new Date(m.created_at || 0).getTime() > clearedMs) && !isMessageExpired(m)
       );
       knownMsgIdsRef.current = new Set(cached.map((m) => m.id));
       setMessages(cached);
@@ -370,9 +374,11 @@ export function useMessages(
 
         const candidateIds = getCandidateConvIdsRef.current();
         const clearedMs = getEffectiveClearedAtMs(conversationId, conversationObjRef.current?.cleared_at, candidateIds);
-        const filteredNext = clearedMs
-          ? next.filter((m) => m.is_pending || new Date(m.created_at || 0).getTime() > clearedMs)
-          : next;
+        const filteredNext = next.filter(
+          (m) =>
+            m.is_pending ||
+            ((!clearedMs || new Date(m.created_at || 0).getTime() > clearedMs) && !isMessageExpired(m))
+        );
         const cleanNext = cleanAndDeduplicateMessages(filteredNext, conversationId);
 
         if (prev.length === cleanNext.length) {
@@ -451,7 +457,12 @@ export function useMessages(
       const res = await fetch('/api/messages/list', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ conversationId, candidateIds, userId: currentUserId }),
+        body: JSON.stringify({
+          conversationId,
+          candidateIds,
+          userId: currentUserId,
+          otherUserId: conversationObjRef.current?.other_member?.id,
+        }),
       });
 
       const json = res.ok ? await res.json() : null;
@@ -460,7 +471,7 @@ export function useMessages(
       }
 
       const rawMessages: any[] = Array.isArray(json?.messages)
-        ? json.messages.filter((m: any) => m?.id && !deletedSet.has(m.id))
+        ? json.messages.filter((m: any) => m?.id && !deletedSet.has(m.id) && !isMessageExpired(m))
         : [];
 
       const formattedRemoteMessages: ClientMessage[] = rawMessages.map((m: any) => ({
@@ -565,7 +576,11 @@ export function useMessages(
       await fetch('/api/messages/mark-read', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ conversationId, userId: currentUserId }),
+        body: JSON.stringify({
+          conversationId,
+          userId: currentUserId,
+          otherUserId: conversationObjRef.current?.other_member?.id,
+        }),
       });
 
       msgBusRef.current?.postMessage({
@@ -594,11 +609,20 @@ export function useMessages(
       return;
     }
 
-    fetch('/api/messages/typing', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversationId, userId: currentUserId }),
-    }).catch(() => {});
+    void (async () => {
+      try {
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
+        await fetch('/api/messages/typing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            conversationId,
+            userId: currentUserId,
+            otherUserId: conversationObjRef.current?.other_member?.id,
+          }),
+        });
+      } catch {}
+    })();
 
     msgBusRef.current?.postMessage({
       type: 'typing',
@@ -662,10 +686,16 @@ export function useMessages(
           const candidateIds = getCandidateConvIdsRef.current();
           const clearedMs = getEffectiveClearedAtMs(conversationId, conversationObjRef.current?.cleared_at, candidateIds);
           const remoteList: ClientMessage[] = [];
+          const expiredIdsToDelete: string[] = [];
+          const snapNowMs = Date.now();
           snap.forEach((docSnap) => {
             if (deletedSet.has(docSnap.id)) return;
             const rawData = docSnap.data();
             const mapped = inboxMessageDocToMessage(rawData);
+            if (isMessageExpired(mapped, snapNowMs)) {
+              expiredIdsToDelete.push(mapped.id);
+              return;
+            }
             const existing = prevById.get(mapped.id) || prevByClientId.get(mapped.id);
 
             // Prevent shifting timestamps on local pending writes before serverTimestamp resolves
@@ -686,7 +716,7 @@ export function useMessages(
             const isBrandNew = wasInitialized && !knownMsgIdsRef.current.has(mapped.id);
             knownMsgIdsRef.current.add(mapped.id);
 
-            if (isBrandNew && mapped.sender_id !== currentUserId) {
+            if (isBrandNew && mapped.sender_id !== currentUserId && mapped.media_type !== 'system') {
               receivedNewPeerMessage = true;
             }
 
@@ -707,6 +737,10 @@ export function useMessages(
               is_read: Boolean(mapped.is_read),
             });
           });
+
+          if (expiredIdsToDelete.length > 0) {
+            void deleteExpiredInboxMessagesFs(conversationId, currentUserId, expiredIdsToDelete);
+          }
 
           if (newlyReadOwnMsgIds.length > 0 && typeof window !== 'undefined') {
             window.dispatchEvent(
@@ -908,20 +942,29 @@ export function useMessages(
 
     const pollInterval = setInterval(() => {
       const currentCandidateIds = getCandidateConvIds();
-      fetch('/api/messages/list', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversationId, candidateIds: currentCandidateIds, userId: currentUserId }),
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((json) => {
+      void (async () => {
+        try {
+          const authHeaders = await getAuthHeaders().catch(() => ({}));
+          const res = await fetch('/api/messages/list', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({
+              conversationId,
+              candidateIds: currentCandidateIds,
+              userId: currentUserId,
+              otherUserId: conversationObjRef.current?.other_member?.id,
+            }),
+          });
+          const json = res.ok ? await res.json() : null;
           if (json?.typingUserIds) {
             applyServerTyping(json.typingUserIds);
           }
 
           if (json?.messages && Array.isArray(json.messages)) {
             const deletedSet = loadDeletedMsgIds(conversationId);
-            const activeServerMsgs: Message[] = json.messages.filter((m: Message) => !deletedSet.has(m.id));
+            const activeServerMsgs: Message[] = json.messages.filter(
+              (m: Message) => !deletedSet.has(m.id) && !isMessageExpired(m)
+            );
             const serverIds = new Set(activeServerMsgs.map((m) => m.id));
             let receivedNewPeerMessage = false;
 
@@ -1011,8 +1054,8 @@ export function useMessages(
               clearTyping();
             }
           }
-        })
-        .catch(() => {});
+        } catch {}
+      })();
     }, 1200);
 
     return () => {
@@ -1341,10 +1384,15 @@ export function useMessages(
           messageId,
         });
 
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
         await fetch('/api/messages/delete', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ conversationId, messageId }),
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            conversationId,
+            messageId,
+            otherUserId: conversationObjRef.current?.other_member?.id,
+          }),
         }).catch(() => {});
 
         return true;
@@ -1405,6 +1453,102 @@ export function useMessages(
     }
   }, [conversationId, currentUserId, updateMessagesState]);
 
+  // Real-time client pruning when a disappearing message reaches its expires_at timestamp
+  useEffect(() => {
+    if (!conversationId || messages.length === 0) return;
+    const nowMs = Date.now();
+    let earliestExpMs = Infinity;
+    const alreadyExpiredIds: string[] = [];
+
+    for (const m of messages) {
+      if (!m.expires_at || m.is_pending) continue;
+      const expMs = new Date(m.expires_at).getTime();
+      if (!Number.isFinite(expMs)) continue;
+      if (expMs <= nowMs) {
+        alreadyExpiredIds.push(m.id);
+      } else if (expMs < earliestExpMs) {
+        earliestExpMs = expMs;
+      }
+    }
+
+    if (alreadyExpiredIds.length > 0) {
+      updateMessagesState((prev) => prev.filter((m) => !isMessageExpired(m)));
+      if (isFirebaseSessionActive(currentUserId) && currentUserId) {
+        void deleteExpiredInboxMessagesFs(conversationId, currentUserId, alreadyExpiredIds);
+      }
+      return;
+    }
+
+    if (!Number.isFinite(earliestExpMs)) return;
+    const delayMs = Math.min(Math.max(250, earliestExpMs - nowMs + 60), 2147483000);
+    const timer = setTimeout(() => {
+      const expiredNow = messagesRef.current.filter((m) => isMessageExpired(m)).map((m) => m.id);
+      updateMessagesState((prev) => prev.filter((m) => !isMessageExpired(m)));
+      if (expiredNow.length > 0 && isFirebaseSessionActive(currentUserId) && currentUserId) {
+        void deleteExpiredInboxMessagesFs(conversationId, currentUserId, expiredNow);
+      }
+    }, delayMs);
+
+    return () => clearTimeout(timer);
+  }, [conversationId, currentUserId, messages, updateMessagesState]);
+
+  // Load surrounding messages for jumping to an older matched message in Search
+  const loadMessagesAround = useCallback(
+    async (targetMessageId: string): Promise<boolean> => {
+      if (!conversationId || !targetMessageId) return false;
+      if (messagesRef.current.some((m) => m.id === targetMessageId)) {
+        return true;
+      }
+      if (isFirebaseSessionActive(currentUserId)) {
+        return messagesRef.current.some((m) => m.id === targetMessageId);
+      }
+      try {
+        const candidateIds = getCandidateConvIds();
+        const authHeaders = await getAuthHeaders();
+        const res = await fetch('/api/messages/list', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            conversationId,
+            candidateIds,
+            userId: currentUserId,
+            otherUserId: conversationObjRef.current?.other_member?.id,
+            aroundMessageId: targetMessageId,
+            limit: 160,
+          }),
+        });
+        if (!res.ok) return false;
+        const json = await res.json().catch(() => null);
+        const surrounding: Message[] = Array.isArray(json?.messages) ? json.messages : [];
+        if (surrounding.length === 0) return false;
+
+        updateMessagesState((prev) => {
+          const map = new Map<string, ClientMessage>();
+          prev.forEach((m) => map.set(m.id, m));
+          surrounding.forEach((srv) => {
+            if (isMessageExpired(srv)) return;
+            knownMsgIdsRef.current.add(srv.id);
+            if (!map.has(srv.id)) {
+              map.set(srv.id, {
+                ...srv,
+                client_id: srv.id,
+                is_pending: false,
+                should_animate: false,
+              });
+            }
+          });
+          return Array.from(map.values()).sort(
+            (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+          );
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [conversationId, currentUserId, getCandidateConvIds, updateMessagesState]
+  );
+
   return {
     messages,
     loading,
@@ -1415,6 +1559,7 @@ export function useMessages(
     deleteMessage,
     clearAllMessages,
     fetchMessages,
+    loadMessagesAround,
     scrollToBottom,
     markMessagesAsRead,
     typingUserId,
