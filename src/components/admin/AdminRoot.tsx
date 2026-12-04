@@ -42,6 +42,7 @@ import { AdminGovernanceView } from './AdminGovernanceView';
 import { AdminOfficialChatView } from './AdminOfficialChatView';
 import { AdminVerificationRequestsView } from './AdminVerificationRequestsView';
 import { cn } from '@/src/lib/utils';
+import { applyAppTheme, isDarkThemeEnabled } from '@/src/lib/theme';
 
 type AdminTab =
   | 'dashboard'
@@ -80,20 +81,10 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export const AdminRoot: React.FC = () => {
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    const saved = localStorage.getItem('theme');
-    return saved ? saved === 'dark' : document.documentElement.classList.contains('dark');
-  });
+  const [darkMode, setDarkMode] = useState<boolean>(() => isDarkThemeEnabled());
 
   useEffect(() => {
-    if (darkMode) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
+    applyAppTheme(darkMode, true);
   }, [darkMode]);
 
   const [fbUser, setFbUser] = useState<FirebaseUser | null | undefined>(undefined);

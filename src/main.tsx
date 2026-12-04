@@ -2,6 +2,7 @@ import React, { StrictMode, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import { LanguageProvider } from './lib/LanguageContext.tsx';
+import { initAppTheme } from './lib/theme.ts';
 import './index.css';
 
 interface ErrorBoundaryProps {
@@ -64,6 +65,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('resize', setAppVh);
   window.addEventListener('orientationchange', setAppVh);
   setAppVh();
+  initAppTheme();
 }
 
 createRoot(document.getElementById('root')!).render(

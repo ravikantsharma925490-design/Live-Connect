@@ -52,6 +52,7 @@ import { sendMessageToFirestoreFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { isFamilyMembershipMuted } from '@/src/lib/family/constants';
 import { isConversationMuted } from '@/src/lib/conversationState';
+import { initAppTheme, applyAppTheme } from '@/src/lib/theme';
 import { Profile, Message, UserReportSource } from '@/src/types';
 
 // Ensures the cinematic launch animation plays strictly once on cold app launch
@@ -120,6 +121,17 @@ function LiveConnectApp() {
       window.removeEventListener('focus', onFocus);
     };
   }, [refreshAppConfig]);
+
+  useEffect(() => {
+    initAppTheme();
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'theme') {
+        applyAppTheme(e.newValue === 'dark', false);
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   const { isUserOnline, getUserLastSeen } = usePresence(readyUserId);
 

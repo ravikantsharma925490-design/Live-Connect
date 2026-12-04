@@ -36,6 +36,12 @@ import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
 import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
 import { VerificationRequestStatus } from '@/src/types';
+import {
+  applyAppTheme,
+  initAppTheme,
+  isDarkThemeEnabled,
+  THEME_CHANGE_EVENT,
+} from '@/src/lib/theme';
 
 interface ProfileTabProps {
   currentUser: Profile | null;
@@ -88,7 +94,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
-  const [isDarkMode, setIsDarkMode] = useState<boolean>(true);
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => isDarkThemeEnabled());
   const [verifStatus, setVerifStatus] = useState<VerificationRequestStatus | null>(null);
   const [savingPrivacyKey, setSavingPrivacyKey] = useState<'private' | 'location' | null>(null);
   const [privacyError, setPrivacyError] = useState<string | null>(null);
@@ -122,8 +128,26 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   });
 
   useEffect(() => {
-    const isDark = document.documentElement.classList.contains('dark');
-    setIsDarkMode(isDark);
+    setIsDarkMode(initAppTheme());
+    const handleThemeEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ isDark?: boolean }>).detail;
+      if (typeof detail?.isDark === 'boolean') {
+        setIsDarkMode(detail.isDark);
+      } else {
+        setIsDarkMode(isDarkThemeEnabled());
+      }
+    };
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'theme') {
+        setIsDarkMode(e.newValue === 'dark');
+      }
+    };
+    window.addEventListener(THEME_CHANGE_EVENT, handleThemeEvent);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(THEME_CHANGE_EVENT, handleThemeEvent);
+      window.removeEventListener('storage', handleStorage);
+    };
   }, []);
 
   useEffect(() => {
@@ -175,20 +199,12 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 
   // Theme Toggle
   const setThemeExplicit = (dark: boolean) => {
-    const root = document.documentElement;
-    if (dark) {
-      root.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-      setIsDarkMode(true);
-    } else {
-      root.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-      setIsDarkMode(false);
-    }
+    applyAppTheme(dark, true);
+    setIsDarkMode(dark);
   };
 
   const toggleTheme = () => {
-    setThemeExplicit(!document.documentElement.classList.contains('dark'));
+    setThemeExplicit(!isDarkThemeEnabled());
   };
 
   const handleTogglePrivateAccount = async () => {

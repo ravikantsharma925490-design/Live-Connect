@@ -16,6 +16,7 @@ import { AppealRecord } from '@/src/types';
 import { AppealFlowModal } from '@/src/components/moderation/AppealFlowModal';
 import { cn } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { applyAppTheme, isDarkThemeEnabled } from '@/src/lib/theme';
 
 export interface BannedScreenProps {
   bannedUntil?: string | null;
@@ -58,12 +59,7 @@ export function BannedScreen({
   const [latestAppeal, setLatestAppeal] = useState<AppealRecord | null>(null);
   const [downloadingData, setDownloadingData] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [isDark, setIsDark] = useState<boolean>(() => {
-    if (typeof document !== 'undefined') {
-      return document.documentElement.classList.contains('dark');
-    }
-    return false;
-  });
+  const [isDark, setIsDark] = useState<boolean>(() => isDarkThemeEnabled());
 
   const isPermanent = status === 'disabled';
 
@@ -102,16 +98,9 @@ export function BannedScreen({
   }, [fetchLatestAppeal]);
 
   const toggleTheme = () => {
-    const root = document.documentElement;
-    if (root.classList.contains('dark')) {
-      root.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-      setIsDark(false);
-    } else {
-      root.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-      setIsDark(true);
-    }
+    const nextDark = !isDarkThemeEnabled();
+    applyAppTheme(nextDark, true);
+    setIsDark(nextDark);
   };
 
   const handleDownloadData = async () => {
