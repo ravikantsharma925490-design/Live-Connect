@@ -610,7 +610,7 @@ interface MessageBubbleProps {
 
 const SWIPE_REPLY_THRESHOLD = 52;
 const SWIPE_MAX_OFFSET = 78;
-const HOLD_DURATION_MS = 1000;
+const HOLD_DURATION_MS = 650;
 
 const isInteractiveTarget = (target: EventTarget | null): boolean => {
   if (!target || !(target instanceof Element)) return false;
@@ -703,7 +703,13 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const swipeOffsetRef = useRef(0);
   const suppressNextClickRef = useRef(false);
-  const mouseStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const mouseGestureRef = useRef<{
+    startX: number;
+    startY: number;
+    mode: 'pending' | 'swipe' | 'cancelled';
+    thresholdHit: boolean;
+  } | null>(null);
+  const mouseWindowCleanupRef = useRef<(() => void) | null>(null);
   const touchGestureRef = useRef<{
     startX: number;
     startY: number;
@@ -794,6 +800,8 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
   useEffect(() => {
     return () => {
       clearHoldTimer();
+      mouseWindowCleanupRef.current?.();
+      mouseWindowCleanupRef.current = null;
     };
   }, [clearHoldTimer]);
 
@@ -840,32 +848,32 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     }
 
     if (gesture.mode === 'pending') {
-      if (onReplyMessage && dx > 10 && absDx > absDy * 1.2) {
+      if (onReplyMessage && absDx > 10 && absDx > absDy * 1.2) {
         gesture.mode = 'swipe';
         setIsSwiping(true);
-      } else if (absDy > 10 || dx < -10) {
+      } else if (absDy > 10) {
         gesture.mode = 'scroll';
       }
     }
 
     if (gesture.mode === 'swipe') {
-      const clamped =
-        dx <= 0
-          ? 0
-          : dx <= SWIPE_REPLY_THRESHOLD
-          ? dx
-          : Math.min(SWIPE_MAX_OFFSET, SWIPE_REPLY_THRESHOLD + (dx - SWIPE_REPLY_THRESHOLD) * 0.45);
-      swipeOffsetRef.current = clamped;
-      setSwipeOffset(clamped);
+      const sign = dx >= 0 ? 1 : -1;
+      const clampedAbs =
+        absDx <= SWIPE_REPLY_THRESHOLD
+          ? absDx
+          : Math.min(SWIPE_MAX_OFFSET, SWIPE_REPLY_THRESHOLD + (absDx - SWIPE_REPLY_THRESHOLD) * 0.45);
+      const signedOffset = sign * clampedAbs;
+      swipeOffsetRef.current = signedOffset;
+      setSwipeOffset(signedOffset);
 
-      if (clamped >= SWIPE_REPLY_THRESHOLD && !gesture.thresholdHit) {
+      if (clampedAbs >= SWIPE_REPLY_THRESHOLD && !gesture.thresholdHit) {
         gesture.thresholdHit = true;
         try {
           if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
             navigator.vibrate?.(20);
           }
         } catch {}
-      } else if (clamped < SWIPE_REPLY_THRESHOLD - 6) {
+      } else if (clampedAbs < SWIPE_REPLY_THRESHOLD - 6) {
         gesture.thresholdHit = false;
       }
     }
@@ -877,7 +885,8 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     touchGestureRef.current = null;
 
     if (gesture?.mode === 'swipe') {
-      const triggered = gesture.thresholdHit || swipeOffsetRef.current >= SWIPE_REPLY_THRESHOLD;
+      const triggered =
+        gesture.thresholdHit || Math.abs(swipeOffsetRef.current) >= SWIPE_REPLY_THRESHOLD;
       swipeOffsetRef.current = 0;
       setIsSwiping(false);
       setSwipeOffset(0);
@@ -894,32 +903,117 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0 || showMenu || isInteractiveTarget(e.target)) return;
-    mouseStartPosRef.current = { x: e.clientX, y: e.clientY };
+    const isSelectableText =
+      e.target instanceof Element && Boolean(e.target.closest('.select-text'));
+
+    mouseWindowCleanupRef.current?.();
+    mouseWindowCleanupRef.current = null;
+
+    mouseGestureRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      mode: 'pending',
+      thresholdHit: false,
+    };
+
     clearHoldTimer();
     longPressTimerRef.current = setTimeout(() => {
       longPressTimerRef.current = null;
-      mouseStartPosRef.current = null;
+      mouseGestureRef.current = null;
+      mouseWindowCleanupRef.current?.();
+      mouseWindowCleanupRef.current = null;
       suppressNextClickRef.current = true;
       setTimeout(() => {
         suppressNextClickRef.current = false;
       }, 450);
       openMenuAtElement(bubbleRef.current || rowRef.current);
     }, HOLD_DURATION_MS);
-  };
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!mouseStartPosRef.current) return;
-    const dx = Math.abs(e.clientX - mouseStartPosRef.current.x);
-    const dy = Math.abs(e.clientY - mouseStartPosRef.current.y);
-    if (dx > 8 || dy > 8) {
-      clearHoldTimer();
-      mouseStartPosRef.current = null;
+    if (typeof window !== 'undefined') {
+      const onWinMove = (ev: MouseEvent) => {
+        const mg = mouseGestureRef.current;
+        if (!mg) return;
+        const dx = ev.clientX - mg.startX;
+        const dy = ev.clientY - mg.startY;
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+
+        if (absDx > 8 || absDy > 8) {
+          clearHoldTimer();
+        }
+
+        if (mg.mode === 'pending') {
+          if (!isSelectableText && onReplyMessage && absDx > 14 && absDx > absDy * 1.3) {
+            mg.mode = 'swipe';
+            setIsSwiping(true);
+          } else if (absDy > 10 || (isSelectableText && absDx > 8)) {
+            mg.mode = 'cancelled';
+          }
+        }
+
+        if (mg.mode === 'swipe') {
+          const sign = dx >= 0 ? 1 : -1;
+          const clampedAbs =
+            absDx <= SWIPE_REPLY_THRESHOLD
+              ? absDx
+              : Math.min(
+                  SWIPE_MAX_OFFSET,
+                  SWIPE_REPLY_THRESHOLD + (absDx - SWIPE_REPLY_THRESHOLD) * 0.45
+                );
+          const signedOffset = sign * clampedAbs;
+          swipeOffsetRef.current = signedOffset;
+          setSwipeOffset(signedOffset);
+          mg.thresholdHit = clampedAbs >= SWIPE_REPLY_THRESHOLD;
+        }
+      };
+
+      const finishMouseGesture = () => {
+        clearHoldTimer();
+        const mg = mouseGestureRef.current;
+        mouseGestureRef.current = null;
+        mouseWindowCleanupRef.current?.();
+        mouseWindowCleanupRef.current = null;
+
+        if (mg?.mode === 'swipe') {
+          const triggered =
+            mg.thresholdHit || Math.abs(swipeOffsetRef.current) >= SWIPE_REPLY_THRESHOLD;
+          swipeOffsetRef.current = 0;
+          setIsSwiping(false);
+          setSwipeOffset(0);
+
+          suppressNextClickRef.current = true;
+          setTimeout(() => {
+            suppressNextClickRef.current = false;
+          }, 300);
+
+          if (triggered && onReplyMessage) {
+            onReplyMessage(message);
+          }
+        }
+      };
+
+      window.addEventListener('mousemove', onWinMove);
+      window.addEventListener('mouseup', finishMouseGesture);
+      mouseWindowCleanupRef.current = () => {
+        window.removeEventListener('mousemove', onWinMove);
+        window.removeEventListener('mouseup', finishMouseGesture);
+      };
     }
   };
 
-  const handleMouseUpOrLeave = () => {
+  const handleMouseMove = (_e: React.MouseEvent) => {
+    // Handled on window during active mouse press
+  };
+
+  const handleMouseUpOrLeave = (e: React.MouseEvent) => {
+    if (e.type === 'mouseleave' && mouseGestureRef.current?.mode === 'swipe') {
+      return;
+    }
+    if (e.type === 'mouseleave') {
+      clearHoldTimer();
+      return;
+    }
     clearHoldTimer();
-    mouseStartPosRef.current = null;
   };
 
   const handleContextMenu = (e: React.MouseEvent) => {
@@ -1529,7 +1623,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     ? formatMessagePreview(resolvedReplyMsg.content)
     : '';
 
-  const swipeProgress = Math.min(1, swipeOffset / SWIPE_REPLY_THRESHOLD);
+  const swipeProgress = Math.min(1, Math.abs(swipeOffset) / SWIPE_REPLY_THRESHOLD);
 
   const renderPinnedPill = (onColoredBubble: boolean) => {
     if (!isPinned) return null;
@@ -1698,10 +1792,13 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
         isMine ? 'justify-end' : 'justify-start'
       )}
     >
-      {/* Swipe-Right Reply Indicator */}
-      {swipeOffset > 4 && (
+      {/* Swipe-Right / Swipe-Left Reply Indicator */}
+      {Math.abs(swipeOffset) > 4 && (
         <div
-          className="absolute left-1.5 top-1/2 -translate-y-1/2 pointer-events-none z-10 flex items-center justify-center"
+          className={cn(
+            'absolute top-1/2 -translate-y-1/2 pointer-events-none z-10 flex items-center justify-center',
+            swipeOffset > 0 ? 'left-1.5' : 'right-1.5'
+          )}
           style={{
             opacity: Math.min(1, swipeProgress * 1.15),
             transform: `translate3d(0, -50%, 0) scale(${0.65 + swipeProgress * 0.4})`,
@@ -1723,7 +1820,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
       {/* Sliding Row Content Wrapper */}
       <div
         style={{
-          transform: swipeOffset > 0 ? `translate3d(${swipeOffset}px, 0, 0)` : undefined,
+          transform: swipeOffset !== 0 ? `translate3d(${swipeOffset}px, 0, 0)` : undefined,
           transition: isSwiping ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
         }}
         className={cn(
