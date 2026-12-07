@@ -2132,7 +2132,7 @@ app.get('/api/auth/signup/verification-status', (_req, res) => {
     const usage = getDailySmtpOtpUsage();
     const smtpConfigured = isSmtpConfigured();
     const limitReached = usage.exhausted || usage.count >= limit;
-    const mode = !smtpConfigured || limitReached ? 'verification_link' : 'otp';
+    const mode = limitReached ? 'verification_link' : 'otp';
     return res.json({
       mode,
       smtpConfigured,
@@ -2181,14 +2181,21 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
     const usage = getDailySmtpOtpUsage();
     const limitReached = usage.exhausted || usage.count >= limit;
 
-    if (limitReached || !isSmtpConfigured()) {
+    if (limitReached) {
       return res.json({
         success: true,
         mode: 'verification_link',
         linkModeToken: createSignedLinkFallbackToken(cleanEmail),
-        reason: limitReached ? 'daily_limit_reached' : 'smtp_not_configured',
+        reason: 'daily_limit_reached',
         dailyUsed: usage.count,
         dailyLimit: limit,
+      });
+    }
+
+    if (!isSmtpConfigured()) {
+      return res.status(503).json({
+        error: 'Email OTP service is not configured on the server yet (missing SMTP_USER / SMTP_PASS). Please add SMTP credentials in Secrets or use Continue with Google.',
+        code: 'SMTP_NOT_CONFIGURED',
       });
     }
 
@@ -2220,14 +2227,19 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
     const mailRes = await sendOtpEmailWithStatus(cleanEmail, code);
     if (!mailRes.ok) {
       db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
-      const updatedUsage = getDailySmtpOtpUsage();
-      return res.json({
-        success: true,
-        mode: 'verification_link',
-        linkModeToken: createSignedLinkFallbackToken(cleanEmail),
-        reason: mailRes.quotaExceeded ? 'daily_limit_reached' : 'smtp_delivery_failed',
-        dailyUsed: updatedUsage.count,
-        dailyLimit: limit,
+      if (mailRes.quotaExceeded || isDailySmtpOtpExhausted()) {
+        const updatedUsage = getDailySmtpOtpUsage();
+        return res.json({
+          success: true,
+          mode: 'verification_link',
+          linkModeToken: createSignedLinkFallbackToken(cleanEmail),
+          reason: 'daily_limit_reached',
+          dailyUsed: updatedUsage.count,
+          dailyLimit: limit,
+        });
+      }
+      return res.status(502).json({
+        error: 'Failed to send verification OTP email. Please check SMTP credentials or try again.',
       });
     }
 
@@ -2330,8 +2342,7 @@ app.post('/api/auth/signup/precheck', (req, res) => {
     if (isLinkFallbackMode) {
       const linkFallbackAllowed =
         verifySignedLinkFallbackToken(String(linkModeToken || ''), cleanEmail) ||
-        isDailySmtpOtpExhausted() ||
-        !isSmtpConfigured();
+        isDailySmtpOtpExhausted();
       if (!cleanEmail || !linkFallbackAllowed) {
         return res.status(400).json({ error: 'Verification link mode is only available when the daily OTP limit is reached.' });
       }
@@ -2453,8 +2464,7 @@ app.post('/api/auth/signup/complete', async (req, res) => {
       Boolean(
         cleanEmail &&
           (verifySignedLinkFallbackToken(String(linkModeToken || ''), cleanEmail) ||
-            isDailySmtpOtpExhausted() ||
-            !isSmtpConfigured())
+            isDailySmtpOtpExhausted())
       );
 
     if (!hasValidOtp && !hasValidLinkMode) {
