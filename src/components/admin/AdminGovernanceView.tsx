@@ -16,8 +16,13 @@ import {
   Crown,
   Loader2,
   ShieldCheck,
+  Link2,
+  Share2,
 } from 'lucide-react';
 import { adminApi, reauthenticateGoogleFresh } from '@/src/lib/admin/adminApi';
+import { DEFAULT_SOCIAL_MEDIA_HANDLES } from '@/src/lib/bannedWordsCheck';
+import { SocialHandleLogo } from '@/src/components/settings/SocialHandleLogo';
+import type { SocialHandleIconType, SocialMediaHandleItem } from '@/src/types';
 import { cn } from '@/src/lib/utils';
 
 export type GovernanceSection = 'banned_words' | 'logs' | 'roles' | 'settings';
@@ -62,6 +67,7 @@ const LOG_ACTION_OPTIONS = [
   { value: 'banned_word_deleted', label: 'Word Deleted' },
   { value: 'role_assigned', label: 'Role Assigned' },
   { value: 'maintenance_updated', label: 'Maintenance Updated' },
+  { value: 'update_social_handles', label: 'Social Handles Updated' },
   { value: 'warning_settings_updated', label: 'Warning Rules Updated' },
   { value: 'ticket_replied', label: 'Ticket Replied' },
   { value: 'ticket_status_updated', label: 'Ticket Status Updated' },
@@ -225,6 +231,7 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
   const [warningThreshold, setWarningThreshold] = useState(3);
   const [warningAutoAction, setWarningAutoAction] = useState<'suspend' | 'ban'>('suspend');
   const [warningSuspendDays, setWarningSuspendDays] = useState(7);
+  const [socialHandles, setSocialHandles] = useState<SocialMediaHandleItem[]>(DEFAULT_SOCIAL_MEDIA_HANDLES);
   const [settingsBusy, setSettingsBusy] = useState<string | null>(null);
 
   const [reauthedForPin, setReauthedForPin] = useState(false);
@@ -242,6 +249,11 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
       setWarningThreshold(Number(s.warningThreshold || 3));
       setWarningAutoAction(s.warningAutoAction === 'ban' ? 'ban' : 'suspend');
       setWarningSuspendDays(Number(s.warningSuspendDays || 7));
+      if (Array.isArray(s.socialMediaHandles) && s.socialMediaHandles.length > 0) {
+        setSocialHandles(s.socialMediaHandles);
+      } else {
+        setSocialHandles(DEFAULT_SOCIAL_MEDIA_HANDLES);
+      }
     } catch (err: any) {
       flash('err', err?.message || 'Failed to load settings.');
     } finally {
@@ -276,6 +288,41 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
     } finally {
       setSettingsBusy(null);
     }
+  };
+
+  const handleSaveSocialHandles = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSettingsBusy('social_handles');
+    try {
+      const res = await adminApi.updateSocialHandles(socialHandles);
+      if (Array.isArray(res.socialMediaHandles)) {
+        setSocialHandles(res.socialMediaHandles);
+      }
+      flash('ok', 'Social Media Handles saved and published to user Settings.');
+    } catch (err: any) {
+      flash('err', err?.message || 'Failed to save social media handles.');
+    } finally {
+      setSettingsBusy(null);
+    }
+  };
+
+  const handleAddSocialHandleRow = () => {
+    if (socialHandles.length >= 15) {
+      flash('err', 'Maximum 15 social media handles allowed.');
+      return;
+    }
+    const idx = socialHandles.length + 1;
+    setSocialHandles((prev) => [
+      ...prev,
+      {
+        id: `custom_${Date.now()}_${idx}`,
+        name: '',
+        handle: '',
+        url: '',
+        iconType: 'website',
+        enabled: true,
+      },
+    ]);
   };
 
   const handleGoogleReauth = async () => {
@@ -843,6 +890,175 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
               {settingsBusy === 'warnings' && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>Save Warning Rules</span>
             </button>
+          </form>
+
+          {/* Social Media Handles (Displayed in user Settings) */}
+          <form
+            onSubmit={handleSaveSocialHandles}
+            className="lg:col-span-2 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Share2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <h2 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                    Social Media Handles
+                  </h2>
+                </div>
+                <p className="text-xs text-neutral-500 mt-1">
+                  Add or update official links for Instagram, LiveConnect, or other social pages shown in user Settings.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleAddSocialHandleRow}
+                disabled={settingsBusy === 'social_handles' || socialHandles.length >= 15}
+                className="px-3 py-2 rounded-lg bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Handle</span>
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {socialHandles.map((item, idx) => (
+                <div
+                  key={item.id || idx}
+                  className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-950/60 border border-neutral-200 dark:border-neutral-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+                >
+                  <div className="md:col-span-3 flex items-center gap-3">
+                    <SocialHandleLogo iconType={item.iconType} size="md" />
+                    <div className="flex-1 min-w-0">
+                      <label className="block text-[11px] font-semibold text-neutral-500 mb-1">
+                        Platform Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={48}
+                        value={item.name}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSocialHandles((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, name: val } : row))
+                          );
+                        }}
+                        placeholder="e.g. Instagram"
+                        className="w-full px-3 py-2 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-sm text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] font-semibold text-neutral-500 mb-1">
+                      Logo Style
+                    </label>
+                    <select
+                      value={item.iconType}
+                      onChange={(e) => {
+                        const val = e.target.value as SocialHandleIconType;
+                        setSocialHandles((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, iconType: val } : row))
+                        );
+                      }}
+                      className="w-full px-2.5 py-2 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-sm text-neutral-900 dark:text-neutral-100"
+                    >
+                      <option value="instagram_custom">Instagram (Custom)</option>
+                      <option value="liveconnect">LiveConnect</option>
+                      <option value="youtube">YouTube</option>
+                      <option value="twitter">X / Twitter</option>
+                      <option value="telegram">Telegram</option>
+                      <option value="website">Website</option>
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] font-semibold text-neutral-500 mb-1">
+                      Handle / Label
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={item.handle}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSocialHandles((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, handle: val } : row))
+                        );
+                      }}
+                      placeholder="@liveconnect"
+                      className="w-full px-3 py-2 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-sm text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+
+                  <div className="md:col-span-4">
+                    <label className="block text-[11px] font-semibold text-neutral-500 mb-1">
+                      Link URL
+                    </label>
+                    <div className="relative">
+                      <Link2 className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        maxLength={500}
+                        value={item.url}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSocialHandles((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, url: val } : row))
+                          );
+                        }}
+                        placeholder="https://instagram.com/yourhandle"
+                        className="w-full pl-8 pr-3 py-2 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-sm text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-1 flex items-center justify-end gap-2 pb-0.5">
+                    <button
+                      type="button"
+                      title={item.enabled ? 'Visible in user Settings' : 'Hidden from user Settings'}
+                      onClick={() => {
+                        setSocialHandles((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, enabled: !row.enabled } : row))
+                        );
+                      }}
+                      className={cn(
+                        'w-10 h-6 rounded-full p-0.5 transition-colors flex items-center cursor-pointer shrink-0',
+                        item.enabled ? 'bg-blue-600 justify-end' : 'bg-neutral-300 dark:bg-neutral-700 justify-start'
+                      )}
+                    >
+                      <span className="w-5 h-5 rounded-full bg-white shadow-xs" />
+                    </button>
+                    {socialHandles.length > 1 && (
+                      <button
+                        type="button"
+                        title="Remove handle"
+                        onClick={() => {
+                          setSocialHandles((prev) => prev.filter((_, i) => i !== idx));
+                        }}
+                        className="p-2 rounded-lg text-neutral-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <p className="text-[11px] text-neutral-500">
+                Only https:// or http:// links are accepted. Changes appear in Settings &rarr; Social Media Handles.
+              </p>
+              <button
+                type="submit"
+                disabled={settingsBusy === 'social_handles' || settingsLoading}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-semibold cursor-pointer inline-flex items-center gap-2 shrink-0"
+              >
+                {settingsBusy === 'social_handles' && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Save Social Handles</span>
+              </button>
+            </div>
           </form>
 
           {/* Change 6-digit PIN (Google Re-auth required) */}

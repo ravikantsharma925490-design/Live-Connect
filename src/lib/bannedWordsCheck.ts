@@ -1,4 +1,5 @@
 import { getAuthHeaders } from '@/src/lib/authHeader';
+import { SocialMediaHandleItem } from '@/src/types';
 
 export interface BannedWordRule {
   id: string;
@@ -15,6 +16,25 @@ export interface UnreadWarningItem {
   createdAt: string;
 }
 
+export const DEFAULT_SOCIAL_MEDIA_HANDLES: SocialMediaHandleItem[] = [
+  {
+    id: 'instagram',
+    name: 'Instagram',
+    handle: '@liveconnect',
+    url: '',
+    iconType: 'instagram_custom',
+    enabled: true,
+  },
+  {
+    id: 'liveconnect',
+    name: 'LiveConnect',
+    handle: '@liveconnect.app',
+    url: '',
+    iconType: 'liveconnect',
+    enabled: true,
+  },
+];
+
 export interface AppConfigSnapshot {
   maintenanceMode: boolean;
   maintenanceMessage: string;
@@ -27,6 +47,7 @@ export interface AppConfigSnapshot {
     message: string;
     createdAt: string;
   }>;
+  socialMediaHandles?: SocialMediaHandleItem[];
   forceLogout?: boolean;
 }
 
@@ -108,6 +129,9 @@ export async function fetchAppConfigSnapshot(includeAuth = true): Promise<AppCon
         : Array.isArray(data.recentAnnouncements)
           ? data.recentAnnouncements
           : [],
+      socialMediaHandles: Array.isArray(data.socialMediaHandles)
+        ? data.socialMediaHandles
+        : DEFAULT_SOCIAL_MEDIA_HANDLES,
       forceLogout: Boolean(data.forceLogout || data.forceLoggedOut),
     };
   } catch {

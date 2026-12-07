@@ -1,6 +1,6 @@
 import { reauthenticateWithPopup, signInWithPopup } from 'firebase/auth';
 import { auth, googleProvider } from '@/src/lib/firebase/client';
-import type { OfficialMessage, VerificationRequestRecord } from '@/src/types';
+import type { OfficialMessage, SocialMediaHandleItem, VerificationRequestRecord } from '@/src/types';
 
 export type AdminRole = 'super_admin' | 'moderator' | 'support';
 
@@ -345,7 +345,17 @@ export const adminApi = {
       warningAutoAction: 'suspend' | 'ban';
       warningSuspendDays: number;
       officialChatModeratorsEnabled?: boolean;
+      socialMediaHandles?: SocialMediaHandleItem[];
     }>('/settings'),
+
+  updateSocialHandles: (handles: SocialMediaHandleItem[]) =>
+    adminFetch<{ success: boolean; socialMediaHandles: SocialMediaHandleItem[] }>(
+      '/settings/social-handles',
+      {
+        method: 'POST',
+        body: JSON.stringify({ handles }),
+      }
+    ),
 
   updateMaintenance: (enabled: boolean, message: string) =>
     adminFetch<{ success: boolean; maintenanceMode: boolean; maintenanceMessage: string }>(

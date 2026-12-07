@@ -107,6 +107,7 @@ interface ChatWindowProps {
     conversationId?: string,
     reportedMessage?: ReportedMessageContext
   ) => void;
+  onOpenBubblePicker?: () => void;
 }
 
 export const ChatWindow: React.FC<ChatWindowProps> = ({
@@ -128,6 +129,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onFollow,
   onUnblock,
   onReportUser,
+  onOpenBubblePicker,
 }) => {
   const { t, currentLanguage } = useLanguage();
   const [showOptionsDropdown, setShowOptionsDropdown] = useState(false);
@@ -1710,6 +1712,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       onOpenTranslatePicker={handleOpenTranslatePicker}
                       chatTheme={isThemedFeed ? activeTheme : undefined}
                       highlightQuery={showSearchBar ? searchHighlightQuery : undefined}
+                      onOpenBubblePicker={onOpenBubblePicker}
                     />
                   </React.Fragment>
                 );

@@ -26,11 +26,14 @@ import {
   findUserById,
   getProfileById,
   getProfileByUsername,
+  getProfileBubbleStyle,
+  updateProfileBubbleStyle,
   findOtherUserByPhone,
   upsertProfile,
   deleteAccountCompletely,
   getAppSetting,
   setAppSetting,
+  getSocialMediaHandles,
   findMatchedBannedWords,
   resolveEffectiveAdminRole,
   recordActivityEvent,
@@ -38,6 +41,7 @@ import {
   DbUserRow,
   DbProfileRow,
 } from './server/db';
+import { isValidBubbleId } from './src/lib/chatBubbles';
 import {
   AccountStatus,
   buildModerationTemplate,
@@ -157,15 +161,113 @@ async function sendBanNotificationEmail(toEmail: string, username: string, displ
   }
 }
 
-// Helper: Send OTP Verification Email via SMTP
-async function sendOtpEmail(toEmail: string, otpCode: string) {
-  if (!toEmail || !toEmail.includes('@')) return false;
+function getDailySmtpOtpLimit(): number {
+  const parsed = parseInt(process.env.SMTP_DAILY_OTP_LIMIT || '500', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 500;
+}
+
+function getCurrentQuotaDayKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+interface DailySmtpOtpUsage {
+  date: string;
+  count: number;
+  exhausted: boolean;
+}
+
+function getDailySmtpOtpUsage(): DailySmtpOtpUsage {
+  const today = getCurrentQuotaDayKey();
+  const limit = getDailySmtpOtpLimit();
+  const raw = getAppSetting('smtp_otp_daily_usage', '');
+  if (!raw) {
+    return { date: today, count: 0, exhausted: false };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<DailySmtpOtpUsage>;
+    if (parsed.date !== today) {
+      return { date: today, count: 0, exhausted: false };
+    }
+    const count = Math.max(0, Number(parsed.count) || 0);
+    return {
+      date: today,
+      count,
+      exhausted: Boolean(parsed.exhausted) || count >= limit,
+    };
+  } catch {
+    return { date: today, count: 0, exhausted: false };
+  }
+}
+
+function saveDailySmtpOtpUsage(usage: DailySmtpOtpUsage) {
+  setAppSetting('smtp_otp_daily_usage', JSON.stringify(usage), 'system');
+}
+
+function incrementDailySmtpOtpUsage(): DailySmtpOtpUsage {
+  const limit = getDailySmtpOtpLimit();
+  const current = getDailySmtpOtpUsage();
+  const nextCount = current.count + 1;
+  const next: DailySmtpOtpUsage = {
+    date: current.date,
+    count: nextCount,
+    exhausted: current.exhausted || nextCount >= limit,
+  };
+  saveDailySmtpOtpUsage(next);
+  return next;
+}
+
+function markDailySmtpOtpExhausted(): DailySmtpOtpUsage {
+  const limit = getDailySmtpOtpLimit();
+  const current = getDailySmtpOtpUsage();
+  const next: DailySmtpOtpUsage = {
+    date: current.date,
+    count: Math.max(current.count, limit),
+    exhausted: true,
+  };
+  saveDailySmtpOtpUsage(next);
+  return next;
+}
+
+function isDailySmtpOtpExhausted(): boolean {
+  const limit = getDailySmtpOtpLimit();
+  const usage = getDailySmtpOtpUsage();
+  return usage.exhausted || usage.count >= limit;
+}
+
+function isSmtpQuotaOrLimitError(err: any): boolean {
+  const code = Number(err?.responseCode || 0);
+  const msg = String(err?.message || err?.response || '').toLowerCase();
+  if (code === 550 || code === 554 || code === 421) {
+    if (
+      msg.includes('quota') ||
+      msg.includes('limit') ||
+      msg.includes('5.4.5') ||
+      msg.includes('too many')
+    ) {
+      return true;
+    }
+  }
+  return /5\.4\.5|daily.*(quota|limit|sending)|quota exceeded|sending limit|limit exceeded/i.test(msg);
+}
+
+// Helper: Send OTP Verification Email via SMTP with Quota Status
+async function sendOtpEmailWithStatus(
+  toEmail: string,
+  otpCode: string
+): Promise<{ ok: boolean; quotaExceeded?: boolean; errorMessage?: string }> {
+  if (!toEmail || !toEmail.includes('@')) {
+    return { ok: false, errorMessage: 'Invalid email address' };
+  }
+
+  if (isDailySmtpOtpExhausted()) {
+    return { ok: false, quotaExceeded: true, errorMessage: 'Daily OTP email limit reached' };
+  }
 
   const user = process.env.SMTP_USER || process.env.GMAIL_USER;
   const pass = process.env.SMTP_PASS || process.env.GMAIL_PASS;
 
   if (!user || !pass) {
-    return false;
+    return { ok: false, errorMessage: 'SMTP not configured' };
   }
 
   const transporter = createStandardTransporter();
@@ -196,11 +298,21 @@ async function sendOtpEmail(toEmail: string, otpCode: string) {
       subject: `${formattedCode} - Your LiveConnect Verification Code`,
       html: htmlContent,
     });
-    return true;
+    incrementDailySmtpOtpUsage();
+    return { ok: true };
   } catch (err: any) {
+    const quotaExceeded = isSmtpQuotaOrLimitError(err);
+    if (quotaExceeded) {
+      markDailySmtpOtpExhausted();
+    }
     console.warn(`[OTP Email] Error sending to ${toEmail}:`, err.message || err);
-    return false;
+    return { ok: false, quotaExceeded, errorMessage: err?.message || 'Failed to send email' };
   }
+}
+
+async function sendOtpEmail(toEmail: string, otpCode: string) {
+  const res = await sendOtpEmailWithStatus(toEmail, otpCode);
+  return res.ok;
 }
 
 function isSmtpConfigured(): boolean {
@@ -245,7 +357,7 @@ function timingSafeEqualStr(a: string, b: string): boolean {
 function createSignedOtpProofToken(email: string, ttlMs = 30 * 60 * 1000): string {
   const cleanEmail = email.trim().toLowerCase();
   const payload = Buffer.from(
-    JSON.stringify({ email: cleanEmail, exp: Date.now() + ttlMs, nonce: crypto.randomBytes(8).toString('hex') }),
+    JSON.stringify({ email: cleanEmail, purpose: 'otp', exp: Date.now() + ttlMs, nonce: crypto.randomBytes(8).toString('hex') }),
     'utf8'
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', getOtpHmacSecret()).update(`proof:${payload}`).digest('base64url');
@@ -265,13 +377,76 @@ function verifySignedOtpProofToken(token: string, expectedEmail: string): boolea
     if (!timingSafeEqualStr(sig, expectedSig)) return false;
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
       email?: string;
+      purpose?: string;
       exp?: number;
     };
     if (!parsed.email || !parsed.exp || parsed.exp < Date.now()) return false;
+    if (parsed.purpose && parsed.purpose !== 'otp') return false;
     return parsed.email === expectedEmail.trim().toLowerCase();
   } catch {
     return false;
   }
+}
+
+function createSignedLinkFallbackToken(email: string, ttlMs = 30 * 60 * 1000): string {
+  const cleanEmail = email.trim().toLowerCase();
+  const payload = Buffer.from(
+    JSON.stringify({ email: cleanEmail, purpose: 'link_fallback', exp: Date.now() + ttlMs, nonce: crypto.randomBytes(8).toString('hex') }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', getOtpHmacSecret()).update(`linkproof:${payload}`).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySignedLinkFallbackToken(token: string, expectedEmail: string): boolean {
+  try {
+    if (!token || typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [payloadB64, sig] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', getOtpHmacSecret())
+      .update(`linkproof:${payloadB64}`)
+      .digest('base64url');
+    if (!timingSafeEqualStr(sig, expectedSig)) return false;
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      email?: string;
+      purpose?: string;
+      exp?: number;
+    };
+    if (!parsed.email || !parsed.exp || parsed.exp < Date.now()) return false;
+    if (parsed.purpose !== 'link_fallback') return false;
+    return parsed.email === expectedEmail.trim().toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function getUserVerificationMethod(userRow?: DbUserRow | null): string {
+  if (!userRow?.user_metadata) return '';
+  try {
+    const parsed = JSON.parse(userRow.user_metadata) as { verification_method?: string };
+    return String(parsed?.verification_method || '');
+  } catch {
+    return '';
+  }
+}
+
+function markUserEmailLinkConfirmed(userId: string) {
+  const row = findUserById(userId);
+  if (!row) return;
+  let metaObj: Record<string, any> = {};
+  try {
+    metaObj = row.user_metadata ? JSON.parse(row.user_metadata) : {};
+  } catch {
+    metaObj = {};
+  }
+  metaObj.verification_method = 'email_link_verified';
+  db.prepare('UPDATE users SET email_confirmed = 1, user_metadata = ?, updated_at = ? WHERE id = ?').run(
+    JSON.stringify(metaObj),
+    new Date().toISOString(),
+    userId
+  );
 }
 
 function getClientIp(req: express.Request): string {
@@ -742,6 +917,11 @@ app.use('/api', async (req, res, next) => {
     }
     if (!liveRow) return next();
 
+    if (fbClaims?.emailVerified && !liveRow.email_confirmed) {
+      markUserEmailLinkConfirmed(liveRow.id);
+      liveRow = findUserById(liveRow.id) || liveRow;
+    }
+
     // Enforce server-side Force Logout timestamp (invalidates both SQLite sessions & older Firebase JWTs)
     if (liveRow.force_logout_after && reqPath !== '/auth/logout' && reqPath !== '/health') {
       const cutoffMs = Date.parse(liveRow.force_logout_after);
@@ -777,6 +957,7 @@ app.use('/api', async (req, res, next) => {
     (req as any).authUserId = uid;
     (req as any).authUserRow = liveRow;
     (req as any).tokenScope = tokenScope;
+    (req as any).fbClaims = fbClaims || null;
 
     // Enforce Maintenance Mode (admins can still enter)
     const effectiveAdminRole = resolveEffectiveAdminRole(liveRow);
@@ -791,6 +972,17 @@ app.use('/api', async (req, res, next) => {
 
     if (APPEAL_ALLOWED_API_PATHS.has(reqPath) || isMediaServe || reqPath.startsWith('/app/') || reqPath.startsWith('/support/')) {
       return next();
+    }
+
+    if (
+      !liveRow.email_confirmed &&
+      getUserVerificationMethod(liveRow) === 'email_link' &&
+      !reqPath.startsWith('/auth/')
+    ) {
+      return res.status(403).json({
+        error: 'Please click the verification link sent to your email before continuing.',
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+      });
     }
 
     if (
@@ -1704,6 +1896,8 @@ function formatMessageRow(row: any) {
     cloudinary_public_id: row.cloudinary_public_id || undefined,
     b2_file_id: row.b2_file_id || undefined,
     b2_file_name: row.b2_file_name || undefined,
+    bubble_style:
+      row.bubble_style && isValidBubbleId(row.bubble_style) ? row.bubble_style : null,
     expires_at: row.expires_at || null,
     is_read: Boolean(row.is_read) || readRows.length > 0,
     reads: readRows.map((r) => ({
@@ -1931,7 +2125,28 @@ app.post('/api/auth/create-account', async (req, res) => {
   }
 });
 
-// 4b. Send 6-Digit Signup OTP (New Account Only)
+// 4a. Public Signup Verification Status (OTP vs Automatic Verification Link Fallback)
+app.get('/api/auth/signup/verification-status', (_req, res) => {
+  try {
+    const limit = getDailySmtpOtpLimit();
+    const usage = getDailySmtpOtpUsage();
+    const smtpConfigured = isSmtpConfigured();
+    const limitReached = usage.exhausted || usage.count >= limit;
+    const mode = !smtpConfigured || limitReached ? 'verification_link' : 'otp';
+    return res.json({
+      mode,
+      smtpConfigured,
+      limitReached,
+      dailyUsed: usage.count,
+      dailyLimit: limit,
+      remaining: Math.max(0, limit - usage.count),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to check signup verification mode' });
+  }
+});
+
+// 4b. Send 6-Digit Signup OTP (Auto-switches to verification_link at 500/day limit or SMTP failure)
 app.post('/api/auth/signup/send-otp', async (req, res) => {
   try {
     const { email } = req.body || {};
@@ -1962,6 +2177,21 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
       return res.status(429).json({ error: 'Too many verification requests from this network. Please try again later.' });
     }
 
+    const limit = getDailySmtpOtpLimit();
+    const usage = getDailySmtpOtpUsage();
+    const limitReached = usage.exhausted || usage.count >= limit;
+
+    if (limitReached || !isSmtpConfigured()) {
+      return res.json({
+        success: true,
+        mode: 'verification_link',
+        linkModeToken: createSignedLinkFallbackToken(cleanEmail),
+        reason: limitReached ? 'daily_limit_reached' : 'smtp_not_configured',
+        dailyUsed: usage.count,
+        dailyLimit: limit,
+      });
+    }
+
     const now = Date.now();
     const emailRecord = otpEmailSendMap.get(cleanEmail) || { lastSentAt: 0, timestamps: [] };
     const elapsedSec = Math.floor((now - emailRecord.lastSentAt) / 1000);
@@ -1977,13 +2207,6 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
       return res.status(429).json({ error: 'Hourly OTP limit reached for this email. Please try again later.' });
     }
 
-    if (!isSmtpConfigured()) {
-      return res.status(503).json({
-        error: 'Email OTP service is not configured on the server yet (missing SMTP_USER / SMTP_PASS). Please configure SMTP or use Continue with Google.',
-        code: 'SMTP_NOT_CONFIGURED',
-      });
-    }
-
     const code = crypto.randomInt(100000, 1000000).toString();
     const codeHash = hashOtpCode(cleanEmail, code);
     const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
@@ -1994,20 +2217,31 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
       'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
     ).run(generateUUID(), cleanEmail, codeHash, 'signup', expiresAt, nowIso);
 
-    const emailSent = await sendOtpEmail(cleanEmail, code);
-    if (!emailSent) {
-      return res.status(502).json({
-        error: 'Failed to send verification email. Please verify your email address or try again.',
+    const mailRes = await sendOtpEmailWithStatus(cleanEmail, code);
+    if (!mailRes.ok) {
+      db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
+      const updatedUsage = getDailySmtpOtpUsage();
+      return res.json({
+        success: true,
+        mode: 'verification_link',
+        linkModeToken: createSignedLinkFallbackToken(cleanEmail),
+        reason: mailRes.quotaExceeded ? 'daily_limit_reached' : 'smtp_delivery_failed',
+        dailyUsed: updatedUsage.count,
+        dailyLimit: limit,
       });
     }
 
     recentEmailSends.push(now);
     otpEmailSendMap.set(cleanEmail, { lastSentAt: now, timestamps: recentEmailSends });
+    const updatedUsage = getDailySmtpOtpUsage();
 
     return res.json({
       success: true,
+      mode: 'otp',
       cooldownSeconds: 60,
       expiresInMinutes: 10,
+      dailyUsed: updatedUsage.count,
+      dailyLimit: limit,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to send verification code.' });
@@ -2077,7 +2311,9 @@ app.post('/api/auth/signup/precheck', (req, res) => {
   try {
     const {
       email,
+      verificationMode,
       otpToken,
+      linkModeToken,
       username,
       displayName,
       bio,
@@ -2090,7 +2326,16 @@ app.post('/api/auth/signup/precheck', (req, res) => {
     } = req.body || {};
 
     const cleanEmail = String(email || '').trim().toLowerCase();
-    if (!cleanEmail || !verifySignedOtpProofToken(String(otpToken || ''), cleanEmail)) {
+    const isLinkFallbackMode = verificationMode === 'link';
+    if (isLinkFallbackMode) {
+      const linkFallbackAllowed =
+        verifySignedLinkFallbackToken(String(linkModeToken || ''), cleanEmail) ||
+        isDailySmtpOtpExhausted() ||
+        !isSmtpConfigured();
+      if (!cleanEmail || !linkFallbackAllowed) {
+        return res.status(400).json({ error: 'Verification link mode is only available when the daily OTP limit is reached.' });
+      }
+    } else if (!cleanEmail || !verifySignedOtpProofToken(String(otpToken || ''), cleanEmail)) {
       return res.status(400).json({ error: 'Please verify your email with the 6-digit OTP first.' });
     }
 
@@ -2165,6 +2410,7 @@ app.post('/api/auth/signup/precheck', (req, res) => {
 
     return res.json({
       success: true,
+      verificationMode: isLinkFallbackMode ? 'link' : 'otp',
       phoneNumber: e164Phone,
       phoneHash: phoneClaimKey,
     });
@@ -2173,7 +2419,7 @@ app.post('/api/auth/signup/precheck', (req, res) => {
   }
 });
 
-// 4e. Complete Email+OTP+Password Signup in SQLite (Synced with Firebase Auth UID)
+// 4e. Complete Email + (OTP or Verification Link Fallback) + Password Signup in SQLite
 app.post('/api/auth/signup/complete', async (req, res) => {
   try {
     const token = extractBearerToken(req);
@@ -2185,7 +2431,9 @@ app.post('/api/auth/signup/complete', async (req, res) => {
     const {
       email,
       password,
+      verificationMode,
       otpToken,
+      linkModeToken,
       username,
       displayName,
       country,
@@ -2199,8 +2447,18 @@ app.post('/api/auth/signup/complete', async (req, res) => {
     } = req.body || {};
 
     const cleanEmail = String(claims.email || email || '').trim().toLowerCase();
-    if (!cleanEmail || !verifySignedOtpProofToken(String(otpToken || ''), cleanEmail)) {
-      return res.status(400).json({ error: 'Valid verified 6-digit email OTP proof is required.' });
+    const hasValidOtp = Boolean(cleanEmail && verifySignedOtpProofToken(String(otpToken || ''), cleanEmail));
+    const hasValidLinkMode =
+      verificationMode === 'link' &&
+      Boolean(
+        cleanEmail &&
+          (verifySignedLinkFallbackToken(String(linkModeToken || ''), cleanEmail) ||
+            isDailySmtpOtpExhausted() ||
+            !isSmtpConfigured())
+      );
+
+    if (!hasValidOtp && !hasValidLinkMode) {
+      return res.status(400).json({ error: 'Valid verified 6-digit email OTP proof or link fallback authorization is required.' });
     }
     if (!password || String(password).length < 6) {
       return res.status(400).json({ error: 'Password must be at least 6 characters.' });
@@ -2254,6 +2512,13 @@ app.post('/api/auth/signup/complete', async (req, res) => {
     const cleanDisplayName = String(displayName || cleanUsername).trim().slice(0, 80);
     const ipGeo = lookupIpGeo(req);
 
+    const isEmailConfirmedNow = hasValidOtp ? 1 : claims.emailVerified ? 1 : 0;
+    const verificationMethodValue = hasValidOtp
+      ? 'otp'
+      : claims.emailVerified
+        ? 'email_link_verified'
+        : 'email_link';
+
     const meta = {
       display_name: cleanDisplayName,
       full_name: cleanDisplayName,
@@ -2262,17 +2527,19 @@ app.post('/api/auth/signup/complete', async (req, res) => {
       country: country || ipGeo?.country || 'India',
       gender: gender || null,
       provider: 'password',
+      verification_method: verificationMethodValue,
     };
 
     const existingUser = findUserById(claims.uid);
     if (!existingUser) {
       db.prepare(`
         INSERT INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, last_device_id, created_at, updated_at)
-        VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         claims.uid,
         cleanEmail,
         hashPassword(String(password)),
+        isEmailConfirmedNow,
         JSON.stringify(meta),
         assignedRole,
         assignedAdminRole,
@@ -2283,10 +2550,11 @@ app.post('/api/auth/signup/complete', async (req, res) => {
       );
       recordActivityEvent({ eventType: 'user_signup', userId: claims.uid });
     } else {
+      const preservedConfirmed = existingUser.email_confirmed ? 1 : isEmailConfirmedNow;
       db.prepare(`
-        UPDATE users SET password_hash = ?, email_confirmed = 1, user_metadata = ?, last_device_id = COALESCE(?, last_device_id), updated_at = ?
+        UPDATE users SET password_hash = ?, email_confirmed = ?, user_metadata = ?, last_device_id = COALESCE(?, last_device_id), updated_at = ?
         WHERE id = ?
-      `).run(hashPassword(String(password)), JSON.stringify(meta), deviceId, nowIso, claims.uid);
+      `).run(hashPassword(String(password)), preservedConfirmed, JSON.stringify(meta), deviceId, nowIso, claims.uid);
     }
 
     let profile;
@@ -2325,12 +2593,36 @@ app.post('/api/auth/signup/complete', async (req, res) => {
     return res.json({
       success: true,
       profile,
+      requiresEmailVerification: isEmailConfirmedNow === 0,
       phoneNumber: e164Phone,
       phoneHash: phoneClaimKey,
       age: parsedAge,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to complete signup.' });
+  }
+});
+
+// 4f. Confirm Email Link Verification (Syncs Firebase email_verified === true to SQLite)
+app.post('/api/auth/signup/confirm-email-link', async (req, res) => {
+  try {
+    const token = extractBearerToken(req);
+    const claims = token ? await verifyFirebaseClaims(token) : null;
+    if (!claims?.uid) {
+      return res.status(401).json({ error: 'Valid Firebase authentication token required.' });
+    }
+    if (!claims.emailVerified) {
+      return res.status(400).json({
+        error: 'Your email verification link has not been confirmed yet. Please open your inbox and click the link first.',
+        code: 'EMAIL_NOT_VERIFIED_YET',
+      });
+    }
+
+    markUserEmailLinkConfirmed(claims.uid);
+    invalidateTokenCachesForUser(claims.uid);
+    return res.json({ success: true, emailVerified: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to confirm email verification.' });
   }
 });
 
@@ -3897,6 +4189,10 @@ app.get('/api/auth/check-ban-status', async (req, res) => {
       .prepare('SELECT id, reason, rule_broken, created_at FROM user_warnings WHERE user_id = ? AND acknowledged = 0 ORDER BY created_at DESC LIMIT 20')
       .all(uid);
 
+    const requiresEmailVerification = Boolean(
+      !liveRow.email_confirmed && getUserVerificationMethod(liveRow) === 'email_link'
+    );
+
     return res.json({
       banned: isBanned,
       accountStatus: liveRow.status,
@@ -3914,6 +4210,8 @@ app.get('/api/auth/check-ban-status', async (req, res) => {
       maintenanceMessage,
       isAdminStaff: adminRole !== 'none',
       isVerified: Boolean(liveRow.is_verified),
+      requiresEmailVerification,
+      pendingVerificationEmail: requiresEmailVerification ? liveRow.email : null,
       unreadWarnings,
     });
   } catch (err: any) {
@@ -4327,6 +4625,7 @@ app.get('/api/app/config', async (req, res) => {
       recentAnnouncements,
       unreadAnnouncements: recentAnnouncements,
       officialChatModeratorsEnabled: getAppSetting('official_chat_moderators_enabled', 'false') === 'true',
+      socialMediaHandles: getSocialMediaHandles(),
       bannedWords: words,
     });
   } catch (err: any) {
@@ -6839,6 +7138,13 @@ app.post('/api/messages/send', requireAuth, (req, res) => {
         ? new Date(new Date(nowIso).getTime() + disappearingSeconds * 1000).toISOString()
         : null;
 
+    const msgTextNoReply = msgText.replace(/^\[REPLY:[^\]]+\]\s*/i, '').trim();
+    const isPlainTextForBubble =
+      (!message.media_type || message.media_type === 'text') &&
+      Boolean(msgTextNoReply) &&
+      !/^\[(IMAGE|VOICE|VIDEO|STICKER|FILE|DOC|CALL_LOG):/i.test(msgTextNoReply);
+    const senderBubbleStyle = isPlainTextForBubble ? getProfileBubbleStyle(senderId) : null;
+
     const dupRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(message.id) as any;
     if (dupRow) {
       db.prepare('UPDATE messages SET content = ?, updated_at = ? WHERE id = ?').run(
@@ -6851,8 +7157,8 @@ app.post('/api/messages/send', requireAuth, (req, res) => {
         INSERT INTO messages (
           id, conversation_id, sender_id, content, reply_to_message_id,
           reactions_json, mentions_json, media_type, cloudinary_public_id,
-          b2_file_id, b2_file_name, expires_at, is_read, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+          b2_file_id, b2_file_name, bubble_style, expires_at, is_read, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
       `).run(
         message.id,
         convId,
@@ -6865,6 +7171,7 @@ app.post('/api/messages/send', requireAuth, (req, res) => {
         message.cloudinary_public_id || null,
         message.b2_file_id || null,
         message.b2_file_name || null,
+        senderBubbleStyle,
         expiresAt,
         nowIso,
         nowIso
@@ -7954,6 +8261,43 @@ app.post('/api/conversations/theme', requireAuth, (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to update chat theme' });
+  }
+});
+
+app.get('/api/me/bubble-style', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const id = getProfileBubbleStyle(authUserId);
+    return res.json({ id });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load chat bubble style' });
+  }
+});
+
+app.put('/api/me/bubble-style', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    let body = req.body;
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {}
+    }
+    const id = body?.id;
+    if (typeof id !== 'string' || !isValidBubbleId(id)) {
+      return res.status(400).json({ error: 'Invalid bubble style id' });
+    }
+
+    ensureProfileRecord(authUserId);
+    const savedId = updateProfileBubbleStyle(authUserId, id);
+    const refreshed = getProfileById(authUserId);
+    if (refreshed) {
+      serverProfilesStore.set(authUserId, refreshed);
+    }
+
+    return res.json({ success: true, id: savedId });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update chat bubble style' });
   }
 });
 

@@ -145,6 +145,7 @@ export interface Profile {
   is_private?: boolean;
   find_friends_enabled?: boolean;
   use_my_location?: boolean;
+  bubble_style?: string | null;
   force_logout_after?: string | null;
   last_active_at?: string | null;
   is_online: boolean;
@@ -209,6 +210,7 @@ export interface Message {
   mentions?: string[];
   is_pinned?: boolean;
   media_type?: string | null;
+  bubble_style?: string | null;
   expires_at?: string | null;
 }
 
@@ -492,6 +494,7 @@ export interface FamilyMessage {
   content: string;
   mediaUrl?: string | null;
   mediaType?: 'image' | 'voice' | null;
+  bubbleStyle?: string | null;
   cloudinaryPublicId?: string | null;
   b2FileId?: string | null;
   b2FileName?: string | null;
@@ -501,6 +504,7 @@ export interface FamilyMessage {
     senderId: string;
     senderName: string;
     content: string;
+    bubbleStyle?: string | null;
   } | null;
   mentions: string[];
   reactions: Record<string, string[]>;
@@ -640,3 +644,21 @@ export interface ContactMatchResponse {
   matches: ContactMatchUser[];
   matchedInputIndices: number[];
 }
+
+export type SocialHandleIconType =
+  | 'instagram_custom'
+  | 'liveconnect'
+  | 'youtube'
+  | 'twitter'
+  | 'telegram'
+  | 'website';
+
+export interface SocialMediaHandleItem {
+  id: string;
+  name: string;
+  handle: string;
+  url: string;
+  iconType: SocialHandleIconType;
+  enabled: boolean;
+}
+

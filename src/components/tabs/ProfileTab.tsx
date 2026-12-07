@@ -35,7 +35,7 @@ import { FollowStatus } from '../profile/FollowButton';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
 import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
-import { VerificationRequestStatus } from '@/src/types';
+import { SocialMediaHandleItem, VerificationRequestStatus } from '@/src/types';
 import {
   applyAppTheme,
   initAppTheme,
@@ -66,6 +66,9 @@ interface ProfileTabProps {
   isPrivate?: boolean;
   useMyLocation?: boolean;
   onUpdatePrivacySettings?: (payload: { isPrivate?: boolean; useMyLocation?: boolean }) => Promise<any>;
+  socialMediaHandles?: SocialMediaHandleItem[];
+  onRefreshSocialHandles?: () => Promise<void> | void;
+  onOpenBubblePicker?: () => void;
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({
@@ -91,6 +94,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   isPrivate = false,
   useMyLocation = true,
   onUpdatePrivacySettings,
+  socialMediaHandles,
+  onRefreshSocialHandles,
+  onOpenBubblePicker,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
@@ -279,11 +285,14 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           onOpenLanguage={openLanguageModal}
           onOpenNotifications={() => setIsNotifModalOpen(true)}
           onOpenPermissions={onOpenSettingsModal}
+          onOpenBubblePicker={onOpenBubblePicker}
           onOpenAccountStatus={onOpenAccountStatus}
           onOpenRequestVerification={onOpenRequestVerification}
           onOpenBlockedUsers={() => setIsBlockedModalOpen(true)}
           onOpenSupportTickets={() => setIsSupportTicketsOpen(true)}
           onOpenHelpCenter={() => handleOpenHelpCenter('default')}
+          socialMediaHandles={socialMediaHandles}
+          onRefreshSocialHandles={onRefreshSocialHandles}
           onSignOut={onSignOut}
         />
       ) : (

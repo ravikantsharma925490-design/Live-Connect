@@ -34,12 +34,30 @@ type AuthMode = 'login' | 'signup';
 interface AuthPageProps {
   onGoogleSignIn?: (payload?: { credential?: string; accessToken?: string }) => Promise<any>;
   onEmailOrUsernameLogin?: (identifier: string, password: string) => Promise<any>;
-  onSendSignupOtp?: (email: string) => Promise<{ success: boolean; cooldownSeconds?: number }>;
+  onGetSignupVerificationStatus?: () => Promise<{
+    mode: 'otp' | 'verification_link';
+    smtpConfigured: boolean;
+    limitReached: boolean;
+    dailyUsed: number;
+    dailyLimit: number;
+    remaining: number;
+  }>;
+  onSendSignupOtp?: (email: string) => Promise<{
+    success: boolean;
+    mode?: 'otp' | 'verification_link';
+    cooldownSeconds?: number;
+    linkModeToken?: string;
+    reason?: string;
+    dailyUsed?: number;
+    dailyLimit?: number;
+  }>;
   onVerifySignupOtp?: (email: string, otpCode: string) => Promise<{ success: boolean; otpToken: string }>;
   onSignUpWithEmailOtp?: (details: {
     email: string;
     password: string;
-    otpToken: string;
+    verificationMode?: 'otp' | 'link';
+    otpToken?: string;
+    linkModeToken?: string;
     username: string;
     displayName: string;
     country: string;
@@ -59,6 +77,7 @@ interface AuthPageProps {
 export const AuthPage: React.FC<AuthPageProps> = ({
   onGoogleSignIn,
   onEmailOrUsernameLogin,
+  onGetSignupVerificationStatus,
   onSendSignupOtp,
   onVerifySignupOtp,
   onSignUpWithEmailOtp,
@@ -111,6 +130,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [otpVerifiedToken, setOtpVerifiedToken] = useState<string | null>(null);
   const [verifiedEmailLocked, setVerifiedEmailLocked] = useState<string>('');
   const [otpCooldown, setOtpCooldown] = useState(0);
+  const [verificationMode, setVerificationMode] = useState<'otp' | 'link'>('otp');
+  const [linkModeToken, setLinkModeToken] = useState<string | null>(null);
+  const [linkFallbackReason, setLinkFallbackReason] = useState<string | null>(null);
 
   // Profile fields inline on Sign Up
   const [displayName, setDisplayName] = useState('');
@@ -144,6 +166,25 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     return () => revokeBlobPreview();
   }, []);
 
+  // Check whether daily OTP limit (500) is already reached when entering Sign Up
+  useEffect(() => {
+    if (mode !== 'signup' || !onGetSignupVerificationStatus) return;
+    let active = true;
+    void onGetSignupVerificationStatus()
+      .then((status) => {
+        if (!active) return;
+        if (status?.mode === 'verification_link') {
+          setVerificationMode('link');
+          setLinkFallbackReason(status.limitReached ? 'daily_limit_reached' : 'smtp_not_configured');
+          setOtpSent(false);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [mode, onGetSignupVerificationStatus]);
+
   // OTP resend cooldown countdown
   useEffect(() => {
     if (otpCooldown <= 0) return;
@@ -153,11 +194,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     return () => clearInterval(id);
   }, [otpCooldown]);
 
-  // Reset OTP state if user changes email after sending/verifying
+  // Reset OTP / link token if user changes email after sending/verifying
   useEffect(() => {
     const clean = signupEmail.trim().toLowerCase();
     if (verifiedEmailLocked && clean !== verifiedEmailLocked) {
       setOtpVerifiedToken(null);
+      setLinkModeToken(null);
       setVerifiedEmailLocked('');
       setOtpSent(false);
       setOtpCode('');
@@ -377,12 +419,28 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     try {
       if (onSendSignupOtp) {
         const res = await onSendSignupOtp(cleanEmail);
-        setOtpSent(true);
-        setOtpVerifiedToken(null);
-        setVerifiedEmailLocked('');
-        setOtpCode('');
-        setOtpCooldown(res?.cooldownSeconds || 60);
-        setStatusNotice(`6-digit verification code sent to ${cleanEmail}. Check your inbox or spam folder.`);
+        if (res?.mode === 'verification_link') {
+          setVerificationMode('link');
+          setLinkModeToken(res.linkModeToken || null);
+          setLinkFallbackReason(res.reason || 'daily_limit_reached');
+          setVerifiedEmailLocked(cleanEmail);
+          setOtpSent(false);
+          setOtpVerifiedToken(null);
+          setOtpCode('');
+          setStatusNotice(
+            'Daily OTP limit reached! No 6-digit code is needed — click Create Account below and a verification link will be sent directly to your email.'
+          );
+        } else {
+          setVerificationMode('otp');
+          setLinkModeToken(null);
+          setLinkFallbackReason(null);
+          setOtpSent(true);
+          setOtpVerifiedToken(null);
+          setVerifiedEmailLocked('');
+          setOtpCode('');
+          setOtpCooldown(res?.cooldownSeconds || 60);
+          setStatusNotice(`6-digit verification code sent to ${cleanEmail}. Check your inbox or spam folder.`);
+        }
       }
     } catch (err: any) {
       if (err?.retryAfterSeconds) {
@@ -437,7 +495,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       setLocalError('Please enter a valid email address.');
       return;
     }
-    if (!otpVerifiedToken || verifiedEmailLocked !== cleanEmail) {
+    const usingLinkMode = verificationMode === 'link';
+    if (!usingLinkMode && (!otpVerifiedToken || verifiedEmailLocked !== cleanEmail)) {
       setLocalError('Please verify your email with the 6-digit OTP first.');
       return;
     }
@@ -506,10 +565,28 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       }
 
       if (onSignUpWithEmailOtp) {
+        let activeLinkToken = linkModeToken || undefined;
+        if (usingLinkMode && (!activeLinkToken || verifiedEmailLocked !== cleanEmail) && onSendSignupOtp) {
+          const modeRes = await onSendSignupOtp(cleanEmail);
+          if (modeRes?.mode === 'otp') {
+            setVerificationMode('otp');
+            setOtpSent(true);
+            setOtpCooldown(modeRes.cooldownSeconds || 60);
+            setStatusNotice(`6-digit verification code sent to ${cleanEmail}. Please verify it first.`);
+            setLoading(false);
+            return;
+          }
+          activeLinkToken = modeRes?.linkModeToken;
+          setLinkModeToken(activeLinkToken || null);
+          setVerifiedEmailLocked(cleanEmail);
+        }
+
         await onSignUpWithEmailOtp({
           email: cleanEmail,
           password: signupPassword,
-          otpToken: otpVerifiedToken,
+          verificationMode: usingLinkMode ? 'link' : 'otp',
+          otpToken: usingLinkMode ? undefined : otpVerifiedToken || undefined,
+          linkModeToken: usingLinkMode ? activeLinkToken : undefined,
           username: cleanUser,
           displayName: displayName.trim(),
           country,
@@ -1005,11 +1082,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                 </div>
               </div>
 
-              {/* Email + 6-Digit OTP Verification */}
+              {/* Email + 6-Digit OTP or Automatic Verification Link Fallback */}
               <div className="space-y-3 pt-1">
                 <div>
                   <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
-                    Email (Gmail) & 6-Digit Verification <span className="text-red-400">*</span>
+                    {verificationMode === 'link'
+                      ? 'Email (Gmail) — Verification Link Mode'
+                      : 'Email (Gmail) & 6-Digit Verification'}{' '}
+                    <span className="text-red-400">*</span>
                   </label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <div className="relative flex-1">
@@ -1029,39 +1109,53 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                         <CheckCircle2 className="w-4 h-4 text-emerald-400 absolute end-3.5 top-1/2 -translate-y-1/2" />
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleSendOtp}
-                      disabled={otpSending || otpCooldown > 0 || isOtpVerified}
-                      className={`min-h-[44px] px-4 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                        isOtpVerified
-                          ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 cursor-default'
-                          : 'bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50'
-                      }`}
-                    >
-                      {otpSending ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Sending...</span>
-                        </>
-                      ) : isOtpVerified ? (
-                        <>
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Verified</span>
-                        </>
-                      ) : otpCooldown > 0 ? (
-                        <span>Resend in {otpCooldown}s</span>
-                      ) : otpSent ? (
-                        <span>Resend OTP</span>
-                      ) : (
-                        <span>Send OTP</span>
-                      )}
-                    </button>
+                    {verificationMode === 'link' ? (
+                      <div className="min-h-[44px] px-4 rounded-xl bg-sky-500/15 text-sky-300 border border-sky-500/30 text-xs font-bold whitespace-nowrap flex items-center justify-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                        <span>Link Mode Active</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleSendOtp}
+                        disabled={otpSending || otpCooldown > 0 || isOtpVerified}
+                        className={`min-h-[44px] px-4 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                          isOtpVerified
+                            ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 cursor-default'
+                            : 'bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50'
+                        }`}
+                      >
+                        {otpSending ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Sending...</span>
+                          </>
+                        ) : isOtpVerified ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Verified</span>
+                          </>
+                        ) : otpCooldown > 0 ? (
+                          <span>Resend in {otpCooldown}s</span>
+                        ) : otpSent ? (
+                          <span>Resend OTP</span>
+                        ) : (
+                          <span>Send OTP</span>
+                        )}
+                      </button>
+                    )}
                   </div>
+                  {verificationMode === 'link' && (
+                    <p className="text-[11px] text-sky-300/90 mt-1.5 leading-relaxed">
+                      {linkFallbackReason === 'daily_limit_reached'
+                        ? 'Daily OTP limit (500/day) has been reached. A verification link will automatically be sent to this email when you click Create Account.'
+                        : 'Email link verification is active. A verification link will automatically be sent to this email when you click Create Account.'}
+                    </p>
+                  )}
                 </div>
 
                 {/* 6-Digit OTP Entry Row */}
-                {otpSent && !isOtpVerified && (
+                {verificationMode === 'otp' && otpSent && !isOtpVerified && (
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-0.5">
                     <input
                       type="text"

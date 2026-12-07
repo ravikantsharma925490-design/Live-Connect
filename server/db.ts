@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { DEFAULT_BUBBLE_ID, isValidBubbleId } from '../src/lib/chatBubbles';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'liveconnect.db');
@@ -615,6 +616,7 @@ ensureColumn('profiles', 'city', 'TEXT');
 ensureColumn('profiles', 'region', 'TEXT');
 ensureColumn('profiles', 'location_source', 'TEXT');
 ensureColumn('profiles', 'use_my_location', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('profiles', 'bubble_style', "TEXT DEFAULT 'default'");
 
 ensureColumn('families', 'is_suspended', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('families', 'suspended_reason', 'TEXT');
@@ -634,6 +636,8 @@ ensureColumn('conversation_members', 'theme_id', "TEXT NOT NULL DEFAULT 'default
 ensureColumn('conversations', 'disappearing_seconds', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('conversations', 'theme_id', "TEXT NOT NULL DEFAULT 'default'");
 ensureColumn('messages', 'expires_at', 'TEXT');
+ensureColumn('messages', 'bubble_style', 'TEXT');
+ensureColumn('family_messages', 'bubble_style', 'TEXT');
 
 ensureColumn('sessions', 'token_scope', "TEXT NOT NULL DEFAULT 'full'");
 ensureColumn('sessions', 'device_id', 'TEXT');
@@ -701,6 +705,151 @@ initSettingStmt.run('warning_auto_action', 'suspend', 'system', initNow);
 initSettingStmt.run('warning_suspend_days', '7', 'system', initNow);
 initSettingStmt.run('official_chat_moderators_enabled', 'false', 'system', initNow);
 
+export type SocialHandleIconType =
+  | 'instagram_custom'
+  | 'liveconnect'
+  | 'youtube'
+  | 'twitter'
+  | 'telegram'
+  | 'website';
+
+export interface SocialMediaHandleRecord {
+  id: string;
+  name: string;
+  handle: string;
+  url: string;
+  iconType: SocialHandleIconType;
+  enabled: boolean;
+}
+
+export const DEFAULT_SOCIAL_MEDIA_HANDLES: SocialMediaHandleRecord[] = [
+  {
+    id: 'instagram',
+    name: 'Instagram',
+    handle: '@liveconnect',
+    url: '',
+    iconType: 'instagram_custom',
+    enabled: true,
+  },
+  {
+    id: 'liveconnect',
+    name: 'LiveConnect',
+    handle: '@liveconnect.app',
+    url: '',
+    iconType: 'liveconnect',
+    enabled: true,
+  },
+];
+
+const VALID_SOCIAL_ICON_TYPES = new Set<SocialHandleIconType>([
+  'instagram_custom',
+  'liveconnect',
+  'youtube',
+  'twitter',
+  'telegram',
+  'website',
+]);
+
+export function sanitizeSocialHandleUrl(
+  rawUrl: unknown
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) return { ok: true, url: '' };
+  if (trimmed.length > 500) {
+    return { ok: false, error: 'Social media link URL cannot exceed 500 characters.' };
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+  if (hasScheme && !/^https?:\/\//i.test(trimmed)) {
+    return { ok: false, error: 'Only http:// or https:// links are allowed.' };
+  }
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed.replace(/^\/+/, '')}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Only http:// or https:// links are allowed.' };
+    }
+    if (!parsed.hostname || !parsed.hostname.includes('.')) {
+      return { ok: false, error: `Invalid URL "${trimmed}". Please enter a full domain link.` };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, error: `Invalid URL "${trimmed}". Please check the link format.` };
+  }
+}
+
+export function normalizeSocialMediaHandlesInput(
+  input: unknown
+): { ok: true; handles: SocialMediaHandleRecord[] } | { ok: false; error: string } {
+  if (!Array.isArray(input)) {
+    return { ok: false, error: 'Social media handles must be a list.' };
+  }
+  if (input.length === 0) {
+    return { ok: false, error: 'Keep at least one social media handle entry.' };
+  }
+  if (input.length > 15) {
+    return { ok: false, error: 'Maximum 15 social media handles are allowed.' };
+  }
+
+  const seenIds = new Set<string>();
+  const normalized: SocialMediaHandleRecord[] = [];
+
+  for (let i = 0; i < input.length; i++) {
+    const item = input[i] as Record<string, unknown> | null;
+    if (!item || typeof item !== 'object') {
+      return { ok: false, error: 'Invalid social handle item.' };
+    }
+
+    const name = String(item.name ?? '').trim().slice(0, 48);
+    if (!name) {
+      return { ok: false, error: `Handle #${i + 1} requires a display name (e.g. Instagram).` };
+    }
+
+    const handle = String(item.handle ?? '').trim().slice(0, 80);
+    const urlCheck = sanitizeSocialHandleUrl(item.url);
+    if ('error' in urlCheck) {
+      return { ok: false, error: `${name}: ${urlCheck.error}` };
+    }
+
+    const rawId = String(item.id ?? name)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40);
+    let safeId = rawId || `social_${i + 1}`;
+    while (seenIds.has(safeId)) {
+      safeId = `${safeId}_${i + 1}`;
+    }
+    seenIds.add(safeId);
+
+    const iconRaw = String(item.iconType ?? 'website') as SocialHandleIconType;
+    const iconType: SocialHandleIconType = VALID_SOCIAL_ICON_TYPES.has(iconRaw)
+      ? iconRaw
+      : safeId.includes('insta')
+        ? 'instagram_custom'
+        : safeId.includes('liveconnect')
+          ? 'liveconnect'
+          : 'website';
+
+    normalized.push({
+      id: safeId,
+      name,
+      handle,
+      url: urlCheck.url,
+      iconType,
+      enabled: item.enabled !== false,
+    });
+  }
+
+  return { ok: true, handles: normalized };
+}
+
+initSettingStmt.run(
+  'social_media_handles',
+  JSON.stringify(DEFAULT_SOCIAL_MEDIA_HANDLES),
+  'system',
+  initNow
+);
+
 export interface DbUserRow {
   id: string;
   email: string;
@@ -754,6 +903,7 @@ export interface DbProfileRow {
   b2_file_name: string | null;
   is_verified: number;
   is_online: number;
+  bubble_style?: string | null;
   last_seen: string;
   created_at: string;
   updated_at: string;
@@ -872,6 +1022,10 @@ export function formatProfile(
     is_verified: Boolean(userRow?.is_verified || row.is_verified),
     is_private: Boolean(row.is_private),
     is_online: isAccountHiddenStatus(userRow?.status) ? false : Boolean(row.is_online),
+    bubble_style:
+      row.bubble_style && isValidBubbleId(row.bubble_style)
+        ? row.bubble_style
+        : DEFAULT_BUBBLE_ID,
     last_seen: row.last_seen,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -1072,6 +1226,7 @@ export function upsertProfile(data: {
   b2_file_id?: string | null;
   b2_file_name?: string | null;
   is_online?: boolean;
+  bubble_style?: string | null;
   last_seen?: string;
 }) {
   const existing = db.prepare('SELECT * FROM profiles WHERE id = ?').get(data.id) as unknown as
@@ -1085,6 +1240,13 @@ export function upsertProfile(data: {
 
   const toBit = (val: boolean | number | undefined, fallback: number) =>
     val === undefined ? fallback : val ? 1 : 0;
+
+  const resolvedBubbleStyle =
+    data.bubble_style && isValidBubbleId(data.bubble_style)
+      ? data.bubble_style
+      : existing?.bubble_style && isValidBubbleId(existing.bubble_style)
+        ? existing.bubble_style
+        : DEFAULT_BUBBLE_ID;
 
   if (existing) {
     db.prepare(`
@@ -1109,6 +1271,7 @@ export function upsertProfile(data: {
         b2_file_id = ?,
         b2_file_name = ?,
         is_online = ?,
+        bubble_style = ?,
         last_seen = ?,
         updated_at = ?
       WHERE id = ?
@@ -1135,6 +1298,7 @@ export function upsertProfile(data: {
       data.b2_file_id !== undefined ? data.b2_file_id : existing.b2_file_id,
       data.b2_file_name !== undefined ? data.b2_file_name : existing.b2_file_name,
       data.is_online !== undefined ? (data.is_online ? 1 : 0) : existing.is_online,
+      resolvedBubbleStyle,
       data.last_seen || nowIso,
       nowIso,
       data.id
@@ -1146,8 +1310,8 @@ export function upsertProfile(data: {
         email, phone_number, phone_hash, age, is_private, find_friends_enabled,
         city, region, location_source, use_my_location,
         cloudinary_public_id, b2_file_id, b2_file_name,
-        is_online, last_seen, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_online, bubble_style, last_seen, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       data.id,
       cleanUsername,
@@ -1170,12 +1334,35 @@ export function upsertProfile(data: {
       data.b2_file_id ?? null,
       data.b2_file_name ?? null,
       data.is_online ? 1 : 0,
+      resolvedBubbleStyle,
       data.last_seen || nowIso,
       nowIso,
       nowIso
     );
   }
   return getProfileById(data.id)!;
+}
+
+export function getProfileBubbleStyle(userId: string): string {
+  if (!userId) return DEFAULT_BUBBLE_ID;
+  const row = db
+    .prepare('SELECT bubble_style FROM profiles WHERE id = ? LIMIT 1')
+    .get(userId) as { bubble_style?: string | null } | undefined;
+  const raw = row?.bubble_style;
+  return raw && isValidBubbleId(raw) ? raw : DEFAULT_BUBBLE_ID;
+}
+
+export function updateProfileBubbleStyle(userId: string, bubbleId: string): string {
+  if (!isValidBubbleId(bubbleId)) {
+    throw new Error('Invalid bubble style id');
+  }
+  const nowIso = new Date().toISOString();
+  db.prepare('UPDATE profiles SET bubble_style = ?, updated_at = ? WHERE id = ?').run(
+    bubbleId,
+    nowIso,
+    userId
+  );
+  return bubbleId;
 }
 
 export function handleOwnerDepartureFromFamilies(userId: string) {
@@ -1323,6 +1510,18 @@ export function setAppSetting(key: string, value: string, updatedBy: string) {
   db.prepare(
     'INSERT OR REPLACE INTO app_settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)'
   ).run(key, String(value), updatedBy, new Date().toISOString());
+}
+
+export function getSocialMediaHandles(): SocialMediaHandleRecord[] {
+  const raw = getAppSetting('social_media_handles', '');
+  if (!raw) return DEFAULT_SOCIAL_MEDIA_HANDLES;
+  try {
+    const parsed = JSON.parse(raw);
+    const res = normalizeSocialMediaHandlesInput(parsed);
+    return res.ok ? res.handles : DEFAULT_SOCIAL_MEDIA_HANDLES;
+  } catch {
+    return DEFAULT_SOCIAL_MEDIA_HANDLES;
+  }
 }
 
 export function listBannedWords() {

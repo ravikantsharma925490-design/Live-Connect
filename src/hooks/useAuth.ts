@@ -6,6 +6,7 @@ import {
   getRedirectResult,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile as updateFirebaseProfile,
   deleteUser,
@@ -43,6 +44,8 @@ import {
 import { restGetDocument } from '@/src/lib/firebase/restFallback';
 import { getClientDeviceId } from '@/src/lib/deviceId';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
+import { fetchMyBubbleStyle, saveMyBubbleStyle, setCachedBubbleStyle } from '@/src/lib/bubbleStyleApi';
+import { DEFAULT_BUBBLE_ID } from '@/src/lib/chatBubbles';
 
 export const SESSION_STORAGE_KEY = 'liveconnect_session_token';
 export const APPEAL_TOKEN_STORAGE_KEY = 'liveconnect_appeal_token';
@@ -244,6 +247,8 @@ export function useAuth() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
   const [onboardingUser, setOnboardingUser] = useState<AuthUser | null>(null);
+  const [needsEmailLinkVerification, setNeedsEmailLinkVerification] = useState(false);
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
   const [profileCheckPending, setProfileCheckPending] = useState(false);
   const [bannedUntilDate, setBannedUntilDate] = useState<string | null>(null);
   const [suspensionInfo, setSuspensionInfo] = useState<SuspensionInfo | null>(null);
@@ -295,6 +300,8 @@ export function useAuth() {
       updateProfileState(null);
       setNeedsOnboarding(false);
       setOnboardingUser(null);
+      setNeedsEmailLinkVerification(false);
+      setPendingVerificationEmail(null);
       setSelfMeta(null);
       setSelfMetaLoading(false);
       ipSyncedUserRef.current = null;
@@ -412,6 +419,13 @@ export function useAuth() {
             ipSyncedUserRef.current = userId;
             void syncIpLocationApi(headers);
           }
+        }
+        const serverBubbleId = await fetchMyBubbleStyle(userId, token);
+        if (profileRef.current && profileRef.current.id === userId && profileRef.current.bubble_style !== serverBubbleId) {
+          updateProfileState({
+            ...profileRef.current,
+            bubble_style: serverBubbleId,
+          });
         }
       } catch {
         // Non-fatal
@@ -551,6 +565,29 @@ export function useAuth() {
             }
             if (banData?.restoredNoticePending) {
               setRestoredNoticePending(true);
+            }
+            if (banData?.requiresEmailVerification) {
+              await fbUser.reload().catch(() => {});
+              const activeFbUser = auth.currentUser || fbUser;
+              if (activeFbUser.emailVerified) {
+                const freshTok = await activeFbUser.getIdToken(true).catch(() => token);
+                await fetch('/api/auth/signup/confirm-email-link', {
+                  method: 'POST',
+                  headers: buildAuthHeaders(freshTok, { 'Content-Type': 'application/json' }),
+                }).catch(() => null);
+                setNeedsEmailLinkVerification(false);
+                setPendingVerificationEmail(null);
+              } else {
+                setSession({ access_token: token });
+                updateUserState(mapFirebaseUserToAuthUser(activeFbUser));
+                setPendingVerificationEmail(banData.pendingVerificationEmail || activeFbUser.email || null);
+                setNeedsEmailLinkVerification(true);
+                setAuthError(null);
+                return;
+              }
+            } else {
+              setNeedsEmailLinkVerification(false);
+              setPendingVerificationEmail(null);
             }
           }
         } catch {}
@@ -698,6 +735,7 @@ export function useAuth() {
       }
       applyServerAuthPayload(data);
       if (data.profile && data.user?.id) {
+        setCachedBubbleStyle(data.user.id, data.profile.bubble_style || DEFAULT_BUBBLE_ID);
         await loadSelfMetaAndSyncLocation(data.user.id, token);
       }
     } catch (err: any) {
@@ -1338,6 +1376,31 @@ export function useAuth() {
     }
   };
 
+  const getSignupVerificationStatus = async () => {
+    const res = await fetch('/api/auth/signup/verification-status', {
+      headers: buildAuthHeaders(null),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        mode: 'otp' as const,
+        smtpConfigured: true,
+        limitReached: false,
+        dailyUsed: 0,
+        dailyLimit: 500,
+        remaining: 500,
+      };
+    }
+    return data as {
+      mode: 'otp' | 'verification_link';
+      smtpConfigured: boolean;
+      limitReached: boolean;
+      dailyUsed: number;
+      dailyLimit: number;
+      remaining: number;
+    };
+  };
+
   const sendSignupOtp = async (email: string) => {
     setAuthError(null);
     const res = await fetch('/api/auth/signup/send-otp', {
@@ -1352,7 +1415,16 @@ export function useAuth() {
       (err as any).code = data?.code;
       throw err;
     }
-    return data as { success: true; cooldownSeconds: number; expiresInMinutes: number };
+    return data as {
+      success: true;
+      mode?: 'otp' | 'verification_link';
+      cooldownSeconds?: number;
+      expiresInMinutes?: number;
+      linkModeToken?: string;
+      reason?: string;
+      dailyUsed?: number;
+      dailyLimit?: number;
+    };
   };
 
   const verifySignupOtp = async (email: string, otpCode: string) => {
@@ -1375,7 +1447,9 @@ export function useAuth() {
   const signUpWithEmailOtp = async (details: {
     email: string;
     password: string;
-    otpToken: string;
+    verificationMode?: 'otp' | 'link';
+    otpToken?: string;
+    linkModeToken?: string;
     username: string;
     displayName: string;
     country: string;
@@ -1390,6 +1464,7 @@ export function useAuth() {
     setAuthError(null);
     const cleanEmail = details.email.trim().toLowerCase();
     const cleanUsername = details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    const verificationMode = details.verificationMode === 'link' ? 'link' : 'otp';
 
     // Step 1: Server-side precheck before creating Firebase Auth user
     const preRes = await fetch('/api/auth/signup/precheck', {
@@ -1397,7 +1472,9 @@ export function useAuth() {
       headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         email: cleanEmail,
+        verificationMode,
         otpToken: details.otpToken,
+        linkModeToken: details.linkModeToken,
         username: cleanUsername,
         displayName: details.displayName.trim(),
         country: details.country,
@@ -1427,6 +1504,10 @@ export function useAuth() {
         ...(details.avatarUrl ? { photoURL: details.avatarUrl } : {}),
       }).catch(() => {});
 
+      if (verificationMode === 'link') {
+        await sendEmailVerification(createdFbUser);
+      }
+
       const [fsUsernameCheck, fsPhoneCheck] = await Promise.all([
         checkUsernameAvailabilityFs(cleanUsername, createdFbUser.uid),
         preData.phoneHash
@@ -1450,7 +1531,9 @@ export function useAuth() {
         body: JSON.stringify({
           email: cleanEmail,
           password: details.password,
+          verificationMode,
           otpToken: details.otpToken,
+          linkModeToken: details.linkModeToken,
           username: cleanUsername,
           displayName: details.displayName.trim(),
           country: details.country,
@@ -1482,7 +1565,7 @@ export function useAuth() {
 
       signupInProgressRef.current = false;
       await resolveFirebaseUser(createdFbUser);
-      return { success: true };
+      return { success: true, verificationMode };
     } catch (err: any) {
       if (createdFbUser) {
         await deleteUser(createdFbUser).catch(() => {});
@@ -1503,9 +1586,49 @@ export function useAuth() {
       if (code === 'auth/invalid-email') {
         throw new Error('Please enter a valid email address.');
       }
+      if (code === 'auth/too-many-requests') {
+        throw new Error('Too many verification requests right now. Please wait a minute and try again.');
+      }
       throw new Error(err?.message || 'Failed to create your account. Please try again.');
     }
   };
+
+  const checkEmailLinkVerification = useCallback(async (): Promise<{ verified: boolean }> => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) return { verified: false };
+    await fbUser.reload();
+    const updatedUser = auth.currentUser || fbUser;
+    if (!updatedUser.emailVerified) {
+      return { verified: false };
+    }
+    const idToken = await updatedUser.getIdToken(true);
+    const res = await fetch('/api/auth/signup/confirm-email-link', {
+      method: 'POST',
+      headers: buildAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || 'Could not confirm email verification.');
+    }
+    setNeedsEmailLinkVerification(false);
+    setPendingVerificationEmail(null);
+    await resolveFirebaseUser(updatedUser);
+    return { verified: true };
+  }, [resolveFirebaseUser]);
+
+  const resendEmailVerificationLink = useCallback(async () => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      throw new Error('Please log in again to resend the verification link.');
+    }
+    await fbUser.reload().catch(() => {});
+    if (auth.currentUser?.emailVerified) {
+      await checkEmailLinkVerification();
+      return { alreadyVerified: true };
+    }
+    await sendEmailVerification(fbUser);
+    return { alreadyVerified: false };
+  }, [checkEmailLinkVerification]);
 
   const signInWithEmailOrUsername = async (identifier: string, password: string) => {
     setAuthError(null);
@@ -1628,6 +1751,22 @@ export function useAuth() {
       !selfMeta.profileCompleted
   );
 
+  const updateBubbleStyle = useCallback(
+    async (id: string): Promise<string> => {
+      const uid = profileRef.current?.id || user?.id || null;
+      const savedId = await saveMyBubbleStyle(id, uid);
+      if (profileRef.current) {
+        updateProfileState({
+          ...profileRef.current,
+          bubble_style: savedId,
+          updated_at: new Date().toISOString(),
+        });
+      }
+      return savedId;
+    },
+    [updateProfileState, user?.id]
+  );
+
   return {
     user,
     profile,
@@ -1636,9 +1775,12 @@ export function useAuth() {
     authError,
     setAuthError,
     signInWithGoogle,
+    getSignupVerificationStatus,
     sendSignupOtp,
     verifySignupOtp,
     signUpWithEmailOtp,
+    checkEmailLinkVerification,
+    resendEmailVerificationLink,
     signInWithEmailOrUsername,
     sendPasswordResetLink,
     loginWithTruecaller,
@@ -1646,6 +1788,8 @@ export function useAuth() {
     signOut,
     needsOnboarding,
     needsCompleteProfile,
+    needsEmailLinkVerification,
+    pendingVerificationEmail,
     selfMeta,
     selfMetaLoading,
     onboardingUser,
@@ -1659,6 +1803,7 @@ export function useAuth() {
     updatePrivateDetails,
     updatePrivacyAndFriendSettings,
     updateProfile,
+    updateBubbleStyle,
     refreshProfile,
   };
 }

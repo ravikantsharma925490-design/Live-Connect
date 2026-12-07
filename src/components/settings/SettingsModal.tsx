@@ -16,16 +16,36 @@ import {
   ShieldCheck,
   Lock,
   MapPin,
+  Share2,
+  ExternalLink,
+  Palette,
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
-import { Profile } from '@/src/types';
+import { Profile, SocialMediaHandleItem } from '@/src/types';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
+import { SocialHandleLogo } from '@/src/components/settings/SocialHandleLogo';
+import { DEFAULT_SOCIAL_MEDIA_HANDLES } from '@/src/lib/bannedWordsCheck';
+import { getBubbleStyle } from '@/src/lib/chatBubbles';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { deleteFirebaseAccountDataFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
 import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
 import { useLanguage } from '@/src/lib/LanguageContext';
+
+function getSafeSocialUrl(raw?: string | null): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -39,6 +59,9 @@ interface SettingsModalProps {
   isPrivate?: boolean;
   useMyLocation?: boolean;
   onUpdatePrivacySettings?: (payload: { isPrivate?: boolean; useMyLocation?: boolean }) => Promise<any>;
+  socialMediaHandles?: SocialMediaHandleItem[];
+  onRefreshSocialHandles?: () => Promise<void> | void;
+  onOpenBubblePicker?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -53,8 +76,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isPrivate = false,
   useMyLocation = true,
   onUpdatePrivacySettings,
+  socialMediaHandles,
+  onRefreshSocialHandles,
+  onOpenBubblePicker,
 }) => {
   const { t } = useLanguage();
+  const visibleHandles = (
+    socialMediaHandles && socialMediaHandles.length > 0
+      ? socialMediaHandles
+      : DEFAULT_SOCIAL_MEDIA_HANDLES
+  ).filter((item) => item.enabled !== false);
   // User-controlled explicit toggle states (default OFF until user turns them ON)
   const [micEnabled, setMicEnabled] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -84,7 +115,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
 
   useEffect(() => {
-    if (!isOpen) {
+    if (isOpen) {
+      if (onRefreshSocialHandles) void onRefreshSocialHandles();
+    } else {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
@@ -95,7 +128,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setDeleteConfirmText('');
       setDeleteError(null);
     }
-  }, [isOpen]);
+  }, [isOpen, onRefreshSocialHandles]);
 
   if (!isOpen) return null;
 
@@ -565,6 +598,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
+          {/* Chat Bubble */}
+          {onOpenBubblePicker && (
+            <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800">
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenBubblePicker();
+                }}
+                className="w-full p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0 text-start">
+                  <div className="p-2.5 rounded-2xl shrink-0 bg-pink-500/10 text-pink-600 dark:text-pink-400">
+                    <Palette className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                      {t('title.chatBubble', 'Chat Bubble')}
+                    </h4>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 truncate">
+                      {t(
+                        `bubbleStyle.name.${getBubbleStyle(currentUser?.bubble_style).id}`,
+                        getBubbleStyle(currentUser?.bubble_style).name
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 rtl:rotate-180" />
+              </button>
+            </div>
+          )}
+
           {/* Account Status */}
           {onOpenAccountStatus && (
             <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
@@ -683,6 +748,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Bottom Section: Social Media Handles */}
+          {visibleHandles.length > 0 && (
+            <div className="pt-4 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
+              <div className="flex items-center gap-2">
+                <Share2 className="w-3.5 h-3.5 text-sky-500" />
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
+                  Social Media Handles
+                </h4>
+              </div>
+              <div className="space-y-2">
+                {visibleHandles.map((item) => {
+                  const safeUrl = getSafeSocialUrl(item.url);
+                  if (safeUrl) {
+                    return (
+                      <a
+                        key={item.id}
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center justify-between gap-3 transition-colors"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <SocialHandleLogo iconType={item.iconType} size="md" />
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                              {item.name}
+                            </div>
+                            {item.handle && (
+                              <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                                {item.handle}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <ExternalLink className="w-4 h-4 text-sky-500 shrink-0" />
+                      </a>
+                    );
+                  }
+                  return (
+                    <div
+                      key={item.id}
+                      className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3 opacity-75"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <SocialHandleLogo iconType={item.iconType} size="md" />
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                            {item.name}
+                          </div>
+                          <div className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                            {item.handle ? `${item.handle} · Link coming soon` : 'Link coming soon'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Footer */}

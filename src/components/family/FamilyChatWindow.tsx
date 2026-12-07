@@ -54,6 +54,7 @@ interface FamilyChatWindowProps {
   onShareInviteToDm?: (conversationId: string, inviteText: string) => Promise<void>;
   onBack: () => void;
   onFamilyListChanged: () => void;
+  onOpenBubblePicker?: () => void;
 }
 
 export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
@@ -64,6 +65,7 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
   onShareInviteToDm,
   onBack,
   onFamilyListChanged,
+  onOpenBubblePicker,
 }) => {
   const { t, currentLanguage } = useLanguage();
   const {
@@ -223,6 +225,10 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
         reactions: fm.reactions || {},
         mentions: fm.mentions || [],
         is_pinned: fm.isPinned,
+        media_type: fm.isDeleted
+          ? null
+          : fm.mediaType || (fm.type && fm.type !== 'text' ? fm.type : null),
+        bubble_style: fm.isDeleted ? null : fm.bubbleStyle || null,
       };
       return { raw: fm, adapted };
     });
@@ -652,6 +658,7 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
                           defaultTargetLang={activeTargetLang}
                           autoTranslate={translationSettings.autoTranslate}
                           onOpenTranslatePicker={handleOpenTranslatePicker}
+                          onOpenBubblePicker={onOpenBubblePicker}
                         />
                       </React.Fragment>
                     );

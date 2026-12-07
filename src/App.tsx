@@ -36,6 +36,7 @@ import { TermsConditions } from '@/src/components/legal/TermsConditions';
 import { PrivacyPolicy } from '@/src/components/legal/PrivacyPolicy';
 import { DeleteAccountPage } from '@/src/components/legal/DeleteAccountPage';
 import { OnboardingScreen } from '@/src/components/auth/OnboardingScreen';
+import { VerifyEmailLinkScreen } from '@/src/components/auth/VerifyEmailLinkScreen';
 import { CompleteProfileModal } from '@/src/components/auth/CompleteProfileModal';
 import { AddFriendsScreen } from '@/src/components/friends/AddFriendsScreen';
 import { LocationPermissionPromptModal } from '@/src/components/friends/LocationPermissionPromptModal';
@@ -53,6 +54,8 @@ import { getAuthHeaders } from '@/src/lib/authHeader';
 import { isFamilyMembershipMuted } from '@/src/lib/family/constants';
 import { isConversationMuted } from '@/src/lib/conversationState';
 import { initAppTheme, applyAppTheme } from '@/src/lib/theme';
+import { BubbleStylePickerModal } from '@/src/components/chat/BubbleStylePickerModal';
+import { useLanguage } from '@/src/lib/LanguageContext';
 import { Profile, Message, UserReportSource } from '@/src/types';
 
 // Ensures the cinematic launch animation plays strictly once on cold app launch
@@ -78,13 +81,18 @@ function LiveConnectApp() {
     authError,
     setAuthError,
     signInWithGoogle,
+    getSignupVerificationStatus,
     sendSignupOtp,
     verifySignupOtp,
     signUpWithEmailOtp,
+    checkEmailLinkVerification,
+    resendEmailVerificationLink,
     signInWithEmailOrUsername,
     sendPasswordResetLink,
     signOut,
     needsOnboarding,
+    needsEmailLinkVerification,
+    pendingVerificationEmail,
     onboardingUser,
     profileCheckPending,
     bannedUntilDate,
@@ -98,11 +106,20 @@ function LiveConnectApp() {
     updatePrivateDetails,
     updatePrivacyAndFriendSettings,
     updateProfile,
+    updateBubbleStyle,
     refreshProfile,
   } = useAuth();
+  const { t } = useLanguage();
 
   const readyUserId =
-    !authLoading && !profileCheckPending && user && profile && !needsOnboarding ? user.id : undefined;
+    !authLoading &&
+    !profileCheckPending &&
+    user &&
+    profile &&
+    !needsOnboarding &&
+    !needsEmailLinkVerification
+      ? user.id
+      : undefined;
 
   const [appConfig, setAppConfig] = useState<AppConfigSnapshot | null>(null);
 
@@ -281,7 +298,15 @@ function LiveConnectApp() {
   const [isBlockedModalOpen, setIsBlockedModalOpen] = useState(false);
   const [isAccountStatusOpen, setIsAccountStatusOpen] = useState(false);
   const [isRequestVerificationOpen, setIsRequestVerificationOpen] = useState(false);
+  const [isBubblePickerOpen, setIsBubblePickerOpen] = useState(false);
+  const [bubbleToast, setBubbleToast] = useState<string | null>(null);
   const [showAddFriends, setShowAddFriends] = useState(false);
+
+  useEffect(() => {
+    if (!bubbleToast) return;
+    const timer = setTimeout(() => setBubbleToast(null), 2600);
+    return () => clearTimeout(timer);
+  }, [bubbleToast]);
   const [addFriendsInitialRequests, setAddFriendsInitialRequests] = useState(false);
   const [showLocationPrompt, setShowLocationPrompt] = useState(false);
   const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
@@ -556,6 +581,17 @@ function LiveConnectApp() {
     );
   }
 
+  if (user && needsEmailLinkVerification) {
+    return (
+      <VerifyEmailLinkScreen
+        email={pendingVerificationEmail || user.email || ''}
+        onCheckVerified={checkEmailLinkVerification}
+        onResendLink={resendEmailVerificationLink}
+        onSignOut={signOut}
+      />
+    );
+  }
+
   // Unauthenticated view (Support public standalone view of Terms & Privacy for App Store / Play Store Review)
   if (!user || (!profile && !needsOnboarding)) {
     if (typeof window !== 'undefined') {
@@ -591,6 +627,7 @@ function LiveConnectApp() {
         <AuthPage
           onGoogleSignIn={signInWithGoogle}
           onEmailOrUsernameLogin={signInWithEmailOrUsername}
+          onGetSignupVerificationStatus={getSignupVerificationStatus}
           onSendSignupOtp={sendSignupOtp}
           onVerifySignupOtp={verifySignupOtp}
           onSignUpWithEmailOtp={signUpWithEmailOtp}
@@ -720,6 +757,7 @@ function LiveConnectApp() {
             getRelationStatus={socialRelations.getRelationStatus}
             onFollow={socialRelations.followUser}
             onUnblock={socialRelations.unblockUser}
+            onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
             onReportUser={(peer, conversationId, reportedMessage) => {
               setReportingTarget({
                 user: peer,
@@ -809,6 +847,7 @@ function LiveConnectApp() {
             onSearchUsers={filteredSearchUsers}
             onShareInviteToDm={handleShareInviteToDm}
             onRefreshFamilies={refreshFamilies}
+            onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
           />
         )}
 
@@ -843,6 +882,9 @@ function LiveConnectApp() {
             isPrivate={Boolean(selfMeta?.isPrivate ?? profile?.is_private)}
             useMyLocation={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
             onUpdatePrivacySettings={updatePrivacyAndFriendSettings}
+            socialMediaHandles={appConfig?.socialMediaHandles}
+            onRefreshSocialHandles={refreshAppConfig}
+            onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
           />
         )}
       </main>
@@ -1088,6 +1130,9 @@ function LiveConnectApp() {
         isPrivate={Boolean(selfMeta?.isPrivate ?? profile?.is_private)}
         useMyLocation={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
         onUpdatePrivacySettings={updatePrivacyAndFriendSettings}
+        socialMediaHandles={appConfig?.socialMediaHandles}
+        onRefreshSocialHandles={refreshAppConfig}
+        onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
       />
 
       <AddFriendsScreen
@@ -1162,6 +1207,24 @@ function LiveConnectApp() {
       />
 
       <LanguageSelectorModal />
+
+      <BubbleStylePickerModal
+        isOpen={isBubblePickerOpen}
+        currentStyleId={profile?.bubble_style}
+        onClose={() => setIsBubblePickerOpen(false)}
+        onSave={async (styleId) => {
+          await updateBubbleStyle(styleId);
+          setBubbleToast(t('toast.bubbleStyleSaved', 'Chat bubble style updated'));
+        }}
+      />
+
+      {bubbleToast && (
+        <Toast
+          type="success"
+          message={bubbleToast}
+          onClose={() => setBubbleToast(null)}
+        />
+      )}
 
       {/* Global Call Error Toast */}
       {callError && (

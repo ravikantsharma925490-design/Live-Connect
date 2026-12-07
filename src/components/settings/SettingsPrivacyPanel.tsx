@@ -18,10 +18,17 @@ import {
   AlertTriangle,
   Loader2,
   Check,
+  Share2,
+  ExternalLink,
+  Copy,
+  Palette,
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
-import { Profile, VerificationRequestStatus } from '@/src/types';
+import { Profile, SocialMediaHandleItem, VerificationRequestStatus } from '@/src/types';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
+import { SocialHandleLogo } from '@/src/components/settings/SocialHandleLogo';
+import { DEFAULT_SOCIAL_MEDIA_HANDLES } from '@/src/lib/bannedWordsCheck';
+import { getBubbleStyle } from '@/src/lib/chatBubbles';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
 import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
@@ -29,7 +36,27 @@ import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { deleteFirebaseAccountDataFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 
-type SettingsSubView = 'menu' | 'account_privacy' | 'appearance' | 'delete_account' | 'logout';
+type SettingsSubView =
+  | 'menu'
+  | 'account_privacy'
+  | 'appearance'
+  | 'social_handles'
+  | 'delete_account'
+  | 'logout';
+
+function getSafeSocialUrl(raw?: string | null): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 interface SettingsPrivacyPanelProps {
   isOpen: boolean;
@@ -45,11 +72,14 @@ interface SettingsPrivacyPanelProps {
   onOpenLanguage: () => void;
   onOpenNotifications: () => void;
   onOpenPermissions: () => void;
+  onOpenBubblePicker?: () => void;
   onOpenAccountStatus?: () => void;
   onOpenRequestVerification?: () => void;
   onOpenBlockedUsers: () => void;
   onOpenSupportTickets: () => void;
   onOpenHelpCenter: () => void;
+  socialMediaHandles?: SocialMediaHandleItem[];
+  onRefreshSocialHandles?: () => Promise<void> | void;
   onSignOut: () => void;
 }
 
@@ -67,22 +97,32 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   onOpenLanguage,
   onOpenNotifications,
   onOpenPermissions,
+  onOpenBubblePicker,
   onOpenAccountStatus,
   onOpenRequestVerification,
   onOpenBlockedUsers,
   onOpenSupportTickets,
   onOpenHelpCenter,
+  socialMediaHandles,
+  onRefreshSocialHandles,
   onSignOut,
 }) => {
   const { currentLanguage, t } = useLanguage();
   const [subView, setSubView] = useState<SettingsSubView>('menu');
   const [savingKey, setSavingKey] = useState<'private' | 'location' | null>(null);
   const [privacyError, setPrivacyError] = useState<string | null>(null);
+  const [copiedHandleId, setCopiedHandleId] = useState<string | null>(null);
 
   // Delete account state
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const visibleHandles = (
+    socialMediaHandles && socialMediaHandles.length > 0
+      ? socialMediaHandles
+      : DEFAULT_SOCIAL_MEDIA_HANDLES
+  ).filter((item) => item.enabled !== false);
 
   if (!isOpen) return null;
 
@@ -178,11 +218,13 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
       ? 'Account Privacy'
       : subView === 'appearance'
         ? 'Appearance'
-        : subView === 'delete_account'
-          ? 'Delete Account'
-          : subView === 'logout'
-            ? 'Log Out'
-            : 'Settings & Privacy';
+        : subView === 'social_handles'
+          ? 'Social Media Handles'
+          : subView === 'delete_account'
+            ? 'Delete Account'
+            : subView === 'logout'
+              ? 'Log Out'
+              : 'Settings & Privacy';
 
   return (
     <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden animate-in fade-in">
@@ -409,6 +451,33 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                   <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
                 </button>
 
+                {/* Tab: Chat Bubble */}
+                {onOpenBubblePicker && (
+                  <button
+                    type="button"
+                    onClick={onOpenBubblePicker}
+                    className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="p-2.5 rounded-2xl bg-pink-500/10 text-pink-600 dark:text-pink-400 shrink-0">
+                        <Palette className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-pink-600 transition-colors">
+                          {t('title.chatBubble', 'Chat Bubble')}
+                        </h5>
+                        <p className="text-xs text-neutral-500">
+                          {t(
+                            `bubbleStyle.name.${getBubbleStyle(currentUser?.bubble_style).id}`,
+                            getBubbleStyle(currentUser?.bubble_style).name
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                  </button>
+                )}
+
                 {/* Tab: Notifications */}
                 <button
                   type="button"
@@ -553,6 +622,51 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                     </div>
                   </div>
                   <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0" />
+                </button>
+              </div>
+
+              {/* Section 5 (Bottom): Social Media Handles */}
+              <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden divide-y divide-neutral-100 dark:divide-neutral-800">
+                <div className="px-5 py-3.5 bg-neutral-50/70 dark:bg-neutral-800/30">
+                  <h4 className="text-xs font-bold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider">
+                    Official Channels
+                  </h4>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubView('social_handles');
+                    if (onRefreshSocialHandles) void onRefreshSocialHandles();
+                  }}
+                  className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="p-2.5 rounded-2xl bg-sky-500/10 text-sky-600 dark:text-sky-400 shrink-0">
+                      <Share2 className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-sky-600 dark:group-hover:text-sky-400 transition-colors">
+                        Social Media Handles
+                      </h5>
+                      <p className="text-xs text-neutral-500 truncate">
+                        Instagram, LiveConnect &amp; official links
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="hidden sm:flex items-center -space-x-1.5">
+                      {visibleHandles.slice(0, 2).map((h) => (
+                        <SocialHandleLogo
+                          key={h.id}
+                          iconType={h.iconType}
+                          size="sm"
+                          className="w-7 h-7 rounded-lg ring-2 ring-white dark:ring-neutral-900"
+                        />
+                      ))}
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                  </div>
                 </button>
               </div>
             </>
@@ -755,6 +869,99 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                 </div>
                 {isDarkMode && <Check className="w-5 h-5 text-blue-500" />}
               </button>
+            </div>
+          )}
+
+          {/* SUB-VIEW 2B: SOCIAL MEDIA HANDLES */}
+          {subView === 'social_handles' && (
+            <div className="space-y-4">
+              <div className="p-5 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
+                <div>
+                  <h3 className="text-base font-extrabold text-neutral-900 dark:text-neutral-100">
+                    Connect with LiveConnect
+                  </h3>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+                    Follow our official social handles for updates, community highlights, and announcements.
+                  </p>
+                </div>
+
+                {visibleHandles.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-neutral-500">
+                    No social media handles are configured right now.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {visibleHandles.map((item) => {
+                      const safeUrl = getSafeSocialUrl(item.url);
+                      const isCopied = copiedHandleId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <SocialHandleLogo iconType={item.iconType} size="lg" />
+                            <div className="min-w-0">
+                              <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                                {item.name}
+                              </h4>
+                              {item.handle && (
+                                <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                                  {item.handle}
+                                </p>
+                              )}
+                              {!safeUrl && (
+                                <p className="text-[11px] text-neutral-400 dark:text-neutral-500 mt-0.5">
+                                  Link not added yet
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          {safeUrl && (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await navigator.clipboard.writeText(safeUrl);
+                                    setCopiedHandleId(item.id);
+                                    setTimeout(() => setCopiedHandleId(null), 2000);
+                                  } catch {}
+                                }}
+                                className="min-h-[40px] px-3 py-2 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-700 dark:text-neutral-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                                title="Copy link"
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="min-h-[40px] px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-colors"
+                              >
+                                <span>Open</span>
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

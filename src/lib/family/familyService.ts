@@ -32,6 +32,8 @@ import {
 } from '@/src/lib/firebase/restFallback';
 import { generateUUID } from '@/src/lib/utils';
 import { validateTextAgainstBannedWords, reportTelemetry } from '@/src/lib/bannedWordsCheck';
+import { fetchMyBubbleStyle, isPlainTextMessageForBubble } from '@/src/lib/bubbleStyleApi';
+import { isValidBubbleId } from '@/src/lib/chatBubbles';
 import {
   computeMutedUntilIso,
   FAMILY_LARGE_THRESHOLD,
@@ -136,6 +138,7 @@ function mapFsMessage(id: string, d: any): FamilyMessage & { seenCount?: number 
     content: d.isDeleted ? 'This message was deleted' : d.content || '',
     mediaUrl: d.isDeleted ? null : d.mediaUrl || null,
     mediaType: d.isDeleted ? null : d.mediaType || null,
+    bubbleStyle: d.isDeleted ? null : isValidBubbleId(d.bubbleStyle) ? d.bubbleStyle : null,
     cloudinaryPublicId: d.isDeleted ? null : d.cloudinaryPublicId || null,
     b2FileId: d.isDeleted ? null : d.b2FileId || null,
     b2FileName: d.isDeleted ? null : d.b2FileName || null,
@@ -1808,6 +1811,15 @@ export async function sendFamilyMessage(params: {
             ? "I'm Safe check-in"
             : finalContent.slice(0, 160);
 
+  const plainTextEligible = isPlainTextMessageForBubble({
+    content: finalContent,
+    type: msgType,
+    media_type: params.mediaType,
+  });
+  const resolvedBubbleStyle = plainTextEligible
+    ? await fetchMyBubbleStyle(params.user.id)
+    : null;
+
   try {
     // STRICT 1-WRITE-PER-MESSAGE into shared families/{familyId}/messages/{msgId}
     await setDoc(doc(db, 'families', params.family.id, 'messages', msgId), {
@@ -1824,6 +1836,7 @@ export async function sendFamilyMessage(params: {
       content: finalContent,
       mediaUrl: params.mediaUrl || null,
       mediaType: params.mediaType || null,
+      bubbleStyle: resolvedBubbleStyle,
       cloudinaryPublicId: params.cloudinaryPublicId || null,
       b2FileId: params.b2FileId || null,
       b2FileName: params.b2FileName || null,
@@ -1836,6 +1849,9 @@ export async function sendFamilyMessage(params: {
             content: params.replyToMessage.isDeleted
               ? 'This message was deleted'
               : params.replyToMessage.content.slice(0, 140),
+            bubbleStyle: params.replyToMessage.isDeleted
+              ? null
+              : params.replyToMessage.bubbleStyle || null,
           }
         : null,
       mentions: validMentions,
@@ -1888,6 +1904,7 @@ export async function sendFamilyMessage(params: {
       content: finalContent,
       mediaUrl: params.mediaUrl || null,
       mediaType: params.mediaType || null,
+      bubbleStyle: resolvedBubbleStyle,
       cloudinaryPublicId: params.cloudinaryPublicId || null,
       b2FileId: params.b2FileId || null,
       b2FileName: params.b2FileName || null,
@@ -1898,6 +1915,7 @@ export async function sendFamilyMessage(params: {
             senderId: params.replyToMessage.senderId,
             senderName: params.replyToMessage.senderName,
             content: params.replyToMessage.content,
+            bubbleStyle: params.replyToMessage.bubbleStyle || null,
           }
         : null,
       mentions: validMentions,

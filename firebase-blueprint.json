@@ -16,6 +16,7 @@
         "isPublic": { "type": "boolean" },
         "isVerified": { "type": "boolean" },
         "isPrivate": { "type": "boolean" },
+        "bubbleStyle": { "type": "string", "maxLength": 32 },
         "lastSeen": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -207,6 +208,7 @@
         "cloudinaryPublicId": { "type": "string", "maxLength": 256 },
         "b2FileId": { "type": "string", "maxLength": 256 },
         "b2FileName": { "type": "string", "maxLength": 256 },
+        "bubbleStyle": { "type": "string", "maxLength": 32 },
         "expiresAt": { "type": "string", "maxLength": 64 },
         "isRead": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -510,6 +512,7 @@
         "cloudinaryPublicId": { "type": "string", "maxLength": 256 },
         "b2FileId": { "type": "string", "maxLength": 256 },
         "b2FileName": { "type": "string", "maxLength": 256 },
+        "bubbleStyle": { "type": "string", "maxLength": 32 },
         "replyToMessageId": { "type": "string", "maxLength": 128 },
         "replyToMessage": { "type": "object" },
         "mentions": { "type": "array" },
@@ -629,6 +632,10 @@
         "warningThreshold": { "type": "number" },
         "warningAutoAction": { "type": "string", "enum": ["suspend", "ban"] },
         "warningSuspendDays": { "type": "number" },
+        "socialMediaHandles": {
+          "type": "array",
+          "description": "Official social media handle links managed by Super Admin."
+        },
         "updatedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

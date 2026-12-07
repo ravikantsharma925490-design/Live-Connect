@@ -41,6 +41,7 @@ interface FamilyTabProps {
   onRefreshFamilies: () => void;
   externalJoinOpen?: boolean;
   onCloseExternalJoin?: () => void;
+  onOpenBubblePicker?: () => void;
 }
 
 export const FamilyTab: React.FC<FamilyTabProps> = ({
@@ -57,6 +58,7 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
   onSearchUsers,
   onShareInviteToDm,
   onRefreshFamilies,
+  onOpenBubblePicker,
 }) => {
   const { t } = useLanguage();
   const [searchQuery, setSearchQuery] = useState('');
@@ -351,6 +353,7 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
           onShareInviteToDm={onShareInviteToDm}
           onBack={() => onSelectFamily(null)}
           onFamilyListChanged={onRefreshFamilies}
+          onOpenBubblePicker={onOpenBubblePicker}
         />
       </div>
 

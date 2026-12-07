@@ -32,6 +32,7 @@ import {
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { validateTextAgainstBannedWords, reportTelemetry } from '@/src/lib/bannedWordsCheck';
 import { isMessageExpired } from '@/src/lib/messageContentUtils';
+import { getCachedBubbleStyle, isPlainTextMessageForBubble } from '@/src/lib/bubbleStyleApi';
 
 export type ClientMessage = Message & {
   client_id?: string;
@@ -390,6 +391,7 @@ export function useMessages(
               prev[i].created_at === m.created_at &&
               Boolean(prev[i].is_read) === Boolean(m.is_read) &&
               Boolean(prev[i].is_pending) === Boolean(m.is_pending) &&
+              (prev[i].bubble_style || null) === (m.bubble_style || null) &&
               prev[i].sender?.id === m.sender?.id &&
               JSON.stringify(prev[i].reactions || null) === JSON.stringify(m.reactions || null)
           );
@@ -993,6 +995,7 @@ export function useMessages(
                   if (
                     Boolean(existing.is_read) !== Boolean(srvMsg.is_read) ||
                     existing.content !== srvMsg.content ||
+                    (existing.bubble_style || null) !== (srvMsg.bubble_style || null) ||
                     JSON.stringify(existing.reactions || null) !== JSON.stringify(srvMsg.reactions || null)
                   ) {
                     prevMap.set(srvMsg.id, {
@@ -1155,6 +1158,11 @@ export function useMessages(
       const nowIso = new Date(safeNowMs).toISOString();
       const tempId = generateUUID();
 
+      const isPlainText = isPlainTextMessageForBubble({ content: processedContent });
+      const optimisticBubbleStyle = isPlainText
+        ? getCachedBubbleStyle(currentUserId, senderProfile?.bubble_style)
+        : null;
+
       const optimisticMessage: ClientMessage = {
         id: tempId,
         client_id: tempId,
@@ -1163,6 +1171,7 @@ export function useMessages(
         conversation_id: conversationId,
         sender_id: currentUserId,
         content: processedContent,
+        bubble_style: optimisticBubbleStyle,
         created_at: nowIso,
         updated_at: nowIso,
         sender: senderProfile,
@@ -1236,11 +1245,12 @@ export function useMessages(
 
       try {
         const authHeaders = await getAuthHeaders();
+        const { bubble_style: _ignoreClientBubbleStyle, ...outboundMessage } = optimisticMessage;
         const relayRes = await fetch('/api/messages/send', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
-            message: optimisticMessage,
+            message: outboundMessage,
             conversationId,
             receiverId,
             recipientId: receiverId,

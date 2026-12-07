@@ -41,6 +41,8 @@ import {
 } from '@/src/types';
 import { generateUUID, getDeterministicDirectConvId } from '@/src/lib/utils';
 import { CHAT_THEME_MAP } from '@/src/lib/chatThemes';
+import { fetchMyBubbleStyle, isPlainTextMessageForBubble } from '@/src/lib/bubbleStyleApi';
+import { isValidBubbleId } from '@/src/lib/chatBubbles';
 import {
   SharedMediaItem,
   SharedMediaTabType,
@@ -69,6 +71,7 @@ export function publicProfileDocToProfile(data: Record<string, any>, fallbackId?
     country: data.country ?? null,
     is_verified: Boolean(data.isVerified ?? data.is_verified),
     is_private: Boolean(data.isPrivate ?? data.is_private),
+    bubble_style: isValidBubbleId(data.bubbleStyle ?? data.bubble_style) ? (data.bubbleStyle ?? data.bubble_style) : 'default',
     is_online: Boolean(data.isOnline),
     last_seen: tsToIso(data.lastSeen),
     created_at: tsToIso(data.createdAt),
@@ -93,6 +96,7 @@ export function inboxMessageDocToMessage(data: Record<string, any>): Message {
     reactions: data.reactions || undefined,
     mentions: Array.isArray(data.mentions) ? data.mentions : undefined,
     media_type: mediaType,
+    bubble_style: !isSystem && isValidBubbleId(data.bubbleStyle) ? data.bubbleStyle : null,
     expires_at: data.expiresAt || null,
     sender:
       !isSystem && (data.senderDisplayName || data.senderUsername)
@@ -1888,6 +1892,15 @@ export async function sendMessageToFirestoreFs(params: {
     ? mentions.filter((m): m is string => typeof m === 'string').slice(0, 20)
     : [];
 
+  const plainTextEligible = isPlainTextMessageForBubble({
+    content: cleanContent,
+    media_type: mediaType,
+    isSystemMessage: isSystemMsg,
+  });
+  const resolvedBubbleStyle = plainTextEligible
+    ? await fetchMyBubbleStyle(senderId)
+    : null;
+
   memberIds.forEach((mUid) => {
     const msgData: Record<string, any> = {
       id: messageId,
@@ -1904,6 +1917,7 @@ export async function sendMessageToFirestoreFs(params: {
       cloudinaryPublicId: sanitizeOptionalStr(cloudinaryPublicId, 256),
       b2FileId: sanitizeOptionalStr(b2FileId, 256),
       b2FileName: sanitizeOptionalStr(b2FileName, 256),
+      bubbleStyle: resolvedBubbleStyle,
       expiresAt: expiresAtIso,
       isRead: isSystemMsg ? true : !isPeerChat && mUid === senderId,
     };
@@ -1997,6 +2011,7 @@ export async function sendMessageToFirestoreFs(params: {
     updated_at: nowIso,
     sender: isSystemMsg ? undefined : senderProfile,
     media_type: mediaType || null,
+    bubble_style: resolvedBubbleStyle,
     expires_at: expiresAtIso,
     is_read: isSystemMsg,
     reply_to_message_id: isSystemMsg ? null : replyToMessageId || null,

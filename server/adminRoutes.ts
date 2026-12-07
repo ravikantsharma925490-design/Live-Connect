@@ -12,6 +12,8 @@ import {
   revokeAllSessionsForUser,
   getAppSetting,
   setAppSetting,
+  getSocialMediaHandles,
+  normalizeSocialMediaHandlesInput,
   listBannedWords,
   resolveEffectiveAdminRole,
   SUPER_ADMIN_EMAIL,
@@ -31,6 +33,7 @@ import {
   fsRestListCollection,
   fsRestListAllCollection,
   fsRestCommitBatchWrites,
+  fsRestGetDoc,
   fsRestSetOrPatchDoc,
   fsRestDeleteDoc,
 } from './firestoreRest';
@@ -1990,9 +1993,42 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   });
 
   // ------------------------------------------------------------------
-  // FEATURE 8 & 9 SETTINGS: MAINTENANCE MODE & WARNING THRESHOLD (Super Admin)
+  // FEATURE 8 & 9 SETTINGS: MAINTENANCE MODE, SOCIAL HANDLES & WARNING THRESHOLD (Super Admin)
   // ------------------------------------------------------------------
-  router.get('/settings', requireRoles('super_admin'), (_req, res) => {
+  async function syncAppConfigToFirestore(idToken: string | null | undefined, adminId: string) {
+    const maintenanceMode = getAppSetting('maintenance_mode', 'false') === 'true';
+    const maintenanceMessage = getAppSetting(
+      'maintenance_message',
+      'LiveConnect is currently undergoing scheduled maintenance. Please check back shortly.'
+    );
+    await fsRestSetOrPatchDoc(idToken, 'app_config/settings', {
+      id: 'settings',
+      maintenanceMode,
+      maintenanceMessage,
+      officialChatModeratorsEnabled: isOfficialChatModeratorsEnabled(),
+      socialMediaHandles: getSocialMediaHandles(),
+      updatedBy: adminId,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  router.get('/settings', requireRoles('super_admin'), async (req, res) => {
+    const idToken = (req as any).firebaseIdToken as string | null;
+    if (idToken) {
+      const fsSettings = await fsRestGetDoc(idToken, 'app_config/settings');
+      if (fsSettings && Array.isArray(fsSettings.socialMediaHandles)) {
+        const currentHandles = getSocialMediaHandles();
+        const currentAllBlank = currentHandles.every((h) => !h.url);
+        const fsCheck = normalizeSocialMediaHandlesInput(fsSettings.socialMediaHandles);
+        if (fsCheck.ok && (currentAllBlank || fsCheck.handles.some((h) => Boolean(h.url)))) {
+          setAppSetting(
+            'social_media_handles',
+            JSON.stringify(fsCheck.handles),
+            String(fsSettings.updatedBy || 'firestore_sync')
+          );
+        }
+      }
+    }
     return res.json({
       maintenanceMode: getAppSetting('maintenance_mode', 'false') === 'true',
       maintenanceMessage: getAppSetting(
@@ -2003,6 +2039,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       warningAutoAction: getAppSetting('warning_auto_action', 'suspend'),
       warningSuspendDays: Number(getAppSetting('warning_suspend_days', '7')) || 7,
       officialChatModeratorsEnabled: isOfficialChatModeratorsEnabled(),
+      socialMediaHandles: getSocialMediaHandles(),
     });
   });
 
@@ -2027,15 +2064,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       setAppSetting('maintenance_mode', isEnabled ? 'true' : 'false', adminId);
       setAppSetting('maintenance_message', cleanMessage, adminId);
 
-      const nowIso = new Date().toISOString();
-      await fsRestSetOrPatchDoc(idToken, 'app_config/settings', {
-        id: 'settings',
-        maintenanceMode: isEnabled,
-        maintenanceMessage: cleanMessage,
-        officialChatModeratorsEnabled: isOfficialChatModeratorsEnabled(),
-        updatedBy: adminId,
-        updatedAt: nowIso,
-      });
+      await syncAppConfigToFirestore(idToken, adminId);
 
       writeAuditLog({
         adminId,
@@ -2058,21 +2087,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
 
       setAppSetting('official_chat_moderators_enabled', isEnabled ? 'true' : 'false', adminId);
 
-      const maintenanceMode = getAppSetting('maintenance_mode', 'false') === 'true';
-      const maintenanceMessage = getAppSetting(
-        'maintenance_message',
-        'LiveConnect is currently undergoing scheduled maintenance. Please check back shortly.'
-      );
-
-      const nowIso = new Date().toISOString();
-      await fsRestSetOrPatchDoc(idToken, 'app_config/settings', {
-        id: 'settings',
-        maintenanceMode,
-        maintenanceMessage,
-        officialChatModeratorsEnabled: isEnabled,
-        updatedBy: adminId,
-        updatedAt: nowIso,
-      });
+      await syncAppConfigToFirestore(idToken, adminId);
 
       writeAuditLog({
         adminId,
@@ -2087,6 +2102,32 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       return res.json({ success: true, officialChatModeratorsEnabled: isEnabled });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to update Official Chat moderator access' });
+    }
+  });
+
+  router.post('/settings/social-handles', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const adminId = (req as any).adminUserId as string;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const validation = normalizeSocialMediaHandlesInput(req.body?.handles);
+      if ('error' in validation) {
+        return res.status(400).json({ error: validation.error });
+      }
+
+      setAppSetting('social_media_handles', JSON.stringify(validation.handles), adminId);
+      await syncAppConfigToFirestore(idToken, adminId);
+
+      writeAuditLog({
+        adminId,
+        targetUserId: 'social_media_handles',
+        action: 'update_social_handles',
+        reason: `Updated ${validation.handles.length} social media handle(s)`,
+        details: { handles: validation.handles.map((h) => ({ id: h.id, name: h.name, url: h.url, enabled: h.enabled })) },
+      });
+
+      return res.json({ success: true, socialMediaHandles: validation.handles });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to save social media handles' });
     }
   });
 

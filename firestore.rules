@@ -128,7 +128,7 @@ service cloud.firestore {
     // ====================================================================
     function isValidPublicProfile(data, userId) {
       return data.keys().hasAll(['id', 'username', 'displayName', 'isOnline', 'isPublic', 'lastSeen', 'createdAt', 'updatedAt']) &&
-             data.keys().hasOnly(['id', 'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country', 'isOnline', 'isPublic', 'isVerified', 'isPrivate', 'lastSeen', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country', 'isOnline', 'isPublic', 'isVerified', 'isPrivate', 'bubbleStyle', 'lastSeen', 'createdAt', 'updatedAt']) &&
              data.id == userId &&
              isValidId(data.id) &&
              data.username is string && data.username.size() >= 3 && data.username.size() <= 32 && data.username.matches('^[a-z0-9_]+$') &&
@@ -137,6 +137,7 @@ service cloud.firestore {
              isOptionalString(data, 'bio', 300) &&
              isOptionalString(data, 'gender', 32) &&
              isOptionalString(data, 'country', 64) &&
+             isOptionalString(data, 'bubbleStyle', 32) &&
              data.isOnline is bool &&
              data.isPublic is bool && data.isPublic == true &&
              (!('isVerified' in data) || data.isVerified is bool) &&
@@ -311,7 +312,7 @@ service cloud.firestore {
              data.keys().hasOnly([
                'id', 'conversationId', 'senderId', 'senderDisplayName', 'senderUsername', 'senderAvatarUrl',
                'content', 'replyToMessageId', 'reactions', 'mentions', 'mediaType',
-               'cloudinaryPublicId', 'b2FileId', 'b2FileName', 'expiresAt', 'isRead', 'createdAt', 'updatedAt'
+               'cloudinaryPublicId', 'b2FileId', 'b2FileName', 'bubbleStyle', 'expiresAt', 'isRead', 'createdAt', 'updatedAt'
              ]) &&
              data.id == msgId && isValidId(data.id) &&
              data.conversationId == convId && isValidId(data.conversationId) &&
@@ -327,6 +328,7 @@ service cloud.firestore {
              isOptionalString(data, 'cloudinaryPublicId', 256) &&
              isOptionalString(data, 'b2FileId', 256) &&
              isOptionalString(data, 'b2FileName', 256) &&
+             isOptionalString(data, 'bubbleStyle', 32) &&
              isOptionalString(data, 'expiresAt', 64) &&
              data.isRead is bool &&
              data.createdAt is timestamp &&
@@ -617,7 +619,7 @@ service cloud.firestore {
                         incoming().updatedAt == request.time &&
                         incoming().diff(existing()).affectedKeys().hasOnly([
                           'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country',
-                          'isOnline', 'isPrivate', 'lastSeen', 'updatedAt'
+                          'isOnline', 'isPrivate', 'bubbleStyle', 'lastSeen', 'updatedAt'
                         ])) ||
                        (isAdmin() &&
                         incoming().id == existing().id &&

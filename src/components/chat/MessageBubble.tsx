@@ -27,12 +27,16 @@ import {
   Crown,
   Shield,
   Eye,
+  Palette,
 } from 'lucide-react';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { FAMILY_QUICK_REACTIONS } from '@/src/lib/family/constants';
 import { WorldLanguage } from '@/src/lib/worldData';
 import { getCachedTranslation, translateChatText } from '@/src/lib/messageTranslation';
 import { ChatThemeConfig } from '@/src/lib/chatThemes';
+import { getBubbleStyle, isValidBubbleId } from '@/src/lib/chatBubbles';
+import { isPlainTextMessageForBubble } from '@/src/lib/bubbleStyleApi';
+import { StyledBubble, isBubbleTextDark } from './StyledBubble';
 
 // WhatsApp-style accurate SVG call icons
 const WhatsAppMissedVoiceIcon = ({ className }: { className?: string }) => (
@@ -606,6 +610,7 @@ interface MessageBubbleProps {
   onShowSeenDetails?: (messageId: string) => void;
   chatTheme?: ChatThemeConfig;
   highlightQuery?: string;
+  onOpenBubblePicker?: () => void;
 }
 
 const SWIPE_REPLY_THRESHOLD = 52;
@@ -669,6 +674,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
   onShowSeenDetails,
   chatTheme,
   highlightQuery,
+  onOpenBubblePicker,
 }) => {
   const effectiveIsSystemMessage = isSystemMessage || message.media_type === 'system';
   const activeSentTheme = isMine && chatTheme && chatTheme.id !== 'default' ? chatTheme : undefined;
@@ -1378,6 +1384,29 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
         : textBody.trim()
       : '';
 
+  const isPlainTextBubbleEligible = isPlainTextMessageForBubble({
+    content: message.content,
+    media_type: message.media_type,
+    isSystemMessage: effectiveIsSystemMessage,
+    isSafeCheckIn,
+    isDeletedTombstone,
+  });
+
+  const customBubbleStyleId =
+    isPlainTextBubbleEligible &&
+    message.bubble_style &&
+    isValidBubbleId(message.bubble_style) &&
+    message.bubble_style !== 'default'
+      ? message.bubble_style
+      : null;
+
+  const customBubbleObj = customBubbleStyleId
+    ? getBubbleStyle(customBubbleStyleId)
+    : null;
+  const isCustomBubbleDarkText = customBubbleObj
+    ? isBubbleTextDark(customBubbleObj.textColor)
+    : false;
+
   const canCopyText = Boolean(copyableText);
 
   const handleTranslate = useCallback(
@@ -1456,10 +1485,12 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     } catch {}
   };
 
-  const renderTranslationBlock = (onColoredBubble: boolean) => {
+  const renderTranslationBlock = (onColoredBubble: boolean, darkTextOverride?: boolean) => {
     if (!showTranslation && !isTranslating && !translateError) return null;
     const activeLang = translation?.lang || resolvedTargetLang;
-    const onLightColored = onColoredBubble && isLightSentBubble;
+    const onLightColored =
+      onColoredBubble &&
+      (darkTextOverride !== undefined ? darkTextOverride : isLightSentBubble);
 
     return (
       <div
@@ -1625,13 +1656,20 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
 
   const swipeProgress = Math.min(1, Math.abs(swipeOffset) / SWIPE_REPLY_THRESHOLD);
 
-  const renderPinnedPill = (onColoredBubble: boolean) => {
+  const renderPinnedPill = (onColoredBubble: boolean, darkTextOverride?: boolean) => {
     if (!isPinned) return null;
+    const useDarkPill =
+      onColoredBubble &&
+      (darkTextOverride !== undefined ? darkTextOverride : isLightSentBubble);
     return (
       <span
         className={cn(
           'inline-flex items-center gap-0.5 font-semibold mr-1',
-          onColoredBubble ? 'text-amber-200' : 'text-amber-500 dark:text-amber-400'
+          useDarkPill
+            ? 'text-amber-700'
+            : onColoredBubble
+            ? 'text-amber-200'
+            : 'text-amber-500 dark:text-amber-400'
         )}
       >
         <Pin className="w-3 h-3 fill-current" />
@@ -1660,7 +1698,10 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     </div>
   );
 
-  const renderStatusTicksOrSeen = (onColoredBubble: boolean) => {
+  const renderStatusTicksOrSeen = (onColoredBubble: boolean, darkTextOverride?: boolean) => {
+    const useDarkInk =
+      onColoredBubble &&
+      (darkTextOverride !== undefined ? darkTextOverride : isLightSentBubble);
     if (isFamilyMode) {
       if (!isMine || seenCount <= 0) return null;
       return (
@@ -1672,7 +1713,11 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           }}
           className={cn(
             'inline-flex items-center gap-1 ml-1 text-[10px] font-medium underline decoration-dotted cursor-pointer',
-            onColoredBubble ? 'text-blue-100 hover:text-white' : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-700'
+            useDarkInk
+              ? 'text-black/70 hover:text-black'
+              : onColoredBubble
+              ? 'text-blue-100 hover:text-white'
+              : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-700'
           )}
           title="Seen count"
         >
@@ -1686,12 +1731,12 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
       <span className="inline-flex items-center ml-0.5">
         {message.is_read ? (
           <CheckCheck
-            className={cn('w-4 h-4', isLightSentBubble ? 'text-emerald-700' : 'text-green-300')}
+            className={cn('w-4 h-4', useDarkInk ? 'text-emerald-700' : 'text-green-300')}
             strokeWidth={2.5}
           />
         ) : (
           <Check
-            className={cn('w-3.5 h-3.5', isLightSentBubble ? 'text-neutral-700/70' : 'text-blue-200/70')}
+            className={cn('w-3.5 h-3.5', useDarkInk ? 'text-neutral-700/70' : 'text-blue-200/70')}
             strokeWidth={2}
           />
         )}
@@ -2104,6 +2149,60 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 )}
               </div>
             </div>
+          ) : customBubbleStyleId ? (
+            /* Render Styled Plain-Text Message Bubble */
+            <StyledBubble
+              styleId={customBubbleStyleId}
+              variant="message"
+              bodyClassName="text-sm leading-relaxed select-none [-webkit-touch-callout:none] transition-all"
+            >
+              {/* Quoted Reply Preview */}
+              {replyId && (
+                <div
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const el = document.getElementById(`msg-${replyId}`);
+                    if (el) {
+                      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      el.classList.add('ring-2', 'ring-amber-400', 'bg-amber-100/50', 'dark:bg-amber-900/40');
+                      setTimeout(() => {
+                        el.classList.remove('ring-2', 'ring-amber-400', 'bg-amber-100/50', 'dark:bg-amber-900/40');
+                      }, 2000);
+                    }
+                  }}
+                  className={cn(
+                    'mb-2 p-2 rounded-xl border-l-3 text-xs cursor-pointer select-none transition-all hover:opacity-90',
+                    isCustomBubbleDarkText
+                      ? 'bg-black/10 border-black/35 text-neutral-900'
+                      : 'bg-white/15 border-white/60 text-white'
+                  )}
+                >
+                  <div className="font-bold text-[11px] flex items-center gap-1 opacity-90">
+                    <Reply className={cn('w-3 h-3', isCustomBubbleDarkText ? 'text-neutral-800' : 'text-white')} />
+                    <span>{replySender}</span>
+                  </div>
+                  {replySnippet && (
+                    <div className="line-clamp-2 text-[11.5px] opacity-80 mt-0.5">
+                      {replySnippet}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <p className="whitespace-pre-wrap">{renderHighlightedText(textBody, highlightQuery)}</p>
+              {renderTranslationBlock(true, isCustomBubbleDarkText)}
+
+              <div
+                className={cn(
+                  'flex items-center justify-end gap-1 mt-1 text-[10px] select-none',
+                  isCustomBubbleDarkText ? 'text-black/60' : 'text-white/80'
+                )}
+              >
+                {renderPinnedPill(true, isCustomBubbleDarkText)}
+                <span>{formatTime(message.created_at)}</span>
+                {renderStatusTicksOrSeen(true, isCustomBubbleDarkText)}
+              </div>
+            </StyledBubble>
           ) : (
             /* Render Standard Text Message */
             <div
@@ -2349,6 +2448,20 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               >
                 <Share2 className="w-4 h-4 text-purple-500 shrink-0" />
                 <span>Forward</span>
+              </button>
+            )}
+
+            {isMine && !isDeletedTombstone && isPlainTextBubbleEligible && onOpenBubblePicker && (
+              <button
+                type="button"
+                onClick={() => {
+                  closeMenu();
+                  onOpenBubblePicker();
+                }}
+                className="w-full flex items-center gap-3 px-3.5 py-2.5 text-[14px] font-medium text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl transition-colors cursor-pointer"
+              >
+                <Palette className="w-4 h-4 text-pink-500 shrink-0" />
+                <span>{t('action.chatBubble', 'Chat Bubble')}</span>
               </button>
             )}
 

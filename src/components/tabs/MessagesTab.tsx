@@ -96,6 +96,7 @@ interface MessagesTabProps {
     conversationId?: string,
     reportedMessage?: ReportedMessageContext
   ) => void;
+  onOpenBubblePicker?: () => void;
 }
 
 type ActionMenuState =
@@ -145,6 +146,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   onFollow,
   onUnblock,
   onReportUser,
+  onOpenBubblePicker,
 }) => {
   const { t } = useLanguage();
   const [searchQuery, setSearchQuery] = useState('');
@@ -1211,6 +1213,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
             onFollow={onFollow}
             onUnblock={onUnblock}
             onReportUser={onReportUser}
+            onOpenBubblePicker={onOpenBubblePicker}
           />
         )}
       </div>

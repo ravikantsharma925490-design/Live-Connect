@@ -5,11 +5,13 @@ import {
   generateId,
   findUserById,
   getProfileById,
+  getProfileBubbleStyle,
   findMatchedBannedWords,
   recordActivityEvent,
   DbUserRow,
 } from './db';
 import { deleteAssetFromCloudinary } from './cloudinaryService';
+import { isValidBubbleId } from '../src/lib/chatBubbles';
 
 const MAX_MEMBERS = 5000;
 const LARGE_FAMILY_THRESHOLD = 50;
@@ -198,6 +200,11 @@ function formatMessageRow(row: any, seenCountMap?: Map<string, number>) {
     cloudinaryPublicId: row.is_deleted ? null : row.cloudinary_public_id || null,
     b2FileId: row.is_deleted ? null : row.b2_file_id || null,
     b2FileName: row.is_deleted ? null : row.b2_file_name || null,
+    bubbleStyle: row.is_deleted
+      ? null
+      : row.bubble_style && isValidBubbleId(row.bubble_style)
+        ? row.bubble_style
+        : null,
     replyToMessageId: row.reply_to_message_id || null,
     replyToMessage: replyTo,
     mentions: safeJsonParse<string[]>(row.mentions_json, []),
@@ -1726,7 +1733,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       let validReplyId: string | null = null;
       if (typeof replyToMessageId === 'string' && replyToMessageId.trim()) {
         const parent = db
-          .prepare('SELECT id, sender_id, sender_name, content, is_deleted FROM family_messages WHERE id = ? AND family_id = ? LIMIT 1')
+          .prepare('SELECT id, sender_id, sender_name, content, is_deleted, bubble_style FROM family_messages WHERE id = ? AND family_id = ? LIMIT 1')
           .get(replyToMessageId.trim(), familyId) as any;
         if (parent) {
           validReplyId = parent.id;
@@ -1735,9 +1742,18 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
             senderId: parent.sender_id,
             senderName: parent.sender_name,
             content: parent.is_deleted ? 'This message was deleted' : String(parent.content || '').slice(0, 140),
+            bubbleStyle: parent.is_deleted ? null : (parent.bubble_style && isValidBubbleId(parent.bubble_style) ? parent.bubble_style : null),
           };
         }
       }
+
+      const finalContentNoReply = finalContent.replace(/^\[REPLY:[^\]]+\]\s*/i, '').trim();
+      const isPlainTextForBubble =
+        msgType === 'text' &&
+        (!mediaType || mediaType === 'text') &&
+        Boolean(finalContentNoReply) &&
+        !/^\[(IMAGE|VOICE|VIDEO|STICKER|FILE|DOC|CALL_LOG):/i.test(finalContentNoReply);
+      const senderBubbleStyle = isPlainTextForBubble ? getProfileBubbleStyle(userId) : null;
 
       // Valid individual mentions only (never @everyone)
       const mentionIds: string[] = Array.isArray(mentions)
@@ -1764,9 +1780,9 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           INSERT INTO family_messages (
             id, family_id, sender_id, sender_name, sender_username, sender_avatar, sender_role, sender_relation_tag,
             type, content, media_url, media_type, cloudinary_public_id, b2_file_id, b2_file_name,
-            reply_to_message_id, reply_to_json, mentions_json, reactions_json, is_pinned, is_deleted,
+            bubble_style, reply_to_message_id, reply_to_json, mentions_json, reactions_json, is_pinned, is_deleted,
             safe_checkin_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 0, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 0, ?, ?, ?)
         `).run(
           msgId,
           familyId,
@@ -1783,6 +1799,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           cloudinaryPublicId || null,
           b2FileId || null,
           b2FileName || null,
+          senderBubbleStyle,
           validReplyId,
           replySnapshot ? JSON.stringify(replySnapshot) : null,
           JSON.stringify(mentionIds),
