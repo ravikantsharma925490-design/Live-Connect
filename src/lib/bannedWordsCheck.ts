@@ -95,12 +95,29 @@ export function matchBannedWordsLocally(
   };
 }
 
+async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs = 5000): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(input, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function fetchAppConfigSnapshot(includeAuth = true): Promise<AppConfigSnapshot | null> {
   try {
     const headers = includeAuth ? await getAuthHeaders().catch(() => ({})) : {};
-    const res = await fetch('/api/app/config', {
-      headers: { ...headers },
-    });
+    const res = await fetchWithTimeout(
+      '/api/app/config',
+      {
+        headers: { ...headers },
+      },
+      5000
+    );
     const data = await res.json().catch(() => null);
     if (res.status === 401 && data?.code === 'FORCE_LOGOUT') {
       return {
@@ -179,11 +196,15 @@ export async function validateTextAgainstBannedWords(text: string): Promise<{
 
   try {
     const headers = await getAuthHeaders().catch(() => ({}));
-    const res = await fetch('/api/moderation/check-text', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify({ text: input }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/moderation/check-text',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ text: input }),
+      },
+      5000
+    );
     if (res.ok) {
       const data = await res.json();
       const blocked = Boolean(data?.blocked);

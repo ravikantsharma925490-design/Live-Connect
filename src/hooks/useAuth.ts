@@ -111,6 +111,52 @@ function buildAuthHeaders(token?: string | null, extra?: Record<string, string>)
   };
 }
 
+function promiseWithTimeout<T>(promise: Promise<T>, timeoutMs: number, message = 'Request timed out'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(message) as Error & { code?: string };
+      err.code = 'deadline-exceeded';
+      reject(err);
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 12000
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(input, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error('Server request timed out. Please check your connection and try again.') as Error & {
+        code?: string;
+      };
+      timeoutErr.code = 'deadline-exceeded';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Helper: check if a username is available (Firestore when Firebase-signed-in, SQLite API otherwise)
 export async function checkUsernameAvailability(
   username: string,
@@ -129,21 +175,28 @@ export async function checkUsernameAvailability(
 
   if (auth.currentUser) {
     try {
-      return await checkUsernameAvailabilityFs(cleanUsername, excludeUserId || auth.currentUser.uid);
+      return await promiseWithTimeout(
+        checkUsernameAvailabilityFs(cleanUsername, excludeUserId || auth.currentUser.uid),
+        5000
+      );
     } catch {
-      // Fall through safely
+      // Fall through safely to server check
     }
   }
 
   try {
-    const res = await fetch('/api/auth/check-username', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: cleanUsername,
-        excludeUserId,
-      }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/auth/check-username',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: cleanUsername,
+          excludeUserId,
+        }),
+      },
+      6000
+    );
     if (res.ok) {
       const data = await res.json();
       if (data && typeof data.available === 'boolean') {
@@ -541,9 +594,13 @@ export function useAuth() {
 
         // Always verify SQLite live moderation status if backend knows this user
         try {
-          const banRes = await fetch('/api/auth/check-ban-status', {
-            headers: buildAuthHeaders(token),
-          });
+          const banRes = await fetchWithTimeout(
+            '/api/auth/check-ban-status',
+            {
+              headers: buildAuthHeaders(token),
+            },
+            8000
+          );
           if (banRes.status === 401) {
             const errBody = await banRes.json().catch(() => null);
             if (errBody?.code === 'FORCE_LOGOUT') {
@@ -567,14 +624,18 @@ export function useAuth() {
               setRestoredNoticePending(true);
             }
             if (banData?.requiresEmailVerification) {
-              await fbUser.reload().catch(() => {});
+              await promiseWithTimeout(fbUser.reload(), 6000).catch(() => {});
               const activeFbUser = auth.currentUser || fbUser;
               if (activeFbUser.emailVerified) {
                 const freshTok = await activeFbUser.getIdToken(true).catch(() => token);
-                await fetch('/api/auth/signup/confirm-email-link', {
-                  method: 'POST',
-                  headers: buildAuthHeaders(freshTok, { 'Content-Type': 'application/json' }),
-                }).catch(() => null);
+                await fetchWithTimeout(
+                  '/api/auth/signup/confirm-email-link',
+                  {
+                    method: 'POST',
+                    headers: buildAuthHeaders(freshTok, { 'Content-Type': 'application/json' }),
+                  },
+                  8000
+                ).catch(() => null);
                 setNeedsEmailLinkVerification(false);
                 setPendingVerificationEmail(null);
               } else {
@@ -1377,9 +1438,13 @@ export function useAuth() {
   };
 
   const getSignupVerificationStatus = async () => {
-    const res = await fetch('/api/auth/signup/verification-status', {
-      headers: buildAuthHeaders(null),
-    });
+    const res = await fetchWithTimeout(
+      '/api/auth/signup/verification-status',
+      {
+        headers: buildAuthHeaders(null),
+      },
+      8000
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -1437,23 +1502,27 @@ export function useAuth() {
     ageConfirmed: boolean;
   }) => {
     setAuthError(null);
-    const res = await fetch('/api/auth/signup/precheck', {
-      method: 'POST',
-      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        stage: 'details',
-        email: details.email.trim().toLowerCase(),
-        username: details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, ''),
-        displayName: details.displayName.trim(),
-        country: details.country,
-        bio: details.bio?.trim() || '',
-        gender: details.gender,
-        phoneNumber: details.phoneNumber.trim(),
-        countryDialCode: details.countryDialCode || '+91',
-        age: details.age,
-        ageConfirmed: details.ageConfirmed,
-      }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/auth/signup/precheck',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          stage: 'details',
+          email: details.email.trim().toLowerCase(),
+          username: details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, ''),
+          displayName: details.displayName.trim(),
+          country: details.country,
+          bio: details.bio?.trim() || '',
+          gender: details.gender,
+          phoneNumber: details.phoneNumber.trim(),
+          countryDialCode: details.countryDialCode || '+91',
+          age: details.age,
+          ageConfirmed: details.ageConfirmed,
+        }),
+      },
+      10000
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.success) {
       throw new Error(data?.error || 'Could not validate your signup details.');
@@ -1463,11 +1532,15 @@ export function useAuth() {
 
   const sendSignupOtp = async (email: string) => {
     setAuthError(null);
-    const res = await fetch('/api/auth/signup/send-otp', {
-      method: 'POST',
-      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ email: email.trim().toLowerCase() }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/auth/signup/send-otp',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ email: email.trim().toLowerCase() }),
+      },
+      25000
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.success) {
       const err = new Error(data?.error || 'Failed to send verification code.');
@@ -1491,14 +1564,18 @@ export function useAuth() {
 
   const verifySignupOtp = async (email: string, otpCode: string) => {
     setAuthError(null);
-    const res = await fetch('/api/auth/signup/verify-otp', {
-      method: 'POST',
-      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        email: email.trim().toLowerCase(),
-        otpCode: otpCode.trim(),
-      }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/auth/signup/verify-otp',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          otpCode: otpCode.trim(),
+        }),
+      },
+      10000
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.success || !data?.otpToken) {
       throw new Error(data?.error || 'Invalid or expired verification code.');
@@ -1529,42 +1606,52 @@ export function useAuth() {
     const verificationMode = details.verificationMode === 'link' ? 'link' : 'otp';
 
     // Step 1: Server-side precheck before creating Firebase Auth user
-    const preRes = await fetch('/api/auth/signup/precheck', {
-      method: 'POST',
-      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        email: cleanEmail,
-        verificationMode,
-        otpToken: details.otpToken,
-        linkModeToken: details.linkModeToken,
-        username: cleanUsername,
-        displayName: details.displayName.trim(),
-        country: details.country,
-        bio: details.bio?.trim() || '',
-        gender: details.gender,
-        phoneNumber: details.phoneNumber.trim(),
-        countryDialCode: details.countryDialCode || '+91',
-        age: details.age,
-        ageConfirmed: details.ageConfirmed,
-      }),
-    });
+    const preRes = await fetchWithTimeout(
+      '/api/auth/signup/precheck',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          email: cleanEmail,
+          verificationMode,
+          otpToken: details.otpToken,
+          linkModeToken: details.linkModeToken,
+          username: cleanUsername,
+          displayName: details.displayName.trim(),
+          country: details.country,
+          bio: details.bio?.trim() || '',
+          gender: details.gender,
+          phoneNumber: details.phoneNumber.trim(),
+          countryDialCode: details.countryDialCode || '+91',
+          age: details.age,
+          ageConfirmed: details.ageConfirmed,
+        }),
+      },
+      10000
+    );
     const preData = await preRes.json().catch(() => ({}));
     if (!preRes.ok || !preData?.success) {
       throw new Error(preData?.error || 'Could not validate your signup details.');
     }
 
-    // Step 2: Create Firebase Auth account atomically (guard onAuthStateChanged from racing onboarding)
+    // Step 2: Create Firebase Auth account atomically (keep AuthPage/VerifyEmailOtpScreen mounted so loading & errors stay visible)
     signupInProgressRef.current = true;
-    setProfileCheckPending(true);
     let createdFbUser: FirebaseUser | null = null;
     try {
-      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, details.password);
+      const cred = await promiseWithTimeout(
+        createUserWithEmailAndPassword(auth, cleanEmail, details.password),
+        15000,
+        'Account creation timed out. Please check your internet connection and try again.'
+      );
       createdFbUser = cred.user;
 
-      await updateFirebaseProfile(createdFbUser, {
-        displayName: details.displayName.trim(),
-        ...(details.avatarUrl ? { photoURL: details.avatarUrl } : {}),
-      }).catch(() => {});
+      await promiseWithTimeout(
+        updateFirebaseProfile(createdFbUser, {
+          displayName: details.displayName.trim(),
+          ...(details.avatarUrl ? { photoURL: details.avatarUrl } : {}),
+        }),
+        4000
+      ).catch(() => {});
 
       const [fsUsernameCheck, fsPhoneCheck] = await Promise.all([
         checkUsernameAvailabilityFs(cleanUsername, createdFbUser.uid),
@@ -1582,28 +1669,32 @@ export function useAuth() {
         );
       }
 
-      const idToken = await createdFbUser.getIdToken(true);
-      const completeRes = await fetch('/api/auth/signup/complete', {
-        method: 'POST',
-        headers: buildAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          email: cleanEmail,
-          password: details.password,
-          verificationMode,
-          otpToken: details.otpToken,
-          linkModeToken: details.linkModeToken,
-          username: cleanUsername,
-          displayName: details.displayName.trim(),
-          country: details.country,
-          bio: details.bio?.trim() || 'Hey there! I am using LiveConnect.',
-          gender: details.gender,
-          avatarUrl: details.avatarUrl?.trim() || undefined,
-          phoneNumber: details.phoneNumber.trim(),
-          countryDialCode: details.countryDialCode || '+91',
-          age: details.age,
-          ageConfirmed: details.ageConfirmed,
-        }),
-      });
+      const idToken = await promiseWithTimeout(createdFbUser.getIdToken(true), 8000);
+      const completeRes = await fetchWithTimeout(
+        '/api/auth/signup/complete',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            email: cleanEmail,
+            password: details.password,
+            verificationMode,
+            otpToken: details.otpToken,
+            linkModeToken: details.linkModeToken,
+            username: cleanUsername,
+            displayName: details.displayName.trim(),
+            country: details.country,
+            bio: details.bio?.trim() || 'Hey there! I am using LiveConnect.',
+            gender: details.gender,
+            avatarUrl: details.avatarUrl?.trim() || undefined,
+            phoneNumber: details.phoneNumber.trim(),
+            countryDialCode: details.countryDialCode || '+91',
+            age: details.age,
+            ageConfirmed: details.ageConfirmed,
+          }),
+        },
+        12000
+      );
       const completeData = await completeRes.json().catch(() => ({}));
       if (!completeRes.ok || !completeData?.success) {
         throw new Error(completeData?.error || 'Failed to save your account profile.');
@@ -1622,9 +1713,21 @@ export function useAuth() {
       });
 
       if (verificationMode === 'link') {
-        await sendEmailVerification(createdFbUser)
+        await promiseWithTimeout(sendEmailVerification(createdFbUser), 10000)
           .then(() => markVerifyLinkSent(createdFbUser!.uid))
           .catch(() => {});
+
+        if (!createdFbUser.emailVerified) {
+          setSession({ access_token: idToken });
+          updateUserState(mapFirebaseUserToAuthUser(createdFbUser));
+          setPendingVerificationEmail(cleanEmail);
+          setNeedsEmailLinkVerification(true);
+          setAuthError(null);
+          setProfileCheckPending(false);
+          setLoading(false);
+          signupInProgressRef.current = false;
+          return { success: true, verificationMode };
+        }
       }
 
       signupInProgressRef.current = false;
@@ -1632,8 +1735,8 @@ export function useAuth() {
       return { success: true, verificationMode };
     } catch (err: any) {
       if (createdFbUser) {
-        await deleteUser(createdFbUser).catch(() => {});
-        await firebaseSignOut(auth).catch(() => {});
+        await promiseWithTimeout(deleteUser(createdFbUser), 3000).catch(() => {});
+        await promiseWithTimeout(firebaseSignOut(auth), 3000).catch(() => {});
       }
       signupInProgressRef.current = false;
       setProfileCheckPending(false);
@@ -1653,6 +1756,9 @@ export function useAuth() {
       if (code === 'auth/too-many-requests') {
         throw new Error('Too many verification requests right now. Please wait a minute and try again.');
       }
+      if (code === 'deadline-exceeded' || code === 'auth/network-request-failed') {
+        throw new Error('Network request timed out. Please check your internet connection and try again.');
+      }
       throw new Error(err?.message || 'Failed to create your account. Please try again.');
     }
   };
@@ -1660,16 +1766,20 @@ export function useAuth() {
   const checkEmailLinkVerification = useCallback(async (): Promise<{ verified: boolean }> => {
     const fbUser = auth.currentUser;
     if (!fbUser) return { verified: false };
-    await fbUser.reload();
+    await promiseWithTimeout(fbUser.reload(), 6000);
     const updatedUser = auth.currentUser || fbUser;
     if (!updatedUser.emailVerified) {
       return { verified: false };
     }
-    const idToken = await updatedUser.getIdToken(true);
-    const res = await fetch('/api/auth/signup/confirm-email-link', {
-      method: 'POST',
-      headers: buildAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-    });
+    const idToken = await promiseWithTimeout(updatedUser.getIdToken(true), 8000);
+    const res = await fetchWithTimeout(
+      '/api/auth/signup/confirm-email-link',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+      },
+      10000
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.success) {
       throw new Error(data?.error || 'Could not confirm email verification.');
@@ -1685,7 +1795,7 @@ export function useAuth() {
     if (!fbUser) {
       throw new Error('Please log in again to resend the verification link.');
     }
-    await fbUser.reload().catch(() => {});
+    await promiseWithTimeout(fbUser.reload(), 6000).catch(() => {});
     if (auth.currentUser?.emailVerified) {
       await checkEmailLinkVerification();
       return { alreadyVerified: true };
@@ -1700,7 +1810,7 @@ export function useAuth() {
       (err as any).retryAfterSeconds = remainingSec;
       throw err;
     }
-    await sendEmailVerification(fbUser);
+    await promiseWithTimeout(sendEmailVerification(fbUser), 10000);
     markVerifyLinkSent(fbUser.uid);
     return { alreadyVerified: false, cooldownSeconds: 600 };
   }, [checkEmailLinkVerification, getVerifyLinkCooldownSeconds]);

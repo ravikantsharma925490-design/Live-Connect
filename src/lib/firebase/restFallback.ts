@@ -15,8 +15,34 @@ export function isOfflineOrUnavailableError(err: unknown): boolean {
     msg.includes('client is offline') ||
     msg.includes('could not reach cloud firestore backend') ||
     msg.includes('backend didn\'t respond') ||
-    msg.includes('network-request-failed')
+    msg.includes('network-request-failed') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted')
   );
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error('Firestore REST request timed out') as Error & { code?: string };
+      timeoutErr.code = 'deadline-exceeded';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function getOptionalIdToken(): Promise<string | null> {
@@ -138,14 +164,14 @@ export async function restProbeConnection(): Promise<boolean> {
   }
   try {
     const headers = await buildHeaders(false);
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
-    const res = await fetch(`${FIRESTORE_BASE_URL}/test/connection`, {
-      method: 'GET',
-      headers,
-      signal: controller?.signal,
-    });
-    if (timer) clearTimeout(timer);
+    const res = await fetchWithTimeout(
+      `${FIRESTORE_BASE_URL}/test/connection`,
+      {
+        method: 'GET',
+        headers,
+      },
+      5000
+    );
     // Any valid Firestore server response (200, 403, 404) proves Firebase project & DB config are valid
     return res.status === 200 || res.status === 403 || res.status === 404;
   } catch {
@@ -158,10 +184,14 @@ export async function restGetDocument(
 ): Promise<{ exists: boolean; data?: Record<string, any> }> {
   const cleanPath = docPath.replace(/^\/+/, '');
   const headers = await buildHeaders(false);
-  const res = await fetch(`${FIRESTORE_BASE_URL}/${cleanPath}`, {
-    method: 'GET',
-    headers,
-  });
+  const res = await fetchWithTimeout(
+    `${FIRESTORE_BASE_URL}/${cleanPath}`,
+    {
+      method: 'GET',
+      headers,
+    },
+    8000
+  );
 
   if (res.status === 404) {
     return { exists: false };
@@ -232,11 +262,15 @@ export async function restCommitWrites(ops: RestWriteOperation[]): Promise<void>
   });
 
   const headers = await buildHeaders(true);
-  const res = await fetch(`${FIRESTORE_BASE_URL}:commit`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ writes }),
-  });
+  const res = await fetchWithTimeout(
+    `${FIRESTORE_BASE_URL}:commit`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ writes }),
+    },
+    10000
+  );
 
   if (!res.ok) {
     let json: any = null;

@@ -532,7 +532,12 @@ function LiveConnectApp() {
 
   const renderContent = () => {
     if (authLoading || profileCheckPending) {
-      return null;
+      if (splashMounted) return null;
+      return (
+        <div className="min-h-screen-safe w-full bg-neutral-950 text-white flex items-center justify-center">
+          <div className="w-8 h-8 rounded-full border-2 border-sky-500/30 border-t-sky-400 animate-spin" />
+        </div>
+      );
     }
 
     if (suspensionInfo || (bannedUntilDate && new Date(bannedUntilDate).getTime() > Date.now())) {

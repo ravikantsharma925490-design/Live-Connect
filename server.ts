@@ -592,9 +592,12 @@ async function getGoogleFirebaseCerts(): Promise<Record<string, string> | null> 
   if (googleCertsCache && googleCertsCache.expiresAt > Date.now()) {
     return googleCertsCache.certs;
   }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const resp = await fetch(
-      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+      { signal: controller.signal }
     );
     if (!resp.ok) return googleCertsCache?.certs || null;
     const certs = (await resp.json()) as Record<string, string>;
@@ -608,6 +611,8 @@ async function getGoogleFirebaseCerts(): Promise<Record<string, string> | null> 
     return certs;
   } catch {
     return googleCertsCache?.certs || null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -683,11 +688,14 @@ async function verifyFirebaseClaims(token: string): Promise<FirebaseJwtClaims | 
   }
 
   if (apiKey) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idToken: token }),
+        signal: controller.signal,
       });
       if (resp.ok) {
         const data = (await resp.json()) as {
@@ -726,6 +734,8 @@ async function verifyFirebaseClaims(token: string): Promise<FirebaseJwtClaims | 
       }
     } catch {
       // Verification failed or offline
+    } finally {
+      clearTimeout(timer);
     }
   }
 

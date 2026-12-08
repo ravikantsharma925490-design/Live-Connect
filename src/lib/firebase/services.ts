@@ -223,12 +223,32 @@ export function buildConversationFromDocs(
 // PROFILES, AUTH & USERNAMES
 // ============================================================================
 
+function withFirestoreTimeout<T>(promise: Promise<T>, timeoutMs = 4500): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error('Firestore SDK operation timed out') as Error & { code?: string };
+      err.code = 'deadline-exceeded';
+      reject(err);
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function getDocDataWithRestFallback(
   docPath: string,
   ...pathSegments: [string, ...string[]]
 ): Promise<{ exists: boolean; data?: Record<string, any> }> {
   try {
-    const snap = await getDoc(doc(db, ...pathSegments));
+    const snap = await withFirestoreTimeout(getDoc(doc(db, ...pathSegments)), 4500);
     return snap.exists() ? { exists: true, data: snap.data() } : { exists: false };
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
@@ -620,7 +640,7 @@ export async function createOnboardingUserDocsFs(
   }
 
   try {
-    await batch.commit();
+    await withFirestoreTimeout(batch.commit(), 5500);
   } catch (err: any) {
     if (isOfflineOrUnavailableError(err)) {
       try {
@@ -770,7 +790,7 @@ export async function updateUserProfileDocsFs(
   }
 
   try {
-    await batch.commit();
+    await withFirestoreTimeout(batch.commit(), 5500);
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
       try {
