@@ -72,19 +72,35 @@ import {
   buildFriendSuggestions,
 } from './server/friendsHelpers';
 
-dotenv.config();
+dotenv.config({ override: false });
+
+function readEnvSetting(key: string): string {
+  const fromProc = (process.env[key] || '').trim();
+  if (fromProc) return fromProc;
+  try {
+    const envPath = path.join(process.cwd(), '.env');
+    if (fs.existsSync(envPath)) {
+      const parsed = dotenv.parse(fs.readFileSync(envPath, 'utf-8'));
+      const fromFile = (parsed[key] || '').trim();
+      if (fromFile) return fromFile;
+    }
+  } catch {
+    // Ignore .env read errors
+  }
+  return '';
+}
 
 function generateUUID(): string {
   return generateId();
 }
 
 function getSmtpConfig() {
-  const host = (process.env.SMTP_HOST || '').trim();
-  const rawPort = (process.env.SMTP_PORT || '').trim();
+  const host = readEnvSetting('SMTP_HOST');
+  const rawPort = readEnvSetting('SMTP_PORT');
   const port = /^\d+$/.test(rawPort) ? parseInt(rawPort, 10) : NaN;
-  const user = (process.env.SMTP_USER || '').trim();
-  const pass = (process.env.SMTP_PASS || '').trim();
-  const from = (process.env.SMTP_FROM || '').trim();
+  const user = readEnvSetting('SMTP_USER');
+  const pass = readEnvSetting('SMTP_PASS');
+  const from = readEnvSetting('SMTP_FROM');
   return { host, port, user, pass, from };
 }
 
@@ -164,9 +180,12 @@ async function sendBanNotificationEmail(toEmail: string, username: string, displ
 }
 
 function getDailySmtpOtpLimit(): number {
-  const raw = (process.env.SMTP_DAILY_OTP_LIMIT || '').trim();
+  const raw = readEnvSetting('SMTP_DAILY_OTP_LIMIT')
+    .replace(/^['"]|['"]$/g, '')
+    .split('#')[0]
+    .trim();
   const parsed = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 250;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 250;
 }
 
 function getCurrentQuotaDayKey(): string {
@@ -183,23 +202,38 @@ function getDailySmtpOtpUsage(): DailySmtpOtpUsage {
   const today = getCurrentQuotaDayKey();
   const limit = getDailySmtpOtpLimit();
   const raw = getAppSetting('smtp_otp_daily_usage', '');
-  if (!raw) {
-    return { date: today, count: 0, exhausted: false };
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<DailySmtpOtpUsage>;
-    if (parsed.date !== today) {
-      return { date: today, count: 0, exhausted: false };
+  let storedCount = 0;
+  let storedExhausted = false;
+
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<DailySmtpOtpUsage>;
+      if (parsed.date === today) {
+        storedCount = Math.max(0, Number(parsed.count) || 0);
+        storedExhausted = Boolean(parsed.exhausted);
+      }
+    } catch {
+      storedCount = 0;
+      storedExhausted = false;
     }
-    const count = Math.max(0, Number(parsed.count) || 0);
-    return {
-      date: today,
-      count,
-      exhausted: Boolean(parsed.exhausted) || count >= limit,
-    };
-  } catch {
-    return { date: today, count: 0, exhausted: false };
   }
+
+  let tableCountToday = 0;
+  try {
+    const row = db
+      .prepare('SELECT COUNT(*) AS cnt FROM user_otps WHERE substr(created_at, 1, 10) = ?')
+      .get(today) as { cnt?: number } | undefined;
+    tableCountToday = Math.max(0, Number(row?.cnt) || 0);
+  } catch {
+    tableCountToday = 0;
+  }
+
+  const count = Math.max(storedCount, tableCountToday);
+  return {
+    date: today,
+    count,
+    exhausted: storedExhausted || count >= limit,
+  };
 }
 
 function saveDailySmtpOtpUsage(usage: DailySmtpOtpUsage) {
@@ -2195,6 +2229,17 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
     const limitReached = usage.exhausted || usage.count >= limit;
     const now = Date.now();
 
+    if (limitReached) {
+      return res.json({
+        success: true,
+        mode: 'verification_link',
+        linkModeToken: createSignedLinkFallbackToken(cleanEmail),
+        reason: 'daily_limit_reached',
+        dailyUsed: usage.count,
+        dailyLimit: limit,
+      });
+    }
+
     // Keep the same OTP valid for 10 minutes until used or expired — never send a duplicate OTP email while active
     const existingOtp = db
       .prepare(
@@ -2217,17 +2262,6 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
           dailyLimit: limit,
         });
       }
-    }
-
-    if (limitReached) {
-      return res.json({
-        success: true,
-        mode: 'verification_link',
-        linkModeToken: createSignedLinkFallbackToken(cleanEmail),
-        reason: 'daily_limit_reached',
-        dailyUsed: usage.count,
-        dailyLimit: limit,
-      });
     }
 
     if (!isSmtpConfigured()) {
