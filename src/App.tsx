@@ -82,11 +82,13 @@ function LiveConnectApp() {
     setAuthError,
     signInWithGoogle,
     getSignupVerificationStatus,
+    precheckSignupDetails,
     sendSignupOtp,
     verifySignupOtp,
     signUpWithEmailOtp,
     checkEmailLinkVerification,
     resendEmailVerificationLink,
+    getVerifyLinkCooldownSeconds,
     signInWithEmailOrUsername,
     sendPasswordResetLink,
     signOut,
@@ -585,6 +587,7 @@ function LiveConnectApp() {
     return (
       <VerifyEmailLinkScreen
         email={pendingVerificationEmail || user.email || ''}
+        initialCooldownSeconds={getVerifyLinkCooldownSeconds(user.id)}
         onCheckVerified={checkEmailLinkVerification}
         onResendLink={resendEmailVerificationLink}
         onSignOut={signOut}
@@ -628,6 +631,7 @@ function LiveConnectApp() {
           onGoogleSignIn={signInWithGoogle}
           onEmailOrUsernameLogin={signInWithEmailOrUsername}
           onGetSignupVerificationStatus={getSignupVerificationStatus}
+          onPrecheckSignupDetails={precheckSignupDetails}
           onSendSignupOtp={sendSignupOtp}
           onVerifySignupOtp={verifySignupOtp}
           onSignUpWithEmailOtp={signUpWithEmailOtp}

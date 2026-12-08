@@ -10,22 +10,35 @@ import {
 
 interface VerifyEmailLinkScreenProps {
   email: string;
+  initialCooldownSeconds?: number;
   onCheckVerified: () => Promise<{ verified: boolean }>;
-  onResendLink: () => Promise<{ alreadyVerified?: boolean }>;
+  onResendLink: () => Promise<{ alreadyVerified?: boolean; cooldownSeconds?: number }>;
   onSignOut: () => Promise<void> | void;
+}
+
+function formatCountdown(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export const VerifyEmailLinkScreen: React.FC<VerifyEmailLinkScreenProps> = ({
   email,
+  initialCooldownSeconds = 0,
   onCheckVerified,
   onResendLink,
   onSignOut,
 }) => {
   const [checking, setChecking] = useState(false);
   const [resending, setResending] = useState(false);
-  const [cooldown, setCooldown] = useState(0);
+  const [cooldown, setCooldown] = useState(() => Math.max(0, Math.floor(initialCooldownSeconds)));
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCooldown((prev) => Math.max(prev, Math.floor(initialCooldownSeconds)));
+  }, [initialCooldownSeconds]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -79,12 +92,15 @@ export const VerifyEmailLinkScreen: React.FC<VerifyEmailLinkScreenProps> = ({
       if (res?.alreadyVerified) {
         return;
       }
-      setCooldown(60);
-      setNoticeMsg(`A new verification link has been sent to ${email || 'your email'}.`);
+      setCooldown(Math.max(60, Math.floor(res?.cooldownSeconds ?? 600)));
+      setNoticeMsg(`A new verification link has been sent to ${email || 'your email'}. Valid for 10 minutes.`);
     } catch (err: any) {
+      if (err?.retryAfterSeconds) {
+        setCooldown(Math.max(1, Math.floor(Number(err.retryAfterSeconds))));
+      }
       const code = err?.code || '';
       if (code === 'auth/too-many-requests') {
-        setErrorMsg('Please wait a minute before requesting another verification link.');
+        setErrorMsg('Please wait before requesting another verification link.');
       } else {
         setErrorMsg(err?.message || 'Failed to resend verification link.');
       }
@@ -113,7 +129,7 @@ export const VerifyEmailLinkScreen: React.FC<VerifyEmailLinkScreenProps> = ({
             <span className="font-semibold text-sky-400 break-all">{email || 'your email'}</span>.
           </p>
           <p className="text-xs text-neutral-400 leading-relaxed">
-            Open your inbox (or Spam/Promotions), click the verification link, and then tap{' '}
+            Open your inbox (or Spam), click the link (stays active for <span className="text-neutral-200 font-semibold">10 minutes</span>), then tap{' '}
             <span className="text-neutral-200 font-semibold">I&apos;ve Verified &mdash; Continue</span>.
           </p>
         </div>
@@ -164,7 +180,9 @@ export const VerifyEmailLinkScreen: React.FC<VerifyEmailLinkScreenProps> = ({
                 <span>Sending Link...</span>
               </>
             ) : cooldown > 0 ? (
-              <span>Resend Link in {cooldown}s</span>
+              <span>
+                New Link available in <span className="font-mono tabular-nums">{formatCountdown(cooldown)}</span>
+              </span>
             ) : (
               <>
                 <RefreshCw className="w-3.5 h-3.5" />

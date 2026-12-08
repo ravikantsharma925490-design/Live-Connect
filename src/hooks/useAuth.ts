@@ -1387,18 +1387,78 @@ export function useAuth() {
         smtpConfigured: true,
         limitReached: false,
         dailyUsed: 0,
-        dailyLimit: 500,
-        remaining: 500,
+        dailyLimit: 250,
+        remaining: 250,
       };
     }
     return data as {
       mode: 'otp' | 'verification_link';
+      linkModeToken?: string;
       smtpConfigured: boolean;
       limitReached: boolean;
       dailyUsed: number;
       dailyLimit: number;
       remaining: number;
     };
+  };
+
+  const VERIFY_LINK_LOCK_MS = 10 * 60 * 1000;
+
+  const getVerifyLinkCooldownSeconds = useCallback((uid?: string | null): number => {
+    const targetUid = uid || auth.currentUser?.uid || user?.id;
+    if (!targetUid) return 0;
+    try {
+      const raw = localStorage.getItem(`lc_verify_link_sent_${targetUid}`);
+      const sentAt = Number(raw || 0);
+      if (!Number.isFinite(sentAt) || sentAt <= 0) return 0;
+      const remainingMs = sentAt + VERIFY_LINK_LOCK_MS - Date.now();
+      return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+    } catch {
+      return 0;
+    }
+  }, [user?.id]);
+
+  const markVerifyLinkSent = (uid: string) => {
+    try {
+      localStorage.setItem(`lc_verify_link_sent_${uid}`, String(Date.now()));
+    } catch {}
+  };
+
+  const precheckSignupDetails = async (details: {
+    email: string;
+    username: string;
+    displayName: string;
+    country: string;
+    bio?: string;
+    gender: string;
+    phoneNumber: string;
+    countryDialCode: string;
+    age: number;
+    ageConfirmed: boolean;
+  }) => {
+    setAuthError(null);
+    const res = await fetch('/api/auth/signup/precheck', {
+      method: 'POST',
+      headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        stage: 'details',
+        email: details.email.trim().toLowerCase(),
+        username: details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, ''),
+        displayName: details.displayName.trim(),
+        country: details.country,
+        bio: details.bio?.trim() || '',
+        gender: details.gender,
+        phoneNumber: details.phoneNumber.trim(),
+        countryDialCode: details.countryDialCode || '+91',
+        age: details.age,
+        ageConfirmed: details.ageConfirmed,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || 'Could not validate your signup details.');
+    }
+    return data as { success: true; phoneNumber: string; phoneHash: string };
   };
 
   const sendSignupOtp = async (email: string) => {
@@ -1418,7 +1478,9 @@ export function useAuth() {
     return data as {
       success: true;
       mode?: 'otp' | 'verification_link';
+      alreadyActive?: boolean;
       cooldownSeconds?: number;
+      remainingSeconds?: number;
       expiresInMinutes?: number;
       linkModeToken?: string;
       reason?: string;
@@ -1504,10 +1566,6 @@ export function useAuth() {
         ...(details.avatarUrl ? { photoURL: details.avatarUrl } : {}),
       }).catch(() => {});
 
-      if (verificationMode === 'link') {
-        await sendEmailVerification(createdFbUser);
-      }
-
       const [fsUsernameCheck, fsPhoneCheck] = await Promise.all([
         checkUsernameAvailabilityFs(cleanUsername, createdFbUser.uid),
         preData.phoneHash
@@ -1562,6 +1620,12 @@ export function useAuth() {
         phoneHash: completeData.phoneHash || preData.phoneHash || null,
         age: details.age,
       });
+
+      if (verificationMode === 'link') {
+        await sendEmailVerification(createdFbUser)
+          .then(() => markVerifyLinkSent(createdFbUser!.uid))
+          .catch(() => {});
+      }
 
       signupInProgressRef.current = false;
       await resolveFirebaseUser(createdFbUser);
@@ -1626,9 +1690,20 @@ export function useAuth() {
       await checkEmailLinkVerification();
       return { alreadyVerified: true };
     }
+    const remainingSec = getVerifyLinkCooldownSeconds(fbUser.uid);
+    if (remainingSec > 0) {
+      const mins = Math.floor(remainingSec / 60);
+      const secs = remainingSec % 60;
+      const err = new Error(
+        `Your current verification link stays valid for 10 minutes. Please use the email already sent or try again in ${mins}m ${String(secs).padStart(2, '0')}s.`
+      );
+      (err as any).retryAfterSeconds = remainingSec;
+      throw err;
+    }
     await sendEmailVerification(fbUser);
-    return { alreadyVerified: false };
-  }, [checkEmailLinkVerification]);
+    markVerifyLinkSent(fbUser.uid);
+    return { alreadyVerified: false, cooldownSeconds: 600 };
+  }, [checkEmailLinkVerification, getVerifyLinkCooldownSeconds]);
 
   const signInWithEmailOrUsername = async (identifier: string, password: string) => {
     setAuthError(null);
@@ -1776,11 +1851,13 @@ export function useAuth() {
     setAuthError,
     signInWithGoogle,
     getSignupVerificationStatus,
+    precheckSignupDetails,
     sendSignupOtp,
     verifySignupOtp,
     signUpWithEmailOtp,
     checkEmailLinkVerification,
     resendEmailVerificationLink,
+    getVerifyLinkCooldownSeconds,
     signInWithEmailOrUsername,
     sendPasswordResetLink,
     loginWithTruecaller,

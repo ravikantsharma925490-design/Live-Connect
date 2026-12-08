@@ -73,24 +73,28 @@ import {
 } from './server/friendsHelpers';
 
 dotenv.config();
-if (fs.existsSync(path.join(process.cwd(), '.env.example'))) {
-  dotenv.config({ path: path.join(process.cwd(), '.env.example') });
-}
 
 function generateUUID(): string {
   return generateId();
 }
 
-// Helper: Create Render-Safe SMTP Transporter (Forces IPv4 to prevent ENETUNREACH)
-function createStandardTransporter(host?: string, port?: number, user?: string, pass?: string) {
-  const targetHost = host || process.env.SMTP_HOST || 'smtp.gmail.com';
-  const targetPort = port || parseInt(process.env.SMTP_PORT || '587', 10);
-  const targetUser = user || process.env.SMTP_USER || process.env.GMAIL_USER || '';
-  const targetPass = pass || process.env.SMTP_PASS || process.env.GMAIL_PASS || '';
+function getSmtpConfig() {
+  const host = (process.env.SMTP_HOST || '').trim();
+  const rawPort = (process.env.SMTP_PORT || '').trim();
+  const port = /^\d+$/.test(rawPort) ? parseInt(rawPort, 10) : NaN;
+  const user = (process.env.SMTP_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || '').trim();
+  const from = (process.env.SMTP_FROM || '').trim();
+  return { host, port, user, pass, from };
+}
 
-  const isGmail = targetHost.includes('gmail.com') || targetUser.endsWith('@gmail.com');
-  const finalHost = isGmail ? 'smtp.gmail.com' : targetHost;
-  const finalPort = isGmail ? 587 : targetPort;
+// Helper: Create SMTP Transporter (Forces IPv4 to prevent ENETUNREACH)
+function createStandardTransporter(host?: string, port?: number, user?: string, pass?: string) {
+  const cfg = getSmtpConfig();
+  const finalHost = (host || cfg.host).trim();
+  const finalPort = typeof port === 'number' && Number.isFinite(port) && port > 0 ? port : cfg.port;
+  const finalUser = (user || cfg.user).trim();
+  const finalPass = pass ?? cfg.pass;
   const isSecure = finalPort === 465;
 
   return nodemailer.createTransport({
@@ -98,14 +102,13 @@ function createStandardTransporter(host?: string, port?: number, user?: string, 
     port: finalPort,
     secure: isSecure,
     requireTLS: !isSecure,
-    auth: { user: targetUser, pass: targetPass },
+    auth: { user: finalUser, pass: finalPass },
     lookup: (hostname: string, _options: any, callback: any) => {
       dns.lookup(hostname, { family: 4 }, callback);
     },
-    connectionTimeout: 7000,
-    greetingTimeout: 5000,
-    socketTimeout: 8000,
-    tls: { rejectUnauthorized: false },
+    connectionTimeout: 15000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
   } as any);
 }
 
@@ -115,13 +118,11 @@ async function sendBanNotificationEmail(toEmail: string, username: string, displ
     return false;
   }
 
-  const user = process.env.SMTP_USER || process.env.GMAIL_USER;
-  const pass = process.env.SMTP_PASS || process.env.GMAIL_PASS;
-
-  if (!user || !pass) {
+  if (!isSmtpConfigured()) {
     return false;
   }
 
+  const { from } = getSmtpConfig();
   const transporter = createStandardTransporter();
   const htmlContent = `
 <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px 24px; background-color: #0a0a0a; border-radius: 16px; color: #ffffff; border: 1px solid #262626;">
@@ -149,21 +150,23 @@ async function sendBanNotificationEmail(toEmail: string, username: string, displ
 
   try {
     await transporter.sendMail({
-      from: '"LiveConnect Security" <security@liveconnect.app>',
+      from: `"LiveConnect Security" <${from}>`,
       to: toEmail,
       subject: `Account Banned Notice: LiveConnect (@${username})`,
       html: htmlContent,
     });
     return true;
   } catch (err: any) {
-    console.warn(`[Ban Email] Email send notice for ${toEmail}:`, err.message || err);
+    const errCode = err?.responseCode ?? err?.code ?? 'UNKNOWN';
+    console.warn(`[Ban Email] failed: ${errCode} ${err?.message || err}`);
     return false;
   }
 }
 
 function getDailySmtpOtpLimit(): number {
-  const parsed = parseInt(process.env.SMTP_DAILY_OTP_LIMIT || '500', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 500;
+  const raw = (process.env.SMTP_DAILY_OTP_LIMIT || '').trim();
+  const parsed = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 250;
 }
 
 function getCurrentQuotaDayKey(): string {
@@ -235,19 +238,14 @@ function isDailySmtpOtpExhausted(): boolean {
 }
 
 function isSmtpQuotaOrLimitError(err: any): boolean {
-  const code = Number(err?.responseCode || 0);
-  const msg = String(err?.message || err?.response || '').toLowerCase();
-  if (code === 550 || code === 554 || code === 421) {
-    if (
-      msg.includes('quota') ||
-      msg.includes('limit') ||
-      msg.includes('5.4.5') ||
-      msg.includes('too many')
-    ) {
-      return true;
-    }
+  const rawCode = Number(err?.responseCode || 0);
+  const msg = String(err?.response || err?.message || '').toLowerCase();
+  const parsedCodeMatch = msg.match(/\b(450|452|550|554)\b/);
+  const code = rawCode || (parsedCodeMatch ? Number(parsedCodeMatch[1]) : 0);
+  if (code !== 450 && code !== 452 && code !== 550 && code !== 554) {
+    return false;
   }
-  return /5\.4\.5|daily.*(quota|limit|sending)|quota exceeded|sending limit|limit exceeded/i.test(msg);
+  return /daily|quota|limit exceeded|sending limit|5\.4\.5/i.test(msg);
 }
 
 // Helper: Send OTP Verification Email via SMTP with Quota Status
@@ -263,13 +261,11 @@ async function sendOtpEmailWithStatus(
     return { ok: false, quotaExceeded: true, errorMessage: 'Daily OTP email limit reached' };
   }
 
-  const user = process.env.SMTP_USER || process.env.GMAIL_USER;
-  const pass = process.env.SMTP_PASS || process.env.GMAIL_PASS;
-
-  if (!user || !pass) {
+  if (!isSmtpConfigured()) {
     return { ok: false, errorMessage: 'SMTP not configured' };
   }
 
+  const { from } = getSmtpConfig();
   const transporter = createStandardTransporter();
   const formattedCode = String(otpCode).trim();
 
@@ -293,7 +289,7 @@ async function sendOtpEmailWithStatus(
 
   try {
     await transporter.sendMail({
-      from: `"LiveConnect Auth" <${user}>`,
+      from: `"LiveConnect Auth" <${from}>`,
       to: toEmail,
       subject: `${formattedCode} - Your LiveConnect Verification Code`,
       html: htmlContent,
@@ -305,7 +301,9 @@ async function sendOtpEmailWithStatus(
     if (quotaExceeded) {
       markDailySmtpOtpExhausted();
     }
-    console.warn(`[OTP Email] Error sending to ${toEmail}:`, err.message || err);
+    const errCode = err?.responseCode ?? err?.code ?? 'UNKNOWN';
+    const errMsg = String(err?.message || err || 'Unknown error');
+    console.warn(`[OTP Email] failed: ${errCode} ${errMsg}`);
     return { ok: false, quotaExceeded, errorMessage: err?.message || 'Failed to send email' };
   }
 }
@@ -316,9 +314,8 @@ async function sendOtpEmail(toEmail: string, otpCode: string) {
 }
 
 function isSmtpConfigured(): boolean {
-  const user = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
-  const pass = (process.env.SMTP_PASS || process.env.GMAIL_PASS || '').trim();
-  return Boolean(user && pass);
+  const { host, port, user, pass, from } = getSmtpConfig();
+  return Boolean(host && Number.isFinite(port) && port > 0 && user && pass && from);
 }
 
 let cachedOtpHmacSecret: string | null = null;
@@ -388,7 +385,7 @@ function verifySignedOtpProofToken(token: string, expectedEmail: string): boolea
   }
 }
 
-function createSignedLinkFallbackToken(email: string, ttlMs = 30 * 60 * 1000): string {
+function createSignedLinkFallbackToken(email: string, ttlMs = 10 * 60 * 1000): string {
   const cleanEmail = email.trim().toLowerCase();
   const payload = Buffer.from(
     JSON.stringify({ email: cleanEmail, purpose: 'link_fallback', exp: Date.now() + ttlMs, nonce: crypto.randomBytes(8).toString('hex') }),
@@ -416,6 +413,9 @@ function verifySignedLinkFallbackToken(token: string, expectedEmail: string): bo
     };
     if (!parsed.email || !parsed.exp || parsed.exp < Date.now()) return false;
     if (parsed.purpose !== 'link_fallback') return false;
+    if (parsed.email === '*') {
+      return isDailySmtpOtpExhausted();
+    }
     return parsed.email === expectedEmail.trim().toLowerCase();
   } catch {
     return false;
@@ -2126,15 +2126,18 @@ app.post('/api/auth/create-account', async (req, res) => {
 });
 
 // 4a. Public Signup Verification Status (OTP vs Automatic Verification Link Fallback)
-app.get('/api/auth/signup/verification-status', (_req, res) => {
+app.get('/api/auth/signup/verification-status', (req, res) => {
   try {
     const limit = getDailySmtpOtpLimit();
     const usage = getDailySmtpOtpUsage();
     const smtpConfigured = isSmtpConfigured();
     const limitReached = usage.exhausted || usage.count >= limit;
     const mode = limitReached ? 'verification_link' : 'otp';
+    const rawEmail = typeof req.query?.email === 'string' ? req.query.email.trim().toLowerCase() : '';
+    const linkModeToken = limitReached ? createSignedLinkFallbackToken(rawEmail || '*') : undefined;
     return res.json({
       mode,
+      ...(linkModeToken ? { linkModeToken } : {}),
       smtpConfigured,
       limitReached,
       dailyUsed: usage.count,
@@ -2146,7 +2149,7 @@ app.get('/api/auth/signup/verification-status', (_req, res) => {
   }
 });
 
-// 4b. Send 6-Digit Signup OTP (Auto-switches to verification_link at 500/day limit or SMTP failure)
+// 4b. Send 6-Digit Signup OTP (Auto-switches to verification_link at daily limit or SMTP quota failure)
 app.post('/api/auth/signup/send-otp', async (req, res) => {
   try {
     const { email } = req.body || {};
@@ -2180,6 +2183,31 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
     const limit = getDailySmtpOtpLimit();
     const usage = getDailySmtpOtpUsage();
     const limitReached = usage.exhausted || usage.count >= limit;
+    const now = Date.now();
+
+    // Keep the same OTP valid for 10 minutes until used or expired — never send a duplicate OTP email while active
+    const existingOtp = db
+      .prepare(
+        'SELECT id, expires_at FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ? AND verified = 0 AND attempts < 5 ORDER BY created_at DESC LIMIT 1'
+      )
+      .get(cleanEmail, 'signup') as { id: string; expires_at: string } | undefined;
+
+    if (existingOtp) {
+      const expiresMs = new Date(existingOtp.expires_at).getTime();
+      if (Number.isFinite(expiresMs) && expiresMs > now) {
+        const remainingSeconds = Math.max(1, Math.ceil((expiresMs - now) / 1000));
+        return res.json({
+          success: true,
+          mode: 'otp',
+          alreadyActive: true,
+          cooldownSeconds: remainingSeconds,
+          remainingSeconds,
+          expiresInMinutes: 10,
+          dailyUsed: usage.count,
+          dailyLimit: limit,
+        });
+      }
+    }
 
     if (limitReached) {
       return res.json({
@@ -2194,12 +2222,11 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
 
     if (!isSmtpConfigured()) {
       return res.status(503).json({
-        error: 'Email OTP service is not configured on the server yet (missing SMTP_USER / SMTP_PASS). Please add SMTP credentials in Secrets or use Continue with Google.',
+        error: 'Email OTP service is not configured on the server yet (missing SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM). Please configure SMTP environment variables or use Continue with Google.',
         code: 'SMTP_NOT_CONFIGURED',
       });
     }
 
-    const now = Date.now();
     const emailRecord = otpEmailSendMap.get(cleanEmail) || { lastSentAt: 0, timestamps: [] };
     const elapsedSec = Math.floor((now - emailRecord.lastSentAt) / 1000);
     if (emailRecord.lastSentAt && elapsedSec < 60) {
@@ -2250,7 +2277,9 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
     return res.json({
       success: true,
       mode: 'otp',
-      cooldownSeconds: 60,
+      alreadyActive: false,
+      cooldownSeconds: 600,
+      remainingSeconds: 600,
       expiresInMinutes: 10,
       dailyUsed: updatedUsage.count,
       dailyLimit: limit,
@@ -2323,6 +2352,7 @@ app.post('/api/auth/signup/precheck', (req, res) => {
   try {
     const {
       email,
+      stage,
       verificationMode,
       otpToken,
       linkModeToken,
@@ -2338,16 +2368,22 @@ app.post('/api/auth/signup/precheck', (req, res) => {
     } = req.body || {};
 
     const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    const isDetailsStage = stage === 'details';
     const isLinkFallbackMode = verificationMode === 'link';
-    if (isLinkFallbackMode) {
-      const linkFallbackAllowed =
-        verifySignedLinkFallbackToken(String(linkModeToken || ''), cleanEmail) ||
-        isDailySmtpOtpExhausted();
-      if (!cleanEmail || !linkFallbackAllowed) {
-        return res.status(400).json({ error: 'Verification link mode is only available when the daily OTP limit is reached.' });
+    if (!isDetailsStage) {
+      if (isLinkFallbackMode) {
+        const linkFallbackAllowed =
+          verifySignedLinkFallbackToken(String(linkModeToken || ''), cleanEmail) ||
+          isDailySmtpOtpExhausted();
+        if (!linkFallbackAllowed) {
+          return res.status(400).json({ error: 'Verification link mode is only available when the daily OTP limit is reached.' });
+        }
+      } else if (!verifySignedOtpProofToken(String(otpToken || ''), cleanEmail)) {
+        return res.status(400).json({ error: 'Please verify your email with the 6-digit OTP first.' });
       }
-    } else if (!cleanEmail || !verifySignedOtpProofToken(String(otpToken || ''), cleanEmail)) {
-      return res.status(400).json({ error: 'Please verify your email with the 6-digit OTP first.' });
     }
 
     const deviceId = getRequestDeviceId(req);
@@ -5267,15 +5303,14 @@ app.post('/api/auth/notify-login', async (req, res) => {
     const cleanEmail = String(email).trim().toLowerCase();
     const name = String(rawName || displayName || cleanEmail.split('@')[0]).trim();
 
-    const user = process.env.SMTP_USER || process.env.GMAIL_USER;
-    const pass = process.env.SMTP_PASS || process.env.GMAIL_PASS;
-    if (process.env.DISABLE_SMTP === 'true' || !user || !pass) {
+    if (process.env.DISABLE_SMTP === 'true' || !isSmtpConfigured()) {
       return res.json({ success: true, message: 'SMTP disabled or unconfigured' });
     }
 
+    const { from } = getSmtpConfig();
     const transporter = createStandardTransporter();
     await transporter.sendMail({
-      from: `"LiveConnect Security" <${user}>`,
+      from: `"LiveConnect Security" <${from}>`,
       to: cleanEmail,
       subject: 'New Sign-in Notification - LiveConnect',
       html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#0a0a0a;border-radius:16px;color:#fff;"><h2>LiveConnect</h2><p>New sign-in to your account: <strong>${name}</strong> (${cleanEmail})</p></div>`,
