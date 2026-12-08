@@ -302,6 +302,7 @@ export function useAuth() {
   const [onboardingUser, setOnboardingUser] = useState<AuthUser | null>(null);
   const [needsEmailLinkVerification, setNeedsEmailLinkVerification] = useState(false);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [initialLinkSendError, setInitialLinkSendError] = useState<string | null>(null);
   const [profileCheckPending, setProfileCheckPending] = useState(false);
   const [bannedUntilDate, setBannedUntilDate] = useState<string | null>(null);
   const [suspensionInfo, setSuspensionInfo] = useState<SuspensionInfo | null>(null);
@@ -355,6 +356,7 @@ export function useAuth() {
       setOnboardingUser(null);
       setNeedsEmailLinkVerification(false);
       setPendingVerificationEmail(null);
+      setInitialLinkSendError(null);
       setSelfMeta(null);
       setSelfMetaLoading(false);
       ipSyncedUserRef.current = null;
@@ -1713,14 +1715,23 @@ export function useAuth() {
       });
 
       if (verificationMode === 'link') {
-        await promiseWithTimeout(sendEmailVerification(createdFbUser), 10000)
-          .then(() => markVerifyLinkSent(createdFbUser!.uid))
-          .catch(() => {});
+        let sendLinkErrMsg: string | null = null;
+        try {
+          await promiseWithTimeout(sendEmailVerification(createdFbUser), 10000);
+          markVerifyLinkSent(createdFbUser.uid);
+        } catch (sendErr: any) {
+          const sendCode = sendErr?.code || '';
+          sendLinkErrMsg =
+            sendCode === 'auth/too-many-requests'
+              ? 'Too many verification requests right now. Please tap Resend Verification Link in a moment.'
+              : sendErr?.message || 'Could not send the initial verification link automatically. Please tap Resend Verification Link.';
+        }
 
         if (!createdFbUser.emailVerified) {
           setSession({ access_token: idToken });
           updateUserState(mapFirebaseUserToAuthUser(createdFbUser));
           setPendingVerificationEmail(cleanEmail);
+          setInitialLinkSendError(sendLinkErrMsg);
           setNeedsEmailLinkVerification(true);
           setAuthError(null);
           setProfileCheckPending(false);
@@ -1786,6 +1797,7 @@ export function useAuth() {
     }
     setNeedsEmailLinkVerification(false);
     setPendingVerificationEmail(null);
+    setInitialLinkSendError(null);
     await resolveFirebaseUser(updatedUser);
     return { verified: true };
   }, [resolveFirebaseUser]);
@@ -1812,6 +1824,7 @@ export function useAuth() {
     }
     await promiseWithTimeout(sendEmailVerification(fbUser), 10000);
     markVerifyLinkSent(fbUser.uid);
+    setInitialLinkSendError(null);
     return { alreadyVerified: false, cooldownSeconds: 600 };
   }, [checkEmailLinkVerification, getVerifyLinkCooldownSeconds]);
 
@@ -1977,6 +1990,7 @@ export function useAuth() {
     needsCompleteProfile,
     needsEmailLinkVerification,
     pendingVerificationEmail,
+    initialLinkSendError,
     selfMeta,
     selfMetaLoading,
     onboardingUser,

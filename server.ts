@@ -72,11 +72,17 @@ import {
   buildFriendSuggestions,
 } from './server/friendsHelpers';
 
+const EXTERNAL_ENV_KEYS = new Set(
+  Object.keys(process.env).filter((k) => Boolean(String(process.env[k] || '').trim()))
+);
+
 dotenv.config({ override: false });
 
 function readEnvSetting(key: string): string {
-  const fromProc = (process.env[key] || '').trim();
-  if (fromProc) return fromProc;
+  if (EXTERNAL_ENV_KEYS.has(key)) {
+    const fromExt = (process.env[key] || '').trim();
+    if (fromExt) return fromExt;
+  }
   try {
     const envPath = path.join(process.cwd(), '.env');
     if (fs.existsSync(envPath)) {
@@ -87,6 +93,8 @@ function readEnvSetting(key: string): string {
   } catch {
     // Ignore .env read errors
   }
+  const fromProc = (process.env[key] || '').trim();
+  if (fromProc) return fromProc;
   return '';
 }
 
@@ -181,8 +189,9 @@ async function sendBanNotificationEmail(toEmail: string, username: string, displ
 
 function getDailySmtpOtpLimit(): number {
   const raw = readEnvSetting('SMTP_DAILY_OTP_LIMIT')
-    .replace(/^['"]|['"]$/g, '')
     .split('#')[0]
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
     .trim();
   const parsed = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 250;
@@ -198,25 +207,27 @@ interface DailySmtpOtpUsage {
   exhausted: boolean;
 }
 
+function getStoredDailySmtpOtpUsage(today: string): { count: number; exhausted: boolean } {
+  const raw = getAppSetting('smtp_otp_daily_usage', '');
+  if (!raw) return { count: 0, exhausted: false };
+  try {
+    const parsed = JSON.parse(raw) as Partial<DailySmtpOtpUsage>;
+    if (parsed.date === today) {
+      return {
+        count: Math.max(0, Number(parsed.count) || 0),
+        exhausted: Boolean(parsed.exhausted),
+      };
+    }
+  } catch {
+    // Ignore malformed stored value
+  }
+  return { count: 0, exhausted: false };
+}
+
 function getDailySmtpOtpUsage(): DailySmtpOtpUsage {
   const today = getCurrentQuotaDayKey();
   const limit = getDailySmtpOtpLimit();
-  const raw = getAppSetting('smtp_otp_daily_usage', '');
-  let storedCount = 0;
-  let storedExhausted = false;
-
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as Partial<DailySmtpOtpUsage>;
-      if (parsed.date === today) {
-        storedCount = Math.max(0, Number(parsed.count) || 0);
-        storedExhausted = Boolean(parsed.exhausted);
-      }
-    } catch {
-      storedCount = 0;
-      storedExhausted = false;
-    }
-  }
+  const stored = getStoredDailySmtpOtpUsage(today);
 
   let tableCountToday = 0;
   try {
@@ -228,11 +239,11 @@ function getDailySmtpOtpUsage(): DailySmtpOtpUsage {
     tableCountToday = 0;
   }
 
-  const count = Math.max(storedCount, tableCountToday);
+  const count = Math.max(stored.count, tableCountToday);
   return {
     date: today,
     count,
-    exhausted: storedExhausted || count >= limit,
+    exhausted: stored.exhausted || count >= limit,
   };
 }
 
@@ -241,15 +252,20 @@ function saveDailySmtpOtpUsage(usage: DailySmtpOtpUsage) {
 }
 
 function incrementDailySmtpOtpUsage(): DailySmtpOtpUsage {
+  const today = getCurrentQuotaDayKey();
   const limit = getDailySmtpOtpLimit();
+  const prevStored = getStoredDailySmtpOtpUsage(today);
   const current = getDailySmtpOtpUsage();
-  const nextCount = current.count + 1;
+  const nextCount = Math.max(prevStored.count + 1, current.count);
   const next: DailySmtpOtpUsage = {
-    date: current.date,
+    date: today,
     count: nextCount,
-    exhausted: current.exhausted || nextCount >= limit,
+    exhausted: prevStored.exhausted || nextCount >= limit,
   };
   saveDailySmtpOtpUsage(next);
+  if (next.exhausted) {
+    console.log(`[OTP Quota] Daily OTP limit reached (${next.count}/${limit}). Switching future signups to verification link.`);
+  }
   return next;
 }
 
@@ -262,6 +278,7 @@ function markDailySmtpOtpExhausted(): DailySmtpOtpUsage {
     exhausted: true,
   };
   saveDailySmtpOtpUsage(next);
+  console.log(`[OTP Quota] Marked daily OTP quota exhausted (${next.count}/${limit}).`);
   return next;
 }
 
@@ -9601,7 +9618,11 @@ async function startServer() {
   }, 60_000);
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`LiveConnect server listening on http://0.0.0.0:${PORT}`);
+    const startupLimit = getDailySmtpOtpLimit();
+    const startupUsage = getDailySmtpOtpUsage();
+    console.log(
+      `LiveConnect server listening on http://0.0.0.0:${PORT} | [OTP Quota] dailyLimit=${startupLimit}, smtpConfigured=${isSmtpConfigured()}, dailyUsed=${startupUsage.count}, mode=${startupUsage.exhausted ? 'verification_link' : 'otp'}`
+    );
   });
 }
 

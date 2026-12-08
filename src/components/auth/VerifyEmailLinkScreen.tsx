@@ -11,6 +11,7 @@ import {
 interface VerifyEmailLinkScreenProps {
   email: string;
   initialCooldownSeconds?: number;
+  initialError?: string | null;
   onCheckVerified: () => Promise<{ verified: boolean }>;
   onResendLink: () => Promise<{ alreadyVerified?: boolean; cooldownSeconds?: number }>;
   onSignOut: () => Promise<void> | void;
@@ -26,6 +27,7 @@ function formatCountdown(totalSeconds: number): string {
 export const VerifyEmailLinkScreen: React.FC<VerifyEmailLinkScreenProps> = ({
   email,
   initialCooldownSeconds = 0,
+  initialError = null,
   onCheckVerified,
   onResendLink,
   onSignOut,
@@ -33,8 +35,14 @@ export const VerifyEmailLinkScreen: React.FC<VerifyEmailLinkScreenProps> = ({
   const [checking, setChecking] = useState(false);
   const [resending, setResending] = useState(false);
   const [cooldown, setCooldown] = useState(() => Math.max(0, Math.floor(initialCooldownSeconds)));
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(initialError);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialError) {
+      setErrorMsg(initialError);
+    }
+  }, [initialError]);
 
   useEffect(() => {
     setCooldown((prev) => Math.max(prev, Math.floor(initialCooldownSeconds)));

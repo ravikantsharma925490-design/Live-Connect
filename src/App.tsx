@@ -95,6 +95,7 @@ function LiveConnectApp() {
     needsOnboarding,
     needsEmailLinkVerification,
     pendingVerificationEmail,
+    initialLinkSendError,
     onboardingUser,
     profileCheckPending,
     bannedUntilDate,
@@ -593,6 +594,7 @@ function LiveConnectApp() {
       <VerifyEmailLinkScreen
         email={pendingVerificationEmail || user.email || ''}
         initialCooldownSeconds={getVerifyLinkCooldownSeconds(user.id)}
+        initialError={initialLinkSendError}
         onCheckVerified={checkEmailLinkVerification}
         onResendLink={resendEmailVerificationLink}
         onSignOut={signOut}
