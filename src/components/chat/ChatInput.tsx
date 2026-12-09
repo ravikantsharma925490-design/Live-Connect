@@ -26,6 +26,7 @@ import { formatMessagePreview } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { WorldLanguage } from '@/src/lib/worldData';
 import { translateChatText } from '@/src/lib/messageTranslation';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 // Determine optimal supported audio MIME type across Chrome, Safari, Android & iOS
 function getOptimalAudioMimeType(): string {
@@ -984,7 +985,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div className="w-7 h-7 rounded-full bg-blue-600/15 text-blue-600 dark:text-blue-400 flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
                       {cand.avatar_url ? (
-                        <img src={cand.avatar_url} alt={cand.display_name} className="w-full h-full object-cover" />
+                        <img src={resolveServerUrl(cand.avatar_url)} alt={cand.display_name} className="w-full h-full object-cover" />
                       ) : (
                         cand.display_name.slice(0, 1).toUpperCase()
                       )}

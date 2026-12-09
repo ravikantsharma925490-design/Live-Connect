@@ -11,10 +11,10 @@
     "lint": "tsc --noEmit",
     "cap:sync": "cap sync android",
     "cap:open": "cap open android",
-    "build:android": "vite build && cap sync android",
-    "build:apk:debug": "vite build && cap sync android && cd android && ./gradlew assembleDebug",
-    "build:apk:release": "vite build && cap sync android && cd android && ./gradlew assembleRelease",
-    "build:bundle:release": "vite build && cap sync android && cd android && ./gradlew bundleRelease"
+    "build:android": "vite build && node -e \"const fs=require('fs'),p=require('path');const walk=d=>{if(!fs.existsSync(d))return;for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory())walk(f);else if(e.name==='server.cjs'||e.name.endsWith('.map'))fs.rmSync(f,{force:true});}};walk('dist');\" && cap sync android",
+    "build:apk:debug": "vite build && node -e \"const fs=require('fs'),p=require('path');const walk=d=>{if(!fs.existsSync(d))return;for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory())walk(f);else if(e.name==='server.cjs'||e.name.endsWith('.map'))fs.rmSync(f,{force:true});}};walk('dist');\" && cap sync android && cd android && ./gradlew assembleDebug",
+    "build:apk:release": "vite build && node -e \"const fs=require('fs'),p=require('path');const walk=d=>{if(!fs.existsSync(d))return;for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory())walk(f);else if(e.name==='server.cjs'||e.name.endsWith('.map'))fs.rmSync(f,{force:true});}};walk('dist');\" && cap sync android && cd android && ./gradlew assembleRelease",
+    "build:bundle:release": "vite build && node -e \"const fs=require('fs'),p=require('path');const walk=d=>{if(!fs.existsSync(d))return;for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory())walk(f);else if(e.name==='server.cjs'||e.name.endsWith('.map'))fs.rmSync(f,{force:true});}};walk('dist');\" && cap sync android && cd android && ./gradlew bundleRelease"
   },
   "dependencies": {
     "@capacitor-community/contacts": "^8.0.0",
@@ -25,6 +25,8 @@
     "@capacitor/share": "^8.0.3",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^3.6.1",
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.0",
     "@types/geoip-lite": "^1.4.4",
     "cities.json": "^1.1.66",
     "cloudinary": "^2.11.0",
@@ -37,6 +39,7 @@
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "nodemailer": "^10.0.7",
+    "qrcode": "^1.5.4",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "tailwind-merge": "^3.6.0"

@@ -15,6 +15,7 @@ import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { fetchSharedMediaFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { SharedMediaItem, SharedMediaTabType } from '@/src/lib/messageContentUtils';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 import { cn, formatDate } from '@/src/lib/utils';
 
 interface SharedMediaModalProps {
@@ -126,9 +127,15 @@ export const SharedMediaModal: React.FC<SharedMediaModalProps> = ({
   if (!isOpen) return null;
 
   const isSafeHref = (rawUrl: string): boolean => {
-    if (rawUrl.startsWith('/api/media/file/') || rawUrl.startsWith('/api/b2/file/')) return true;
+    if (
+      rawUrl.startsWith('/api/media/file/') ||
+      rawUrl.startsWith('/api/b2/file/') ||
+      rawUrl.startsWith('/uploads/')
+    ) {
+      return true;
+    }
     try {
-      const parsed = new URL(rawUrl);
+      const parsed = new URL(resolveServerUrl(rawUrl));
       return parsed.protocol === 'http:' || parsed.protocol === 'https:';
     } catch {
       return false;
@@ -228,10 +235,11 @@ export const SharedMediaModal: React.FC<SharedMediaModalProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => {
+                  const resolved = resolveServerUrl(item.url);
                   if (item.kind === 'video') {
-                    setVideoPreview(item);
+                    setVideoPreview({ ...item, url: resolved });
                   } else {
-                    onOpenImage(item.url, item.caption);
+                    onOpenImage(resolved, item.caption);
                   }
                 }}
                 className="relative aspect-square rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-900 group cursor-pointer border border-neutral-200/60 dark:border-neutral-800"
@@ -239,7 +247,7 @@ export const SharedMediaModal: React.FC<SharedMediaModalProps> = ({
                 {item.kind === 'video' ? (
                   <>
                     <video
-                      src={item.url}
+                      src={resolveServerUrl(item.url)}
                       preload="metadata"
                       muted
                       playsInline
@@ -253,7 +261,7 @@ export const SharedMediaModal: React.FC<SharedMediaModalProps> = ({
                   </>
                 ) : (
                   <img
-                    src={item.url}
+                    src={resolveServerUrl(item.url)}
                     alt={item.caption || 'Shared media'}
                     loading="lazy"
                     className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
@@ -265,11 +273,12 @@ export const SharedMediaModal: React.FC<SharedMediaModalProps> = ({
         ) : activeTab === 'links' ? (
           <div className="max-w-2xl mx-auto space-y-2.5">
             {items.map((item) => {
-              const safe = isSafeHref(item.url);
+              const resolvedUrl = resolveServerUrl(item.url);
+              const safe = isSafeHref(resolvedUrl);
               return (
                 <a
                   key={item.id}
-                  href={safe ? item.url : '#'}
+                  href={safe ? resolvedUrl : '#'}
                   target={safe ? '_blank' : undefined}
                   rel={safe ? 'noopener noreferrer' : undefined}
                   className="flex items-start gap-3 p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-900 border border-neutral-200/70 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-800/80 transition-colors"
@@ -303,11 +312,12 @@ export const SharedMediaModal: React.FC<SharedMediaModalProps> = ({
         ) : (
           <div className="max-w-2xl mx-auto space-y-2.5">
             {items.map((item) => {
-              const safe = isSafeHref(item.url);
+              const resolvedUrl = resolveServerUrl(item.url);
+              const safe = isSafeHref(resolvedUrl);
               return (
                 <a
                   key={item.id}
-                  href={safe ? item.url : '#'}
+                  href={safe ? resolvedUrl : '#'}
                   target={safe ? '_blank' : undefined}
                   rel={safe ? 'noopener noreferrer' : undefined}
                   download={item.fileName || undefined}
@@ -361,7 +371,7 @@ export const SharedMediaModal: React.FC<SharedMediaModalProps> = ({
           </button>
           <div onClick={(e) => e.stopPropagation()} className="max-w-3xl w-full">
             <video
-              src={videoPreview.url}
+              src={resolveServerUrl(videoPreview.url)}
               controls
               autoPlay
               playsInline

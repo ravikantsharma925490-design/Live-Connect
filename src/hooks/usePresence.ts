@@ -18,6 +18,7 @@ import {
   handleFirestoreError,
   tsToIso,
 } from '@/src/lib/firebase/client';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 export function usePresence(currentUserId?: string) {
   const [onlineUsers, setOnlineUsers] = useState<Record<string, { is_online: boolean; last_seen: string }>>({});
@@ -45,7 +46,7 @@ export function usePresence(currentUserId?: string) {
       const payload = JSON.stringify({ userId });
       if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
         const blob = new Blob([payload], { type: 'application/json' });
-        navigator.sendBeacon('/api/presence/offline', blob);
+        navigator.sendBeacon(resolveServerUrl('/api/presence/offline'), blob);
       } else {
         fetch('/api/presence/offline', {
           method: 'POST',

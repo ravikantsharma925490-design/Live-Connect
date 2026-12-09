@@ -6,6 +6,7 @@ import { FAMILY_RELATION_PRESETS } from '@/src/lib/family/constants';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { cn } from '@/src/lib/utils';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface CreateFamilyModalProps {
   isOpen: boolean;
@@ -164,7 +165,7 @@ export const CreateFamilyModal: React.FC<CreateFamilyModalProps> = ({
               className="relative w-20 h-20 rounded-3xl bg-neutral-100 dark:bg-neutral-800 border-2 border-dashed border-neutral-300 dark:border-neutral-700 hover:border-blue-500 dark:hover:border-blue-500 flex items-center justify-center overflow-hidden transition-colors cursor-pointer group"
             >
               {photoUrl ? (
-                <img src={photoUrl} alt="Family" className="w-full h-full object-cover" />
+                <img src={resolveServerUrl(photoUrl)} alt="Family" className="w-full h-full object-cover" />
               ) : (
                 <Users className="w-8 h-8 text-neutral-400 group-hover:text-blue-500 transition-colors" />
               )}

@@ -42,6 +42,7 @@ import { ImageViewerModal } from './ImageViewerModal';
 import { ChatSearchBar } from './ChatSearchBar';
 import { SharedMediaModal } from './SharedMediaModal';
 import { ChatThemePickerModal } from './ChatThemePickerModal';
+import { ChatThemeBackground } from './ChatThemeBackground';
 import { ChatSkeleton } from '../ui/LoadingSkeleton';
 import { EmptyState } from '../ui/EmptyState';
 import {
@@ -71,7 +72,7 @@ import {
 } from '@/src/lib/messageTranslation';
 import { TranslateLanguageModal } from './TranslateLanguageModal';
 import { CONV_MUTE_OPTIONS, isConversationMuted } from '@/src/lib/conversationState';
-import { getChatTheme } from '@/src/lib/chatThemes';
+import { getChatTheme, getChatThemeTilePreviewStyle } from '@/src/lib/chatThemes';
 import {
   DISAPPEARING_OPTIONS,
   formatDisappearingShortBadge,
@@ -280,7 +281,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     conversation?.theme_id,
   ]);
 
-  // Real-time Firestore listener on conversations/{id} so pin/unpin, disappearing & shared theme sync immediately for both peers
+  // Real-time Firestore listener on conversations/{id} for pin/unpin & disappearing (theme is strictly per-user!)
   useEffect(() => {
     if (!conversation?.id || !currentUser?.id) return;
 
@@ -295,14 +296,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           setLivePinnedMessageId(nextPinnedId);
           if (typeof data?.disappearingSeconds === 'number') {
             setLiveDisappearingSeconds(data.disappearingSeconds);
-          }
-          if (typeof data?.themeId === 'string' && data.themeId) {
-            setLiveThemeId(data.themeId);
-            window.dispatchEvent(
-              new CustomEvent('liveconnect_conversation_theme', {
-                detail: { conversationId: conversation.id, themeId: data.themeId },
-              })
-            );
           }
         },
         () => {}
@@ -320,7 +313,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         } else if (
           data?.type === 'theme_updated' &&
           data.conversationId === conversation.id &&
-          typeof data.themeId === 'string'
+          typeof data.themeId === 'string' &&
+          (!data.userId || data.userId === currentUser.id)
         ) {
           setLiveThemeId(data.themeId);
         }
@@ -328,6 +322,34 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       return () => bus.close();
     }
   }, [conversation?.id, currentUser?.id]);
+
+  // Fetch per-user conversation theme from authenticated server route
+  useEffect(() => {
+    if (!conversation?.id || !currentUser?.id) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const authHeaders = await getAuthHeaders();
+        const qs = otherUser?.id ? `?otherUserId=${encodeURIComponent(otherUser.id)}` : '';
+        const res = await fetch(
+          `/api/conversations/${encodeURIComponent(conversation.id)}/theme${qs}`,
+          { headers: authHeaders }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const serverThemeId =
+          typeof data?.themeId === 'string' && data.themeId ? data.themeId : 'default';
+        if (!cancelled) {
+          setLiveThemeId(serverThemeId);
+        }
+      } catch {
+        // Keep current/cached theme on offline failure
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [conversation?.id, currentUser?.id, otherUser?.id]);
 
   // Fetch pinned message doc from user's inbox if pinned ID exists outside current message window
   useEffect(() => {
@@ -706,15 +728,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const activeTheme = useMemo(() => getChatTheme(liveThemeId), [liveThemeId]);
   const isThemedFeed = activeTheme.id !== 'default';
   const useDarkFeed = Boolean(activeTheme.forcesDarkFeed || isDarkMode);
-  const feedStyle = useMemo<React.CSSProperties | undefined>(() => {
-    if (!isThemedFeed) return undefined;
-    return {
-      backgroundColor: useDarkFeed ? activeTheme.darkFeedBg : activeTheme.lightFeedBg,
-      backgroundImage: useDarkFeed ? activeTheme.darkFeedImage : activeTheme.lightFeedImage,
-      backgroundSize: useDarkFeed ? activeTheme.darkFeedSize : activeTheme.lightFeedSize,
-      backgroundRepeat: 'repeat',
-    };
-  }, [isThemedFeed, useDarkFeed, activeTheme]);
 
   const isMuted = !isSelf && isConversationMuted(conversation);
   const disappearingBadge =
@@ -1429,7 +1442,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         </span>
                         <span
                           className="w-4 h-4 rounded-full border border-black/15 dark:border-white/20 shrink-0"
-                          style={{ background: activeTheme.swatchBackground }}
+                          style={getChatThemeTilePreviewStyle(activeTheme, useDarkFeed)}
                         />
                       </button>
 
@@ -1649,19 +1662,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         </div>
       )}
 
-      {/* Messages Feed */}
-      <div
-        ref={chatContainerRef}
-        onScroll={handleContainerScroll}
-        onWheel={() => {
-          isProgrammaticScrollRef.current = false;
-        }}
-        onTouchMove={() => {
-          isProgrammaticScrollRef.current = false;
-        }}
-        style={feedStyle}
-        className="flex-1 overflow-y-auto p-4 [scrollbar-gutter:stable] [overflow-anchor:none] transition-colors"
-      >
+      {/* Messages Feed + Background Theme Layer */}
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+        {isThemedFeed && (
+          <ChatThemeBackground theme={activeTheme} isDarkMode={useDarkFeed} />
+        )}
+        <div
+          ref={chatContainerRef}
+          onScroll={handleContainerScroll}
+          onWheel={() => {
+            isProgrammaticScrollRef.current = false;
+          }}
+          onTouchMove={() => {
+            isProgrammaticScrollRef.current = false;
+          }}
+          className="relative z-[1] flex-1 overflow-y-auto p-4 [scrollbar-gutter:stable] [overflow-anchor:none] bg-transparent transition-colors"
+        >
         <div className="flex flex-col min-h-full">
           {/* Spacer pushing short message lists to bottom naturally without flex margin bugs */}
           <div className="flex-1 min-h-0 shrink-0" />
@@ -1747,6 +1763,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           {showTypingBubble && <TypingBubble user={otherUser} />}
           <div ref={messagesEndRef} className="h-0" />
         </div>
+      </div>
       </div>
 
       {/* Footer Area */}

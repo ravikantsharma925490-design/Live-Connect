@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ChevronRight,
@@ -22,9 +22,21 @@ import {
   ExternalLink,
   Copy,
   Palette,
+  UserCog,
+  ShieldAlert,
+  Fingerprint,
+  MonitorSmartphone,
+  KeyRound,
+  Save,
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
-import { Profile, SocialMediaHandleItem, VerificationRequestStatus } from '@/src/types';
+import {
+  AccountSecurityState,
+  Profile,
+  SecurityAlertItem,
+  SocialMediaHandleItem,
+  VerificationRequestStatus,
+} from '@/src/types';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { SocialHandleLogo } from '@/src/components/settings/SocialHandleLogo';
 import { DEFAULT_SOCIAL_MEDIA_HANDLES } from '@/src/lib/bannedWordsCheck';
@@ -35,9 +47,19 @@ import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { deleteFirebaseAccountDataFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
+import { getAccountSecurityStateApi } from '@/src/lib/securityApi';
+import { isSaveLoginInfoEnabled, setSaveLoginInfoEnabled } from '@/src/lib/saveLoginInfo';
+import { StepUpConfirmModal } from '@/src/components/settings/StepUpConfirmModal';
+import {
+  AccountSecuritySubViews,
+  AccountSecurityViewId,
+} from '@/src/components/settings/AccountSecuritySubViews';
 
 type SettingsSubView =
   | 'menu'
+  | 'account_menu'
+  | 'security_menu'
+  | AccountSecurityViewId
   | 'account_privacy'
   | 'appearance'
   | 'social_handles'
@@ -80,6 +102,9 @@ interface SettingsPrivacyPanelProps {
   onOpenHelpCenter: () => void;
   socialMediaHandles?: SocialMediaHandleItem[];
   onRefreshSocialHandles?: () => Promise<void> | void;
+  unreadSecurityAlertsCount?: number;
+  onSecurityAlertsCountChange?: (count: number) => void;
+  onSaveLoginInfoToggleChanged?: () => void;
   onSignOut: () => void;
 }
 
@@ -105,6 +130,9 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   onOpenHelpCenter,
   socialMediaHandles,
   onRefreshSocialHandles,
+  unreadSecurityAlertsCount = 0,
+  onSecurityAlertsCountChange,
+  onSaveLoginInfoToggleChanged,
   onSignOut,
 }) => {
   const { currentLanguage, t } = useLanguage();
@@ -113,10 +141,91 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   const [privacyError, setPrivacyError] = useState<string | null>(null);
   const [copiedHandleId, setCopiedHandleId] = useState<string | null>(null);
 
+  // Account & Security state
+  const [securityState, setSecurityState] = useState<AccountSecurityState | null>(null);
+  const [localUnreadAlertsCount, setLocalUnreadAlertsCount] = useState<number>(unreadSecurityAlertsCount);
+  const [saveLoginEnabled, setSaveLoginEnabled] = useState<boolean>(() => isSaveLoginInfoEnabled());
+  const [pendingSetPasswordToken, setPendingSetPasswordToken] = useState<string | null>(null);
+  const [selectedSecurityAlert, setSelectedSecurityAlert] = useState<SecurityAlertItem | null>(null);
+  const [stepUpModal, setStepUpModal] = useState<{
+    purpose: string;
+    title?: string;
+    subtitle?: string;
+    onSuccess: (token: string) => Promise<void> | void;
+  } | null>(null);
+
   // Delete account state
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLocalUnreadAlertsCount(unreadSecurityAlertsCount);
+  }, [unreadSecurityAlertsCount]);
+
+  const refreshSecurityState = React.useCallback(async () => {
+    try {
+      const state = await getAccountSecurityStateApi();
+      setSecurityState(state);
+      setLocalUnreadAlertsCount(state.unreadAlertsCount);
+      onSecurityAlertsCountChange?.(state.unreadAlertsCount);
+    } catch {}
+  }, [onSecurityAlertsCountChange]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setSaveLoginEnabled(isSaveLoginInfoEnabled());
+    void refreshSecurityState();
+  }, [isOpen, refreshSecurityState]);
+
+  const handleBack = React.useCallback(() => {
+    setPrivacyError(null);
+    setDeleteError(null);
+    if (subView === 'security_alerts' && selectedSecurityAlert) {
+      setSelectedSecurityAlert(null);
+      return;
+    }
+    if (subView === 'account_info' || subView === 'account_password' || subView === 'account_passkeys') {
+      setSubView('account_menu');
+      return;
+    }
+    if (
+      subView === 'security_alerts' ||
+      subView === 'security_devices' ||
+      subView === 'security_two_step' ||
+      subView === 'security_backup_codes'
+    ) {
+      setSubView('security_menu');
+      return;
+    }
+    if (subView !== 'menu') {
+      setSubView('menu');
+    } else {
+      onClose();
+    }
+  }, [onClose, selectedSecurityAlert, subView]);
+
+  // Handle Escape key and Android Capacitor backbutton while panel is open
+  useEffect(() => {
+    if (!isOpen || stepUpModal || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleBack();
+      }
+    };
+    const onBackButton = (e: Event) => {
+      e.preventDefault();
+      e.stopImmediatePropagation?.();
+      handleBack();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('backbutton', onBackButton, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('backbutton', onBackButton, true);
+    };
+  }, [isOpen, stepUpModal, handleBack]);
 
   const visibleHandles = (
     socialMediaHandles && socialMediaHandles.length > 0
@@ -125,16 +234,6 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   ).filter((item) => item.enabled !== false);
 
   if (!isOpen) return null;
-
-  const handleBack = () => {
-    setPrivacyError(null);
-    setDeleteError(null);
-    if (subView !== 'menu') {
-      setSubView('menu');
-    } else {
-      onClose();
-    }
-  };
 
   const handleSetPrivacyMode = async (nextPrivate: boolean) => {
     if (!onUpdatePrivacySettings || savingKey || nextPrivate === isPrivate) return;
@@ -214,17 +313,39 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   };
 
   const headerTitle =
-    subView === 'account_privacy'
-      ? 'Account Privacy'
-      : subView === 'appearance'
-        ? 'Appearance'
-        : subView === 'social_handles'
-          ? 'Social Media Handles'
-          : subView === 'delete_account'
-            ? 'Delete Account'
-            : subView === 'logout'
-              ? 'Log Out'
-              : 'Settings & Privacy';
+    subView === 'account_menu'
+      ? t('settings.account', 'Account')
+      : subView === 'security_menu'
+        ? t('settings.security', 'Security')
+        : subView === 'account_info'
+          ? t('account.info', 'Account information')
+          : subView === 'account_password'
+            ? securityState?.hasPassword
+              ? t('account.password', 'Password')
+              : t('account.setPassword', 'Set password')
+            : subView === 'account_passkeys'
+              ? t('account.passkey', 'Passkey')
+              : subView === 'security_alerts'
+                ? selectedSecurityAlert
+                  ? t('security.alertDetail', 'Security alert')
+                  : t('security.alerts', 'Security alerts')
+                : subView === 'security_devices'
+                  ? t('security.yourDevices', 'Your devices')
+                  : subView === 'security_two_step'
+                    ? t('security.twoStep', '2-step verification')
+                    : subView === 'security_backup_codes'
+                      ? t('security.backupCodes', 'Backup codes')
+                      : subView === 'account_privacy'
+                        ? 'Account Privacy'
+                        : subView === 'appearance'
+                          ? 'Appearance'
+                          : subView === 'social_handles'
+                            ? 'Social Media Handles'
+                            : subView === 'delete_account'
+                              ? 'Delete Account'
+                              : subView === 'logout'
+                                ? 'Log Out'
+                                : 'Settings & Privacy';
 
   return (
     <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden animate-in fade-in">
@@ -255,6 +376,59 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
         <div className="max-w-2xl mx-auto space-y-5">
           {subView === 'menu' && (
             <>
+              {/* TOP ROWS: Account & Security (above all existing groups) */}
+              <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden divide-y divide-neutral-100 dark:divide-neutral-800">
+                {/* Top Row 1: Account */}
+                <button
+                  type="button"
+                  onClick={() => setSubView('account_menu')}
+                  className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="p-2.5 rounded-2xl bg-sky-500/10 text-sky-600 dark:text-sky-400 shrink-0">
+                      <UserCog className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-sky-600 transition-colors">
+                        {t('settings.account', 'Account')}
+                      </h5>
+                      <p className="text-xs text-neutral-500 truncate">
+                        {t('settings.accountSub', 'Account information, password, passkey')}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                </button>
+
+                {/* Top Row 2: Security */}
+                <button
+                  type="button"
+                  onClick={() => setSubView('security_menu')}
+                  className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="p-2.5 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 shrink-0">
+                      <ShieldAlert className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-amber-600 transition-colors">
+                          {t('settings.security', 'Security')}
+                        </h5>
+                        {localUnreadAlertsCount > 0 && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-600 text-white">
+                            {localUnreadAlertsCount > 99 ? '99+' : localUnreadAlertsCount}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-neutral-500 truncate">
+                        {t('settings.securitySub', 'Security alerts, devices, 2-step, backup codes')}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                </button>
+              </div>
               {/* Section 1: Privacy & Safety */}
               <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden divide-y divide-neutral-100 dark:divide-neutral-800">
                 <div className="px-5 py-3.5 bg-neutral-50/70 dark:bg-neutral-800/30">
@@ -672,6 +846,279 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
             </>
           )}
 
+          {/* SUB-VIEW: ACCOUNT (EXACTLY 3 ITEMS) */}
+          {subView === 'account_menu' && (
+            <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden divide-y divide-neutral-100 dark:divide-neutral-800">
+              {/* 1. Account information */}
+              <button
+                type="button"
+                onClick={() => setSubView('account_info')}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 shrink-0">
+                    <UserCog className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
+                      {t('account.info', 'Account information')}
+                    </h5>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {t('account.infoSub', 'Email and phone number')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+
+              {/* 2. Password / Set password */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (securityState && !securityState.hasPassword) {
+                    setStepUpModal({
+                      purpose: 'set_password',
+                      title: t('security.stepUpTitle', "Confirm it's you"),
+                      subtitle: t('account.confirmToSetPassword', 'Confirm your identity to set a password'),
+                      onSuccess: (tok) => {
+                        setPendingSetPasswordToken(tok);
+                        setSubView('account_password');
+                      },
+                    });
+                  } else {
+                    setSubView('account_password');
+                  }
+                }}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 shrink-0">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-emerald-600 transition-colors">
+                      {securityState && !securityState.hasPassword
+                        ? t('account.setPassword', 'Set password')
+                        : t('account.password', 'Password')}
+                    </h5>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {securityState && !securityState.hasPassword
+                        ? t('account.setPasswordSub', 'Add a password for email or username login')
+                        : t('account.changePasswordSub', 'Change your account password')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+
+              {/* 3. Passkey */}
+              <button
+                type="button"
+                onClick={() => setSubView('account_passkeys')}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 shrink-0">
+                    <Fingerprint className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-indigo-600 transition-colors">
+                      {t('account.passkey', 'Passkey')}
+                    </h5>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {t('account.passkeySub', 'Sign in with fingerprint, face, or screen lock')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+            </div>
+          )}
+
+          {/* SUB-VIEW: SECURITY (EXACTLY 5 ITEMS) */}
+          {subView === 'security_menu' && (
+            <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden divide-y divide-neutral-100 dark:divide-neutral-800">
+              {/* 1. Security alerts */}
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedSecurityAlert(null);
+                  setSubView('security_alerts');
+                }}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 shrink-0">
+                    <ShieldAlert className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-amber-600 transition-colors">
+                        {t('security.alerts', 'Security alerts')}
+                      </h5>
+                      {localUnreadAlertsCount > 0 && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-600 text-white">
+                          {localUnreadAlertsCount > 99 ? '99+' : localUnreadAlertsCount}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {t('security.alertsSub', 'New logins, password, passkey, and 2-step events')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+
+              {/* 2. Your devices */}
+              <button
+                type="button"
+                onClick={() => setSubView('security_devices')}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 shrink-0">
+                    <MonitorSmartphone className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
+                      {t('security.yourDevices', 'Your devices')}
+                    </h5>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {t('security.yourDevicesSub', 'Manage active signed-in devices')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+
+              {/* 3. 2-step verification */}
+              <button
+                type="button"
+                onClick={() => setSubView('security_two_step')}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 shrink-0">
+                    <ShieldCheck className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-emerald-600 transition-colors">
+                        {t('security.twoStep', '2-step verification')}
+                      </h5>
+                      <span
+                        className={cn(
+                          'text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider',
+                          securityState?.twoStepEnabled
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-500'
+                        )}
+                      >
+                        {securityState?.twoStepEnabled ? t('status.on', 'On') : t('status.off', 'Off')}
+                      </span>
+                    </div>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {t('security.twoStepSub', 'Protect login with email, password, or authenticator')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+
+              {/* 4. Save login info */}
+              <div className="w-full p-4 md:px-6 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-purple-500/10 text-purple-600 dark:text-purple-400 shrink-0">
+                    <Save className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                      {t('security.saveLoginInfo', 'Save login info')}
+                    </h5>
+                    <p className="text-xs text-neutral-500">
+                      {t(
+                        'security.saveLoginInfoSub',
+                        'Remember your account on this device (never saves password)'
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={saveLoginEnabled}
+                  aria-label={t('security.saveLoginInfo', 'Save login info')}
+                  onClick={() => {
+                    const next = !saveLoginEnabled;
+                    setSaveLoginInfoEnabled(next);
+                    setSaveLoginEnabled(next);
+                    onSaveLoginInfoToggleChanged?.();
+                  }}
+                  className={cn(
+                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200',
+                    saveLoginEnabled ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200',
+                      saveLoginEnabled ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                    )}
+                  />
+                </button>
+              </div>
+
+              {/* 5. Backup codes */}
+              <button
+                type="button"
+                onClick={() => setSubView('security_backup_codes')}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="p-2.5 rounded-2xl bg-sky-500/10 text-sky-600 dark:text-sky-400 shrink-0">
+                    <KeyRound className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-sky-600 transition-colors">
+                      {t('security.backupCodes', 'Backup codes')}
+                    </h5>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {t('security.backupCodesSub', 'View remaining codes or generate new recovery codes')}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+            </div>
+          )}
+
+          {/* DETAIL SUB-VIEWS FOR PARTS A, B, C, D */}
+          {(subView === 'account_info' ||
+            subView === 'account_password' ||
+            subView === 'account_passkeys' ||
+            subView === 'security_alerts' ||
+            subView === 'security_devices' ||
+            subView === 'security_two_step' ||
+            subView === 'security_backup_codes') && (
+            <AccountSecuritySubViews
+              view={subView}
+              currentUser={currentUser}
+              securityState={securityState}
+              pendingSetPasswordToken={pendingSetPasswordToken}
+              onConsumeSetPasswordToken={() => setPendingSetPasswordToken(null)}
+              onRefreshSecurityState={refreshSecurityState}
+              onUpdateUnreadCount={(count) => {
+                setLocalUnreadAlertsCount(count);
+                onSecurityAlertsCountChange?.(count);
+              }}
+              onRequestStepUp={(req) => setStepUpModal(req)}
+              onSignOut={onSignOut}
+              selectedAlert={selectedSecurityAlert}
+              onSelectAlert={setSelectedSecurityAlert}
+            />
+          )}
+
           {/* SUB-VIEW 1: ACCOUNT PRIVACY (PUBLIC / PRIVATE + LOCATION) */}
           {subView === 'account_privacy' && (
             <div className="space-y-4">
@@ -1056,6 +1503,23 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Step-Up Identity Confirmation Sheet (Part A3) */}
+      <StepUpConfirmModal
+        isOpen={Boolean(stepUpModal)}
+        purpose={stepUpModal?.purpose || '*'}
+        expectedEmail={securityState?.email || currentUser.email || null}
+        title={stepUpModal?.title}
+        subtitle={stepUpModal?.subtitle}
+        onClose={() => setStepUpModal(null)}
+        onVerified={(stepUpToken) => {
+          const handler = stepUpModal?.onSuccess;
+          setStepUpModal(null);
+          if (handler) {
+            void handler(stepUpToken);
+          }
+        }}
+      />
     </div>
   );
 };

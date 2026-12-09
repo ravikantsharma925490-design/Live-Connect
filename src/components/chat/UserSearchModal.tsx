@@ -4,6 +4,7 @@ import { Profile } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface UserSearchModalProps {
   isOpen: boolean;
@@ -156,7 +157,7 @@ export const UserSearchModal: React.FC<UserSearchModalProps> = ({
                       <div className="relative shrink-0">
                         {u.avatar_url ? (
                           <img
-                            src={u.avatar_url}
+                            src={resolveServerUrl(u.avatar_url)}
                             alt={u.display_name}
                             className="w-11 h-11 rounded-2xl object-cover border border-neutral-200 dark:border-neutral-700"
                           />

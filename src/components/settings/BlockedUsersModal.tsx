@@ -15,6 +15,7 @@ import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { fetchMultiplePublicProfilesFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface BlockedUsersModalProps {
   isOpen: boolean;
@@ -254,7 +255,7 @@ export const BlockedUsersModal: React.FC<BlockedUsersModalProps> = ({
                       <div className="relative shrink-0">
                         {user.avatar_url ? (
                           <img
-                            src={user.avatar_url}
+                            src={resolveServerUrl(user.avatar_url)}
                             alt={user.display_name}
                             className="w-10 h-10 rounded-full object-cover border border-neutral-200 dark:border-neutral-700"
                           />

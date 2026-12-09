@@ -3,6 +3,7 @@
 interface ImportMetaEnv {
   readonly VITE_GOOGLE_CLIENT_ID?: string;
   readonly VITE_ADMOB_INTERSTITIAL_AD_UNIT_ID?: string;
+  readonly VITE_API_BASE_URL?: string;
 }
 
 interface ImportMeta {

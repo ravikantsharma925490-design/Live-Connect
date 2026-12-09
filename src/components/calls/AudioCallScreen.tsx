@@ -4,6 +4,7 @@ import { Mic, MicOff, PhoneOff, ShieldCheck, Volume2, Volume1, Sparkles, VolumeX
 import { ActiveCallState, ConnectionState } from '@/src/types';
 import { cn, formatDuration, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface AudioRoutePlugin {
   setSpeakerphoneOn(options: { on: boolean }): Promise<{ success: boolean }>;
@@ -253,7 +254,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
           <div className="relative z-10">
             {avatarUrl ? (
               <img
-                src={avatarUrl}
+                src={resolveServerUrl(avatarUrl)}
                 alt={displayName}
                 className="w-32 h-32 rounded-full object-cover border-4 border-neutral-800 shadow-2xl"
               />

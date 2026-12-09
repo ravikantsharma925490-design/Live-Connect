@@ -56,6 +56,7 @@ import { isConversationMuted } from '@/src/lib/conversationState';
 import { initAppTheme, applyAppTheme } from '@/src/lib/theme';
 import { BubbleStylePickerModal } from '@/src/components/chat/BubbleStylePickerModal';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { getSecurityAlertsApi } from '@/src/lib/securityApi';
 import { Profile, Message, UserReportSource } from '@/src/types';
 
 // Ensures the cinematic launch animation plays strictly once on cold app launch
@@ -111,6 +112,14 @@ function LiveConnectApp() {
     updateProfile,
     updateBubbleStyle,
     refreshProfile,
+    twoStepChallenge,
+    completeTwoStepLogin,
+    resendTwoStepOtp,
+    clearTwoStepChallenge,
+    loginWithPasskey,
+    savedLoginHint,
+    dismissSavedLoginHint,
+    refreshSavedLoginHint,
   } = useAuth();
   const { t } = useLanguage();
 
@@ -146,6 +155,56 @@ function LiveConnectApp() {
       window.removeEventListener('focus', onFocus);
     };
   }, [refreshAppConfig]);
+
+  // Security Alerts unread counter + instant notice for newly triggered alerts (Part C1)
+  const [unreadSecurityAlertsCount, setUnreadSecurityAlertsCount] = useState(0);
+  const [securityAlertToast, setSecurityAlertToast] = useState<{ title: string; detail: string } | null>(null);
+  const seenSecurityAlertsRef = useRef<Set<string> | null>(null);
+
+  const pollSecurityAlerts = useCallback(async () => {
+    if (!readyUserId) {
+      setUnreadSecurityAlertsCount(0);
+      seenSecurityAlertsRef.current = null;
+      return;
+    }
+    try {
+      const res = await getSecurityAlertsApi();
+      setUnreadSecurityAlertsCount(res.unreadCount || 0);
+      const list = res.alerts || [];
+      if (!seenSecurityAlertsRef.current) {
+        seenSecurityAlertsRef.current = new Set(list.map((a) => a.id));
+        return;
+      }
+      const newestUnread = list.find((a) => !a.readAt && !seenSecurityAlertsRef.current!.has(a.id));
+      for (const a of list) {
+        seenSecurityAlertsRef.current.add(a.id);
+      }
+      if (newestUnread) {
+        setSecurityAlertToast({
+          title: newestUnread.title,
+          detail: newestUnread.detail || 'Review in Settings & Privacy > Security > Security alerts.',
+        });
+      }
+    } catch {}
+  }, [readyUserId]);
+
+  useEffect(() => {
+    void pollSecurityAlerts();
+    if (!readyUserId) return;
+    const timer = setInterval(() => void pollSecurityAlerts(), 60_000);
+    const onFocus = () => void pollSecurityAlerts();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [pollSecurityAlerts, readyUserId]);
+
+  useEffect(() => {
+    if (!securityAlertToast) return;
+    const timer = setTimeout(() => setSecurityAlertToast(null), 4500);
+    return () => clearTimeout(timer);
+  }, [securityAlertToast]);
 
   useEffect(() => {
     initAppTheme();
@@ -643,6 +702,13 @@ function LiveConnectApp() {
           onVerifySignupOtp={verifySignupOtp}
           onSignUpWithEmailOtp={signUpWithEmailOtp}
           onSendPasswordResetLink={sendPasswordResetLink}
+          onPasskeySignIn={loginWithPasskey}
+          twoStepChallenge={twoStepChallenge}
+          onVerifyTwoStep={completeTwoStepLogin}
+          onResendTwoStepOtp={resendTwoStepOtp}
+          onCancelTwoStep={clearTwoStepChallenge}
+          savedLoginHint={savedLoginHint}
+          onDismissSavedLoginHint={dismissSavedLoginHint}
           authError={authError}
           clearError={() => setAuthError(null)}
         />
@@ -896,6 +962,9 @@ function LiveConnectApp() {
             socialMediaHandles={appConfig?.socialMediaHandles}
             onRefreshSocialHandles={refreshAppConfig}
             onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
+            unreadSecurityAlertsCount={unreadSecurityAlertsCount}
+            onSecurityAlertsCountChange={setUnreadSecurityAlertsCount}
+            onSaveLoginInfoToggleChanged={refreshSavedLoginHint}
           />
         )}
       </main>
@@ -1234,6 +1303,15 @@ function LiveConnectApp() {
           type="success"
           message={bubbleToast}
           onClose={() => setBubbleToast(null)}
+        />
+      )}
+
+      {securityAlertToast && (
+        <Toast
+          title={securityAlertToast.title}
+          message={securityAlertToast.detail}
+          type="info"
+          onClose={() => setSecurityAlertToast(null)}
         />
       )}
 

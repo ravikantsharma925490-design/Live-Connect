@@ -19,16 +19,23 @@ import {
   Upload,
   User,
   ArrowLeft,
+  Fingerprint,
+  X,
+  Smartphone,
 } from 'lucide-react';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { TermsAgreementModal } from '@/src/components/legal/TermsAgreementModal';
 import { LegalModal } from '@/src/components/legal/LegalModal';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 import { WORLD_COUNTRIES } from '@/src/lib/worldData';
 import { PHONE_COUNTRIES } from '@/src/lib/phoneCountries';
 import { checkUsernameAvailability, generateUniqueUsernameSuggestion } from '@/src/hooks/useAuth';
 import { uploadMediaToCloudinary, compressProfileImageIfNeeded } from '@/src/lib/cloudinaryClient';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
 import { VerifyEmailOtpScreen } from '@/src/components/auth/VerifyEmailOtpScreen';
+import { isPasskeySupportedOnDevice } from '@/src/lib/passkeyClient';
+import { SavedLoginHint, TwoStepChallengePayload } from '@/src/types';
+import { getAvatarColor, getInitials } from '@/src/lib/utils';
 
 type AuthMode = 'login' | 'signup';
 
@@ -102,6 +109,13 @@ interface AuthPageProps {
     ageConfirmed: boolean;
   }) => Promise<any>;
   onSendPasswordResetLink?: (identifier: string) => Promise<{ success: boolean; message: string }>;
+  onPasskeySignIn?: () => Promise<any>;
+  twoStepChallenge?: TwoStepChallengePayload | null;
+  onVerifyTwoStep?: (code: string, isBackupCode: boolean) => Promise<any>;
+  onResendTwoStepOtp?: () => Promise<any>;
+  onCancelTwoStep?: () => void;
+  savedLoginHint?: SavedLoginHint | null;
+  onDismissSavedLoginHint?: () => void;
   authError: string | null;
   clearError: () => void;
 }
@@ -114,6 +128,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   onVerifySignupOtp,
   onSignUpWithEmailOtp,
   onSendPasswordResetLink,
+  onPasskeySignIn,
+  twoStepChallenge,
+  onVerifyTwoStep,
+  onResendTwoStepOtp,
+  onCancelTwoStep,
+  savedLoginHint,
+  onDismissSavedLoginHint,
   authError,
   clearError,
 }) => {
@@ -133,6 +154,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [agreedTerms, setAgreedTerms] = useState(false);
   const [showTermsModal, setShowTermsModal] = useState(false);
   const [pendingGoogleAfterTerms, setPendingGoogleAfterTerms] = useState(false);
+  const [pendingPasskeyAfterTerms, setPendingPasskeyAfterTerms] = useState(false);
   const [legalDocModal, setLegalDocModal] = useState<{
     isOpen: boolean;
     tab: 'terms' | 'privacy';
@@ -145,6 +167,16 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
+
+  // Passkey & 2-step state
+  const [passkeySupported, setPasskeySupported] = useState<boolean>(false);
+  const [isAndroidNative, setIsAndroidNative] = useState<boolean>(false);
+  const [passkeyLoading, setPasskeyLoading] = useState<boolean>(false);
+  const [twoStepCode, setTwoStepCode] = useState<string>('');
+  const [twoStepUseBackup, setTwoStepUseBackup] = useState<boolean>(false);
+  const [twoStepShowPass, setTwoStepShowPass] = useState<boolean>(false);
+  const [twoStepLoading, setTwoStepLoading] = useState<boolean>(false);
+  const [twoStepResending, setTwoStepResending] = useState<boolean>(false);
 
   // Forgot password state
   const [resetIdentifier, setResetIdentifier] = useState('');
@@ -175,6 +207,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [suggestingUsername, setSuggestingUsername] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
   const blobPreviewRef = useRef<string | null>(null);
 
   const revokeBlobPreview = () => {
@@ -185,8 +218,22 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   };
 
   useEffect(() => {
+    void isPasskeySupportedOnDevice().then((res) => {
+      setPasskeySupported(res.supported);
+      setIsAndroidNative(res.isAndroidNative);
+    });
     return () => revokeBlobPreview();
   }, []);
+
+  useEffect(() => {
+    if (twoStepChallenge) {
+      setTwoStepCode('');
+      setTwoStepUseBackup(false);
+      setTwoStepShowPass(false);
+      setLocalError(null);
+      setStatusNotice(null);
+    }
+  }, [twoStepChallenge]);
 
   // Live username availability check during Sign Up
   useEffect(() => {
@@ -324,6 +371,69 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       return;
     }
     await executeGoogleSignIn();
+  };
+
+  const executePasskeySignIn = async () => {
+    if (!onPasskeySignIn) return;
+    clearError();
+    setLocalError(null);
+    setStatusNotice(null);
+    setPasskeyLoading(true);
+    try {
+      const res = await onPasskeySignIn();
+      if (res && res.success === false && res.error) {
+        setLocalError(res.error);
+      }
+    } catch (err: any) {
+      setLocalError(err?.message || t('auth.passkeyFailed', 'Passkey sign-in could not be completed.'));
+    } finally {
+      setPasskeyLoading(false);
+    }
+  };
+
+  const handlePasskeyClick = async () => {
+    clearError();
+    setLocalError(null);
+    setStatusNotice(null);
+    if (!agreedTerms) {
+      setPendingPasskeyAfterTerms(true);
+      setShowTermsModal(true);
+      return;
+    }
+    await executePasskeySignIn();
+  };
+
+  const handleTwoStepSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onVerifyTwoStep) return;
+    clearError();
+    setLocalError(null);
+    setStatusNotice(null);
+    if (!twoStepCode.trim()) {
+      setLocalError(t('security.enterVerificationValue', 'Please enter your verification code.'));
+      return;
+    }
+    setTwoStepLoading(true);
+    try {
+      await onVerifyTwoStep(twoStepCode.trim(), twoStepUseBackup);
+    } catch (err: any) {
+      setLocalError(err?.message || t('security.twoStepFailed', 'Verification failed.'));
+    } finally {
+      setTwoStepLoading(false);
+    }
+  };
+
+  const handleContinueAsSavedHint = async () => {
+    if (!savedLoginHint) return;
+    clearError();
+    setLocalError(null);
+    setStatusNotice(null);
+    if (savedLoginHint.provider === 'google') {
+      await handleGoogleClick();
+    } else {
+      setLoginIdentifier(savedLoginHint.email || savedLoginHint.username || '');
+      setTimeout(() => passwordInputRef.current?.focus(), 50);
+    }
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -585,7 +695,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   }
 
   const activeError = localError || authError;
-  const isBusy = loading || googleLoading;
+  const isBusy = loading || googleLoading || passkeyLoading || twoStepLoading;
 
   const inputBaseClass =
     'w-full h-11 rounded-xl bg-neutral-950/75 border border-neutral-800 text-white placeholder:text-neutral-500 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500/70 focus:border-sky-500 transition-all';
@@ -660,40 +770,42 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           </div>
 
           {/* Segmented Log In / Sign Up Switcher */}
-          <div
-            role="tablist"
-            aria-label="Authentication mode"
-            className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-neutral-950/90 border border-neutral-800"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'login'}
-              onClick={() => switchMode('login')}
-              disabled={isBusy}
-              className={`min-h-[44px] rounded-xl text-sm font-bold transition-all cursor-pointer ${
-                mode === 'login'
-                  ? 'bg-neutral-800 text-white shadow-sm border border-neutral-700/80'
-                  : 'text-neutral-400 hover:text-neutral-200'
-              }`}
+          {!twoStepChallenge && (
+            <div
+              role="tablist"
+              aria-label="Authentication mode"
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-neutral-950/90 border border-neutral-800"
             >
-              Log In
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'signup'}
-              onClick={() => switchMode('signup')}
-              disabled={isBusy}
-              className={`min-h-[44px] rounded-xl text-sm font-bold transition-all cursor-pointer ${
-                mode === 'signup'
-                  ? 'bg-neutral-800 text-white shadow-sm border border-neutral-700/80'
-                  : 'text-neutral-400 hover:text-neutral-200'
-              }`}
-            >
-              Sign Up
-            </button>
-          </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'login'}
+                onClick={() => switchMode('login')}
+                disabled={isBusy}
+                className={`min-h-[44px] rounded-xl text-sm font-bold transition-all cursor-pointer ${
+                  mode === 'login'
+                    ? 'bg-neutral-800 text-white shadow-sm border border-neutral-700/80'
+                    : 'text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                {t('auth.logIn', 'Log In')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'signup'}
+                onClick={() => switchMode('signup')}
+                disabled={isBusy}
+                className={`min-h-[44px] rounded-xl text-sm font-bold transition-all cursor-pointer ${
+                  mode === 'signup'
+                    ? 'bg-neutral-800 text-white shadow-sm border border-neutral-700/80'
+                    : 'text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                {t('auth.signUp', 'Sign Up')}
+              </button>
+            </div>
+          )}
 
           {/* Feedback Banners */}
           {activeError && (
@@ -723,9 +835,180 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </div>
           )}
 
+          {/* ==================== 2-STEP VERIFICATION CHALLENGE ==================== */}
+          {twoStepChallenge && (
+            <form onSubmit={handleTwoStepSubmit} className="space-y-4">
+              <div className="p-3.5 rounded-2xl bg-sky-500/10 border border-sky-500/25 space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-sky-300">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>{t('security.twoStepTitle', '2-step verification')}</span>
+                </div>
+                <p className="text-xs text-neutral-300 leading-relaxed">
+                  {twoStepUseBackup
+                    ? t('security.enterBackupCodeDesc', 'Enter one of your single-use 8-character backup codes (example: ABCD-EFGH).')
+                    : twoStepChallenge.method === 'email'
+                      ? `${t('security.enterEmailCodeSentTo', 'Enter the 6-digit code sent to')} ${twoStepChallenge.emailHint || t('security.yourEmail', 'your email')}.`
+                      : twoStepChallenge.method === 'password'
+                        ? t('security.enterAccountPasswordSecondStep', 'Confirm your account password to finish signing in.')
+                        : t('security.enterTotpCodeDesc', 'Enter the 6-digit code from your authenticator app.')}
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+                  {twoStepUseBackup
+                    ? t('security.backupCodeLabel', 'Backup code')
+                    : twoStepChallenge.method === 'password'
+                      ? t('security.passwordLabel', 'Password')
+                      : t('security.verificationCodeLabel', '6-digit code')}
+                </label>
+
+                {!twoStepUseBackup && twoStepChallenge.method === 'password' ? (
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-neutral-500 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type={twoStepShowPass ? 'text' : 'password'}
+                      required
+                      value={twoStepCode}
+                      onChange={(e) => setTwoStepCode(e.target.value)}
+                      placeholder={t('security.enterPassword', 'Enter your password')}
+                      className={`${inputBaseClass} ps-10 pe-12`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setTwoStepShowPass((p) => !p)}
+                      className="absolute end-0 top-0 h-11 w-11 flex items-center justify-center text-neutral-400 hover:text-white cursor-pointer"
+                    >
+                      {twoStepShowPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                ) : (
+                  <input
+                    type="text"
+                    inputMode={twoStepUseBackup ? 'text' : 'numeric'}
+                    autoComplete="one-time-code"
+                    required
+                    value={twoStepCode}
+                    onChange={(e) =>
+                      setTwoStepCode(
+                        twoStepUseBackup ? e.target.value.toUpperCase() : e.target.value.replace(/\s+/g, '')
+                      )
+                    }
+                    placeholder={twoStepUseBackup ? 'ABCD-EFGH' : '123456'}
+                    className={`${inputBaseClass} px-4 text-center font-mono text-base tracking-[0.2em] font-bold`}
+                  />
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={twoStepLoading}
+                className="w-full h-12 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-sky-600/20 transition-all cursor-pointer flex items-center justify-center gap-2"
+              >
+                {twoStepLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>{t('action.verifyAndSignIn', 'Verify & Log In')}</span>
+              </button>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTwoStepUseBackup((p) => !p);
+                    setTwoStepCode('');
+                    setLocalError(null);
+                  }}
+                  className="font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                >
+                  {twoStepUseBackup
+                    ? t('security.useMethodInstead', 'Use verification method instead')
+                    : t('security.useBackupCode', 'Use a backup code')}
+                </button>
+
+                {!twoStepUseBackup && twoStepChallenge.method === 'email' && onResendTwoStepOtp && (
+                  <button
+                    type="button"
+                    disabled={twoStepResending}
+                    onClick={async () => {
+                      setLocalError(null);
+                      setStatusNotice(null);
+                      setTwoStepResending(true);
+                      try {
+                        await onResendTwoStepOtp();
+                        setStatusNotice(t('security.otpResent', 'A verification code was sent to your email.'));
+                      } catch (err: any) {
+                        setLocalError(err?.message || t('security.otpSendFailed', 'Could not resend code.'));
+                      } finally {
+                        setTwoStepResending(false);
+                      }
+                    }}
+                    className="font-semibold text-neutral-300 hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    {twoStepResending ? t('security.sending', 'Sending...') : t('security.resendCode', 'Resend code')}
+                  </button>
+                )}
+              </div>
+
+              {onCancelTwoStep && (
+                <button
+                  type="button"
+                  onClick={onCancelTwoStep}
+                  className="w-full min-h-[40px] rounded-xl text-xs font-semibold text-neutral-400 hover:text-white flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>{t('auth.backToLogin', 'Back to Log In')}</span>
+                </button>
+              )}
+            </form>
+          )}
+
           {/* ==================== LOGIN MODE ==================== */}
-          {mode === 'login' && !showForgotPassword && (
+          {!twoStepChallenge && mode === 'login' && !showForgotPassword && (
             <form onSubmit={handleLoginSubmit} className="space-y-4">
+              {savedLoginHint && (
+                <div className="p-3 rounded-2xl bg-neutral-950/90 border border-neutral-800 flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={handleContinueAsSavedHint}
+                    disabled={isBusy}
+                    className="flex-1 min-w-0 flex items-center gap-3 text-start cursor-pointer group"
+                  >
+                    {savedLoginHint.avatarUrl ? (
+                      <img
+                        src={resolveServerUrl(savedLoginHint.avatarUrl)}
+                        alt={savedLoginHint.displayName}
+                        className="w-10 h-10 rounded-xl object-cover border border-neutral-700 shrink-0"
+                      />
+                    ) : (
+                      <div
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center text-white text-xs font-bold shrink-0 ${getAvatarColor(
+                          savedLoginHint.userId
+                        )}`}
+                      >
+                        {getInitials(savedLoginHint.displayName)}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white group-hover:text-sky-400 transition-colors truncate">
+                        {t('auth.continueAs', 'Continue as')} {savedLoginHint.displayName}
+                      </div>
+                      <div className="text-[11px] text-neutral-400 truncate">
+                        {savedLoginHint.email || (savedLoginHint.username ? `@${savedLoginHint.username}` : '')}
+                      </div>
+                    </div>
+                  </button>
+                  {onDismissSavedLoginHint && (
+                    <button
+                      type="button"
+                      onClick={onDismissSavedLoginHint}
+                      aria-label={t('action.remove', 'Remove')}
+                      className="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-200 hover:bg-neutral-800 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
                   Email (Gmail) or Username
@@ -764,6 +1047,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                 <div className="relative">
                   <Lock className="w-4 h-4 text-neutral-500 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
+                    ref={passwordInputRef}
                     type={showLoginPassword ? 'text' : 'password'}
                     required
                     autoComplete="current-password"
@@ -834,7 +1118,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           )}
 
           {/* ==================== FORGOT PASSWORD VIEW ==================== */}
-          {mode === 'login' && showForgotPassword && (
+          {!twoStepChallenge && mode === 'login' && showForgotPassword && (
             <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
@@ -908,7 +1192,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           )}
 
           {/* ==================== SIGN UP MODE (FULL INLINE PROFILE + EMAIL + 6-DIGIT OTP + PASSWORD) ==================== */}
-          {mode === 'signup' && (
+          {!twoStepChallenge && mode === 'signup' && (
             <form onSubmit={handleSignupSubmit} className="space-y-5">
               {/* Profile Photo Upload */}
               <div className="flex flex-col sm:flex-row items-center gap-4 pb-4 border-b border-neutral-800/80">
@@ -928,7 +1212,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                 >
                   {avatarUrl ? (
                     <img
-                      src={avatarUrl}
+                      src={resolveServerUrl(avatarUrl)}
                       alt="Profile Photo"
                       className="w-full h-full object-cover"
                       onError={() => setAvatarUrl('')}
@@ -1296,8 +1580,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </form>
           )}
 
-          {/* ==================== SEPARATE GOOGLE AUTH BELOW ==================== */}
-          {!showForgotPassword && (
+          {/* ==================== SEPARATE GOOGLE AUTH & PASSKEY BELOW ==================== */}
+          {!twoStepChallenge && !showForgotPassword && (
             <div className="space-y-3.5 pt-1">
               <div className="flex items-center gap-3">
                 <div className="h-px flex-1 bg-neutral-800" />
@@ -1342,6 +1626,32 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                 )}
               </button>
 
+              {mode === 'login' && onPasskeySignIn && passkeySupported && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handlePasskeyClick}
+                    disabled={isBusy}
+                    className="w-full h-12 flex items-center justify-center gap-2.5 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-white font-bold px-4 rounded-xl disabled:opacity-50 transition-all cursor-pointer active:scale-[0.99]"
+                  >
+                    {passkeyLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Fingerprint className="w-4 h-4 text-sky-400 shrink-0" />
+                    )}
+                    <span className="text-sm font-bold">
+                      {t('auth.signInWithPasskey', 'Sign in with a passkey')}
+                    </span>
+                  </button>
+                  {isAndroidNative && (
+                    <p className="text-center text-[11px] text-neutral-500 flex items-center justify-center gap-1">
+                      <Smartphone className="w-3 h-3 shrink-0" />
+                      <span>{t('security.passkeyAndroidNote', 'Passkeys need Google Play services on Android.')}</span>
+                    </p>
+                  )}
+                </>
+              )}
+
               <p className="text-center text-[11px] text-neutral-500">
                 {mode === 'login'
                   ? 'Signed up with Gmail & password? You can also log in via Google with the same Gmail.'
@@ -1358,6 +1668,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         onClose={() => {
           setShowTermsModal(false);
           setPendingGoogleAfterTerms(false);
+          setPendingPasskeyAfterTerms(false);
         }}
         onAgree={() => {
           setAgreedTerms(true);
@@ -1365,6 +1676,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           if (pendingGoogleAfterTerms) {
             setPendingGoogleAfterTerms(false);
             void executeGoogleSignIn();
+          } else if (pendingPasskeyAfterTerms) {
+            setPendingPasskeyAfterTerms(false);
+            void executePasskeySignIn();
           }
         }}
         onOpenLegalDoc={(tab) => setLegalDocModal({ isOpen: true, tab })}
@@ -1381,6 +1695,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           if (pendingGoogleAfterTerms) {
             setPendingGoogleAfterTerms(false);
             void executeGoogleSignIn();
+          } else if (pendingPasskeyAfterTerms) {
+            setPendingPasskeyAfterTerms(false);
+            void executePasskeySignIn();
           }
         }}
       />

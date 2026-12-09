@@ -1,6 +1,7 @@
 import React from 'react';
 import { X, Download, ZoomIn } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface ImageViewerModalProps {
   imageUrl: string | null;
@@ -15,10 +16,12 @@ export const ImageViewerModal: React.FC<ImageViewerModalProps> = ({
 }) => {
   if (!imageUrl) return null;
 
+  const resolvedImageUrl = resolveServerUrl(imageUrl);
+
   const handleDownload = () => {
     try {
       const a = document.createElement('a');
-      a.href = imageUrl;
+      a.href = resolvedImageUrl;
       a.download = `LiveConnect-Photo-${Date.now()}.jpg`;
       document.body.appendChild(a);
       a.click();
@@ -67,7 +70,7 @@ export const ImageViewerModal: React.FC<ImageViewerModalProps> = ({
           className="max-w-4xl max-h-[85vh] flex flex-col items-center justify-center"
         >
           <img
-            src={imageUrl}
+            src={resolvedImageUrl}
             alt={caption || 'Photo'}
             className="max-w-full max-h-[75vh] object-contain rounded-2xl shadow-2xl"
           />

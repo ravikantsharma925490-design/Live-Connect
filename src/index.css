@@ -322,4 +322,119 @@
   }
 }
 
+/* Chat Theme CSS-only Background Animations (transform & opacity only) */
+@keyframes lcThemeFloatUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 106%, 0);
+  }
+  12% {
+    opacity: var(--lc-p-opacity, 0.36);
+  }
+  84% {
+    opacity: var(--lc-p-opacity, 0.36);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -14%, 0);
+  }
+}
+
+@keyframes lcThemeSnowFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10%, 0);
+  }
+  10% {
+    opacity: var(--lc-p-opacity, 0.78);
+  }
+  88% {
+    opacity: var(--lc-p-opacity, 0.78);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 106%, 0);
+  }
+}
+
+@keyframes lcThemeSway {
+  0%,
+  100% {
+    transform: translate3d(calc(var(--lc-p-drift, 10px) * -1), 0, 0);
+  }
+  50% {
+    transform: translate3d(var(--lc-p-drift, 10px), 0, 0);
+  }
+}
+
+@keyframes lcThemeTwinkle {
+  0%,
+  100% {
+    opacity: 0.14;
+    transform: scale(0.75);
+  }
+  50% {
+    opacity: var(--lc-p-opacity, 0.92);
+    transform: scale(1.18);
+  }
+}
+
+@keyframes lcThemeRainFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(18px, -16%, 0);
+  }
+  10% {
+    opacity: var(--lc-p-opacity, 0.36);
+  }
+  88% {
+    opacity: var(--lc-p-opacity, 0.36);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-26px, 110%, 0);
+  }
+}
+
+.lc-theme-anim-layer {
+  will-change: transform, opacity;
+}
+
+.lc-theme-float-lane {
+  animation: lcThemeFloatUp var(--lc-dur, 12s) linear var(--lc-delay, 0s) infinite;
+}
+
+.lc-theme-snow-lane {
+  animation: lcThemeSnowFall var(--lc-dur, 10s) linear var(--lc-delay, 0s) infinite;
+}
+
+.lc-theme-sway-item {
+  animation: lcThemeSway var(--lc-sway-dur, 4.2s) ease-in-out var(--lc-delay, 0s) infinite;
+}
+
+.lc-theme-twinkle-star {
+  animation: lcThemeTwinkle var(--lc-dur, 3.2s) ease-in-out var(--lc-delay, 0s) infinite;
+}
+
+.lc-theme-rain-lane {
+  animation: lcThemeRainFall var(--lc-dur, 1.05s) linear var(--lc-delay, 0s) infinite;
+}
+
+.lc-theme-anim-paused .lc-theme-float-lane,
+.lc-theme-anim-paused .lc-theme-snow-lane,
+.lc-theme-anim-paused .lc-theme-sway-item,
+.lc-theme-anim-paused .lc-theme-twinkle-star,
+.lc-theme-anim-paused .lc-theme-rain-lane {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lc-theme-float-lane,
+  .lc-theme-snow-lane,
+  .lc-theme-sway-item,
+  .lc-theme-twinkle-star,
+  .lc-theme-rain-lane {
+    animation: none !important;
+  }
+}
 

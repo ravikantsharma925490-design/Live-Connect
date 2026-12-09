@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface UserAvatarProps {
   src?: string | null;
@@ -31,7 +32,8 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   showStatus = false,
   size,
 }) => {
-  const [loadedSrc, setLoadedSrc] = useState<string | null>(src || null);
+  const resolvedSrc = resolveServerUrl(src);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(resolvedSrc || null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
@@ -40,20 +42,20 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   const bgColor = getAvatarColor(id || displayName);
 
   useEffect(() => {
-    if (!src) {
+    if (!resolvedSrc) {
       setLoadedSrc(null);
       setFailedSrc(null);
       return;
     }
     setFailedSrc(null);
     if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
-      setLoadedSrc(src);
+      setLoadedSrc(resolvedSrc);
     }
-  }, [src]);
+  }, [resolvedSrc]);
 
   const sizeClass = size ? SIZE_CLASSES[size] : '';
-  const isCurrentLoaded = Boolean(src && loadedSrc === src && failedSrc !== src);
-  const hasPreviousLoaded = Boolean(loadedSrc && loadedSrc !== src && failedSrc !== loadedSrc);
+  const isCurrentLoaded = Boolean(resolvedSrc && loadedSrc === resolvedSrc && failedSrc !== resolvedSrc);
+  const hasPreviousLoaded = Boolean(loadedSrc && loadedSrc !== resolvedSrc && failedSrc !== loadedSrc);
 
   return (
     <div className={cn('relative shrink-0 select-none rounded-full overflow-hidden', sizeClass, className)}>
@@ -68,7 +70,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       </div>
 
       {/* Keep previous image visible while new src loads to prevent flash/flicker */}
-      {src && hasPreviousLoaded && loadedSrc && (
+      {resolvedSrc && hasPreviousLoaded && loadedSrc && (
         <img
           src={loadedSrc}
           alt={displayName}
@@ -80,15 +82,15 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       )}
 
       {/* Active Image Layer - Smooth fade-in once loaded, zero layout jumping */}
-      {src && failedSrc !== src && (
+      {resolvedSrc && failedSrc !== resolvedSrc && (
         <img
           ref={imgRef}
-          src={src}
+          src={resolvedSrc}
           alt={displayName}
-          onLoad={() => setLoadedSrc(src)}
+          onLoad={() => setLoadedSrc(resolvedSrc)}
           onError={() => {
-            setFailedSrc(src);
-            if (loadedSrc === src) setLoadedSrc(null);
+            setFailedSrc(resolvedSrc);
+            if (loadedSrc === resolvedSrc) setLoadedSrc(null);
           }}
           className={cn(
             'absolute inset-0 w-full h-full object-cover rounded-[inherit] transition-opacity duration-150',

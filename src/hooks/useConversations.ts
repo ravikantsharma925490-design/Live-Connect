@@ -784,6 +784,7 @@ export function useConversations(
       const handleLocalConvTheme = (e: any) => {
         const detail = e?.detail;
         if (!detail?.conversationId || typeof detail?.themeId !== 'string') return;
+        if (detail?.userId && detail.userId !== currentUserId) return;
         updateConversationsState((prev) =>
           prev.map((c) =>
             c.id === detail.conversationId ? { ...c, theme_id: detail.themeId } : c
@@ -868,7 +869,12 @@ export function useConversations(
                 : c
             )
           );
-        } else if (data.type === 'theme_updated' && data.conversationId && typeof data.themeId === 'string') {
+        } else if (
+          data.type === 'theme_updated' &&
+          data.conversationId &&
+          typeof data.themeId === 'string' &&
+          (!data.userId || data.userId === currentUserId)
+        ) {
           updateConversationsState((prev) =>
             prev.map((c) =>
               c.id === data.conversationId ? { ...c, theme_id: data.themeId } : c
@@ -1730,6 +1736,17 @@ export function useConversations(
       );
 
       try {
+        const authHeaders = await getAuthHeaders();
+        const res = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/theme`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            themeId,
+            otherUserId: targetConv?.other_member?.id,
+          }),
+        });
+        if (!res.ok) throw new Error('Failed to update theme');
+
         if (isFirebaseSessionActive(currentUserId)) {
           const resolvedSender: Profile = senderProfile ||
             currentUserProfile || {
@@ -1748,24 +1765,14 @@ export function useConversations(
             senderProfile: resolvedSender,
             receiverProfile: targetConv?.other_member,
             themeId,
-          });
-          return true;
+          }).catch(() => {});
         }
-        const authHeaders = await getAuthHeaders();
-        const res = await fetch('/api/conversations/theme', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({
-            conversationId,
-            themeId,
-            otherUserId: targetConv?.other_member?.id,
-          }),
-        });
-        if (!res.ok) throw new Error('Failed to update theme');
+
         msgBusRef.current?.postMessage({
           type: 'theme_updated',
           conversationId,
           themeId,
+          userId: currentUserId,
         });
         return true;
       } catch (err: any) {

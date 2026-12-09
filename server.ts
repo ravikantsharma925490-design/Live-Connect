@@ -19,6 +19,8 @@ import {
   isAccountHiddenStatus,
   createSessionForUser,
   revokeAllSessionsForUser,
+  revokeOtherSessionsForUser,
+  updateSessionLastActive,
   getUserBySessionToken,
   deleteSessionToken,
   findPermanentBanByIdentifier,
@@ -41,7 +43,20 @@ import {
   DbUserRow,
   DbProfileRow,
 } from './server/db';
+import {
+  logSecurityEnvWarnings,
+  getFromAddress,
+  parseDeviceInfoFromRequest,
+  signTwoStepChallengeToken,
+  buildAssetLinksPayload,
+  recordSecurityAlert,
+  hasUserSeenDeviceBefore,
+  getUnusedBackupCodesCount,
+  TwoStepMethod,
+} from './server/securityService';
+import { createSecurityRouter } from './server/securityRoutes';
 import { isValidBubbleId } from './src/lib/chatBubbles';
+import { CHAT_THEME_IDS, isValidChatThemeId } from './src/lib/chatThemes';
 import {
   AccountStatus,
   buildModerationTemplate,
@@ -83,15 +98,22 @@ function readEnvSetting(key: string): string {
     const fromExt = (process.env[key] || '').trim();
     if (fromExt) return fromExt;
   }
-  try {
-    const envPath = path.join(process.cwd(), '.env');
-    if (fs.existsSync(envPath)) {
-      const parsed = dotenv.parse(fs.readFileSync(envPath, 'utf-8'));
-      const fromFile = (parsed[key] || '').trim();
-      if (fromFile) return fromFile;
+  const envCandidates = [
+    path.join(process.cwd(), '.env'),
+    ...(typeof __dirname !== 'undefined'
+      ? [path.resolve(__dirname, '.env'), path.resolve(__dirname, '..', '.env')]
+      : []),
+  ];
+  for (const envPath of envCandidates) {
+    try {
+      if (fs.existsSync(envPath)) {
+        const parsed = dotenv.parse(fs.readFileSync(envPath, 'utf-8'));
+        const fromFile = (parsed[key] || '').trim();
+        if (fromFile) return fromFile;
+      }
+    } catch {
+      // Ignore .env read errors
     }
-  } catch {
-    // Ignore .env read errors
   }
   const fromProc = (process.env[key] || '').trim();
   if (fromProc) return fromProc;
@@ -146,7 +168,8 @@ async function sendBanNotificationEmail(toEmail: string, username: string, displ
     return false;
   }
 
-  const { from } = getSmtpConfig();
+  const fromAddr = getFromAddress('LiveConnect Security', readEnvSetting);
+  if (!fromAddr) return false;
   const transporter = createStandardTransporter();
   const htmlContent = `
 <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px 24px; background-color: #0a0a0a; border-radius: 16px; color: #ffffff; border: 1px solid #262626;">
@@ -174,7 +197,7 @@ async function sendBanNotificationEmail(toEmail: string, username: string, displ
 
   try {
     await transporter.sendMail({
-      from: `"LiveConnect Security" <${from}>`,
+      from: fromAddr,
       to: toEmail,
       subject: `Account Banned Notice: LiveConnect (@${username})`,
       html: htmlContent,
@@ -316,7 +339,7 @@ async function sendOtpEmailWithStatus(
     return { ok: false, errorMessage: 'SMTP not configured' };
   }
 
-  const { from } = getSmtpConfig();
+  const fromAddr = getFromAddress('LiveConnect Auth', readEnvSetting);
   const transporter = createStandardTransporter();
   const formattedCode = String(otpCode).trim();
 
@@ -340,7 +363,7 @@ async function sendOtpEmailWithStatus(
 
   try {
     await transporter.sendMail({
-      from: `"LiveConnect Auth" <${from}>`,
+      from: fromAddr,
       to: toEmail,
       subject: `${formattedCode} - Your LiveConnect Verification Code`,
       html: htmlContent,
@@ -366,7 +389,7 @@ async function sendOtpEmail(toEmail: string, otpCode: string) {
 
 function isSmtpConfigured(): boolean {
   const { host, port, user, pass, from } = getSmtpConfig();
-  return Boolean(host && Number.isFinite(port) && port > 0 && user && pass && from);
+  return Boolean(host && Number.isFinite(port) && port > 0 && user && pass && (from || user));
 }
 
 let cachedOtpHmacSecret: string | null = null;
@@ -530,6 +553,69 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
+const STATIC_ALLOWED_API_ORIGINS = new Set<string>([
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+]);
+
+function getConfiguredServerOrigins(): Set<string> {
+  const origins = new Set<string>();
+  for (const key of ['APP_URL', 'RENDER_EXTERNAL_URL', 'VITE_API_BASE_URL']) {
+    const raw = readEnvSetting(key);
+    if (!raw) continue;
+    try {
+      origins.add(new URL(raw).origin);
+    } catch {
+      // Ignore malformed env URL
+    }
+  }
+  return origins;
+}
+
+function isAllowedApiOrigin(origin: string, req: express.Request): boolean {
+  if (!origin) return false;
+  if (STATIC_ALLOWED_API_ORIGINS.has(origin)) return true;
+  if (getConfiguredServerOrigins().has(origin)) return true;
+
+  const rawHostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  if (rawHostHeader) {
+    if (origin === `https://${rawHostHeader}` || origin === `http://${rawHostHeader}`) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+app.use('/api', (req, res, next) => {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const originAllowed = origin ? isAllowedApiOrigin(origin, req) : false;
+
+  if (originAllowed) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, x-device-id, x-session-token, x-device-name, x-device-platform, x-admin-session, X-Requested-With, Accept, Origin'
+    );
+    res.setHeader('Access-Control-Max-Age', '86400');
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (origin && !originAllowed) {
+      return res.status(403).end();
+    }
+    return res.sendStatus(204);
+  }
+
+  return next();
+});
+
 // Media cache + disk storage
 interface MediaFileRecord {
   id: string;
@@ -638,6 +724,7 @@ function getFirebaseWebApiKey(): string | null {
 const verifiedFirebaseTokenCache = new Map<string, { claims: FirebaseJwtClaims; expiresAt: number }>();
 let googleCertsCache: { certs: Record<string, string>; expiresAt: number } | null = null;
 const lastActiveTouchMap = new Map<string, number>();
+const sessionLastActiveTouchMap = new Map<string, number>();
 
 async function getGoogleFirebaseCerts(): Promise<Record<string, string> | null> {
   if (googleCertsCache && googleCertsCache.expiresAt > Date.now()) {
@@ -904,6 +991,9 @@ const APPEAL_ALLOWED_API_PATHS = new Set([
   '/account/reactivate',
   '/account/acknowledge-restored',
   '/auth/session',
+  '/auth/firebase-session',
+  '/auth/two-step/verify',
+  '/auth/two-step/resend-otp',
   '/auth/logout',
   '/auth/check-ban-status',
   '/auth/login',
@@ -916,18 +1006,25 @@ const APPEAL_ALLOWED_API_PATHS = new Set([
   '/auth/truecaller/status',
   '/auth/truecaller/verify-otp',
   '/auth/truecaller/verify-number',
+  '/passkeys/login/options',
+  '/passkeys/login/verify',
   '/health',
 ]);
 
 const MAINTENANCE_BYPASS_PATHS = new Set([
   '/app/config',
   '/auth/session',
+  '/auth/firebase-session',
+  '/auth/two-step/verify',
+  '/auth/two-step/resend-otp',
   '/auth/logout',
   '/auth/check-ban-status',
+  '/passkeys/login/options',
+  '/passkeys/login/verify',
   '/health',
 ]);
 
-// Global API middleware: verifies live account status, force-logout, last_active_at, and maintenance mode
+// Global API middleware: verifies live account status, force-logout, session validity, last_active_at, and maintenance mode
 app.use('/api', async (req, res, next) => {
   try {
     const reqPath = req.path || '/';
@@ -945,6 +1042,9 @@ app.use('/api', async (req, res, next) => {
     const isMaintenanceBypass = MAINTENANCE_BYPASS_PATHS.has(reqPath) || isMediaServe;
 
     const token = extractBearerToken(req);
+    const headerSessionToken =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+
     if (!token) {
       if (maintenanceOn && !isMaintenanceBypass) {
         return res.status(503).json({
@@ -959,6 +1059,7 @@ app.use('/api', async (req, res, next) => {
 
     const sessionInfo = getUserBySessionToken(token);
     const fbClaims = sessionInfo ? null : await verifyFirebaseClaims(token);
+    const headerSessionInfo = !sessionInfo && headerSessionToken ? getUserBySessionToken(headerSessionToken) : null;
     const uid = sessionInfo?.userRow?.id || fbClaims?.uid;
     if (!uid) {
       if (maintenanceOn && !isMaintenanceBypass) {
@@ -970,6 +1071,21 @@ app.use('/api', async (req, res, next) => {
         });
       }
       return next();
+    }
+
+    // Enforce revoked tracked SQLite session (remote device logout or password change) for Firebase clients too
+    if (
+      fbClaims &&
+      headerSessionToken &&
+      (!headerSessionInfo || headerSessionInfo.userRow.id !== uid) &&
+      reqPath !== '/auth/logout' &&
+      reqPath !== '/auth/firebase-session' &&
+      reqPath !== '/health'
+    ) {
+      return res.status(401).json({
+        error: 'Your session has ended. Please sign in again.',
+        code: 'FORCE_LOGOUT',
+      });
     }
 
     let liveRow = await resolveLiveUserRow(uid, syncProfileCacheAfterModeration);
@@ -1003,7 +1119,7 @@ app.use('/api', async (req, res, next) => {
       }
     }
 
-    // Track last_active_at (throttled every 30s per user)
+    // Track user last_active_at (throttled every 30s per user)
     const nowMs = Date.now();
     const lastTouch = lastActiveTouchMap.get(uid) || 0;
     if (nowMs - lastTouch > 30_000) {
@@ -1014,11 +1130,24 @@ app.use('/api', async (req, res, next) => {
       } catch {}
     }
 
+    // Track active session last_active_at (throttled every 5 minutes per session)
+    const activeSessionToken =
+      sessionInfo?.session?.access_token ||
+      (headerSessionInfo?.userRow?.id === uid ? headerSessionInfo.session.access_token : null);
+    if (activeSessionToken) {
+      const sessLastTouch = sessionLastActiveTouchMap.get(activeSessionToken) || 0;
+      if (nowMs - sessLastTouch > 5 * 60_000) {
+        sessionLastActiveTouchMap.set(activeSessionToken, nowMs);
+        updateSessionLastActive(activeSessionToken, new Date(nowMs).toISOString());
+      }
+    }
+
     const tokenScope = sessionInfo?.session?.token_scope || 'full';
     (req as any).authUserId = uid;
     (req as any).authUserRow = liveRow;
     (req as any).tokenScope = tokenScope;
     (req as any).fbClaims = fbClaims || null;
+    (req as any).currentSessionToken = activeSessionToken || null;
 
     // Enforce Maintenance Mode (admins can still enter)
     const effectiveAdminRole = resolveEffectiveAdminRole(liveRow);
@@ -1400,20 +1529,7 @@ const VALID_CONV_MUTE_DURATIONS = new Set(['1h', '8h', '1w', 'always', 'off']);
 const MAX_PINNED_CONVERSATIONS = 3;
 const OFFICIAL_CHAT_ID = '__liveconnect_official__';
 const VALID_DISAPPEARING_SECONDS = new Set([0, 86400, 604800, 7776000]);
-const VALID_CHAT_THEMES = new Set([
-  'default',
-  'ocean_blue',
-  'rose_pink',
-  'forest_green',
-  'sunset_orange',
-  'royal_purple',
-  'grad_sunset',
-  'grad_aurora',
-  'grad_cotton_candy',
-  'grad_midnight',
-  'pat_doodles',
-  'pat_stars_night',
-]);
+const VALID_CHAT_THEMES = new Set<string>(CHAT_THEME_IDS);
 
 function formatDisappearingLabel(seconds: number): string {
   if (seconds === 86400) return '24 hours';
@@ -1698,7 +1814,7 @@ function ensureConversationMemberForAction(
   convId: string,
   authUserId: string,
   otherUserId?: string
-): { conversation_id: string; user_id: string; is_pinned?: number; pinned_at?: string | null; muted_until?: string | null; is_muted_always?: number; cleared_at?: string | null } | null {
+): { conversation_id: string; user_id: string; is_pinned?: number; pinned_at?: string | null; muted_until?: string | null; is_muted_always?: number; cleared_at?: string | null; theme_id?: string | null } | null {
   if (!convId || !authUserId || convId === OFFICIAL_CHAT_ID) return null;
   let memberRow = db
     .prepare('SELECT * FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
@@ -1894,8 +2010,8 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
       };
   }
 
-  const rawThemeId = String(convRow.theme_id || 'default');
-  const safeThemeId = VALID_CHAT_THEMES.has(rawThemeId) ? rawThemeId : 'default';
+  const rawThemeId = reqMember?.theme_id ? String(reqMember.theme_id).trim() : '';
+  const safeThemeId = rawThemeId && isValidChatThemeId(rawThemeId) ? rawThemeId : 'default';
 
   return {
     id: convRow.id,
@@ -2307,14 +2423,8 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
     const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
     const nowIso = new Date(now).toISOString();
 
-    db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
-    db.prepare(
-      'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
-    ).run(generateUUID(), cleanEmail, codeHash, 'signup', expiresAt, nowIso);
-
     const mailRes = await sendOtpEmailWithStatus(cleanEmail, code);
     if (!mailRes.ok) {
-      db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
       if (mailRes.quotaExceeded || isDailySmtpOtpExhausted()) {
         const updatedUsage = getDailySmtpOtpUsage();
         return res.json({
@@ -2330,6 +2440,11 @@ app.post('/api/auth/signup/send-otp', async (req, res) => {
         error: 'Failed to send verification OTP email. Please check SMTP credentials or try again.',
       });
     }
+
+    db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
+    db.prepare(
+      'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+    ).run(generateUUID(), cleanEmail, codeHash, 'signup', expiresAt, nowIso);
 
     recentEmailSends.push(now);
     otpEmailSendMap.set(cleanEmail, { lastSentAt: now, timestamps: recentEmailSends });
@@ -2733,6 +2848,279 @@ app.post('/api/auth/signup/confirm-email-link', async (req, res) => {
   }
 });
 
+// Security OTP helpers & shared login session issuer (supports 2-step verification + device tracking)
+async function sendOtpCodeForPurpose(
+  email: string,
+  purpose: string,
+  title: string,
+  subtitle: string
+): Promise<{
+  ok: boolean;
+  unavailableReason?: 'smtp_unconfigured' | 'quota_exceeded' | 'cooldown' | 'send_failed';
+  retryAfterSeconds?: number;
+  alreadyActive?: boolean;
+  remainingSeconds?: number;
+}> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return { ok: false, unavailableReason: 'send_failed' };
+  }
+  const now = Date.now();
+  const existingOtp = db
+    .prepare(
+      'SELECT id, expires_at FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ? AND verified = 0 AND attempts < 5 ORDER BY created_at DESC LIMIT 1'
+    )
+    .get(cleanEmail, purpose) as { id: string; expires_at: string } | undefined;
+
+  if (existingOtp) {
+    const expiresMs = new Date(existingOtp.expires_at).getTime();
+    if (Number.isFinite(expiresMs) && expiresMs > now) {
+      return {
+        ok: true,
+        alreadyActive: true,
+        remainingSeconds: Math.max(1, Math.ceil((expiresMs - now) / 1000)),
+      };
+    }
+  }
+
+  if (!isSmtpConfigured()) {
+    return { ok: false, unavailableReason: 'smtp_unconfigured' };
+  }
+  if (isDailySmtpOtpExhausted()) {
+    return { ok: false, unavailableReason: 'quota_exceeded' };
+  }
+
+  const rateKey = `${purpose}:${cleanEmail}`;
+  const emailRecord = otpEmailSendMap.get(rateKey) || { lastSentAt: 0, timestamps: [] };
+  const elapsedSec = Math.floor((now - emailRecord.lastSentAt) / 1000);
+  if (emailRecord.lastSentAt && elapsedSec < 60) {
+    return {
+      ok: false,
+      unavailableReason: 'cooldown',
+      retryAfterSeconds: 60 - elapsedSec,
+    };
+  }
+
+  const fromAddr = getFromAddress('LiveConnect Auth', readEnvSetting);
+  if (!fromAddr) {
+    return { ok: false, unavailableReason: 'smtp_unconfigured' };
+  }
+
+  const code = crypto.randomInt(100000, 1000000).toString();
+  const codeHash = hashOtpCode(cleanEmail, code);
+  const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
+  const nowIso = new Date(now).toISOString();
+
+  const html = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; background-color: #09090b; margin: 0; padding: 24px;">
+  <div style="max-width: 460px; margin: 0 auto; background: #18181b; border-radius: 16px; padding: 32px 24px; border: 1px solid #27272a; text-align: center;">
+    <h2 style="color: #38bdf8; margin-top: 0; margin-bottom: 8px; font-size: 24px; font-weight: 800;">LiveConnect</h2>
+    <h3 style="color: #ffffff; margin: 0 0 10px 0; font-size: 17px;">${title}</h3>
+    <p style="color: #a1a1aa; font-size: 14px; line-height: 1.5; margin: 0 0 24px 0;">${subtitle}</p>
+    <div style="background-color: #09090b; border: 1.5px solid #0284c7; border-radius: 12px; padding: 18px 20px; margin-bottom: 24px;">
+      <span style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 34px; font-weight: 800; letter-spacing: 10px; color: #f4f4f5; display: block;">
+        ${code}
+      </span>
+    </div>
+    <p style="color: #71717a; font-size: 12px; line-height: 1.5; margin: 0;">This code expires in <strong style="color: #d4d4d8;">10 minutes</strong> and can only be used once.</p>
+  </div>
+</body>
+</html>`;
+
+  try {
+    const transporter = createStandardTransporter();
+    await transporter.sendMail({
+      from: fromAddr,
+      to: cleanEmail,
+      subject: `${code} - LiveConnect ${title}`,
+      html,
+    });
+    incrementDailySmtpOtpUsage();
+  } catch (err: any) {
+    const quotaExceeded = isSmtpQuotaOrLimitError(err);
+    if (quotaExceeded) markDailySmtpOtpExhausted();
+    return {
+      ok: false,
+      unavailableReason: quotaExceeded ? 'quota_exceeded' : 'send_failed',
+    };
+  }
+
+  db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, purpose);
+  db.prepare(
+    'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+  ).run(generateUUID(), cleanEmail, codeHash, purpose, expiresAt, nowIso);
+
+  const recent = emailRecord.timestamps.filter((t) => now - t < 60 * 60 * 1000);
+  recent.push(now);
+  otpEmailSendMap.set(rateKey, { lastSentAt: now, timestamps: recent });
+
+  return { ok: true, alreadyActive: false, remainingSeconds: 600 };
+}
+
+function verifyOtpCodeForPurpose(
+  email: string,
+  purpose: string,
+  code: string
+): { ok: boolean; error?: string; status?: number } {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanCode = String(code || '').trim();
+  if (!cleanEmail || !/^\d{6}$/.test(cleanCode)) {
+    return { ok: false, status: 400, error: 'Please enter a valid 6-digit verification code.' };
+  }
+  const row = db
+    .prepare('SELECT * FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ? ORDER BY created_at DESC LIMIT 1')
+    .get(cleanEmail, purpose) as any;
+
+  if (!row) {
+    return { ok: false, status: 400, error: 'No verification code found. Please request a new code.' };
+  }
+  if (row.verified) {
+    return { ok: false, status: 400, error: 'This code was already used. Please request a new one.' };
+  }
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    return { ok: false, status: 400, error: 'This verification code has expired. Please request a new one.' };
+  }
+  const attempts = Number(row.attempts || 0);
+  if (attempts >= 5) {
+    return { ok: false, status: 429, error: 'Too many incorrect attempts. Please request a new code.' };
+  }
+  const expectedHash = hashOtpCode(cleanEmail, cleanCode);
+  if (!timingSafeEqualStr(String(row.otp_code), expectedHash)) {
+    const nextAttempts = attempts + 1;
+    db.prepare('UPDATE user_otps SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
+    const remaining = Math.max(0, 5 - nextAttempts);
+    return {
+      ok: false,
+      status: 400,
+      error:
+        remaining > 0
+          ? `Incorrect code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+          : 'Too many incorrect attempts. Please request a new code.',
+    };
+  }
+  db.prepare('UPDATE user_otps SET verified = 1 WHERE id = ?').run(row.id);
+  return { ok: true };
+}
+
+function maskChallengeEmailHint(email?: string | null): string | null {
+  const clean = String(email || '').trim();
+  const at = clean.indexOf('@');
+  if (at <= 0) return clean || null;
+  const local = clean.slice(0, at);
+  const dom = clean.slice(at);
+  return `${local.slice(0, 2)}${'*'.repeat(Math.min(6, Math.max(1, local.length - 2)))}${dom}`;
+}
+
+async function issueLoginSessionPayload(
+  req: express.Request,
+  userRowInput: DbUserRow,
+  options?: { skipTwoStep?: boolean; isNewSignup?: boolean; extraFields?: Record<string, any> }
+): Promise<{ status: number; body: any }> {
+  let userRow = userRowInput;
+  if (userRow.status === 'deactivated') {
+    db.prepare("UPDATE users SET status = 'active', updated_at = ? WHERE id = ?").run(
+      new Date().toISOString(),
+      userRow.id
+    );
+    userRow = findUserById(userRow.id) || userRow;
+  }
+
+  if (!options?.skipTwoStep) {
+    const secRow = db
+      .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userRow.id) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
+
+    if (secRow?.two_step_enabled) {
+      const method = (secRow.two_step_method || 'email') as TwoStepMethod;
+      const challengeToken = signTwoStepChallengeToken(
+        userRow.id,
+        method,
+        10 * 60 * 1000,
+        readEnvSetting
+      );
+      let otpSent = false;
+      let otpUnavailableReason: string | null = null;
+      if (method === 'email' && userRow.email) {
+        const otpRes = await sendOtpCodeForPurpose(
+          userRow.email,
+          'two_step',
+          '2-Step Verification Code',
+          'Enter this 6-digit verification code to complete signing in to LiveConnect.'
+        );
+        otpSent = otpRes.ok;
+        if (!otpRes.ok) {
+          otpUnavailableReason = 'Email codes are unavailable right now. Use a backup code to sign in.';
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          success: false,
+          two_step_required: true,
+          method,
+          challengeToken,
+          emailHint: maskChallengeEmailHint(userRow.email),
+          unusedBackupCodesCount: getUnusedBackupCodesCount(userRow.id),
+          otpSent,
+          otpUnavailableReason,
+        },
+      };
+    }
+  }
+
+  const deviceId = getRequestDeviceId(req);
+  const deviceInfo = parseDeviceInfoFromRequest(req);
+  const { isNewDevice } = hasUserSeenDeviceBefore(userRow.id, deviceId, userRow.last_device_id);
+
+  const session = createSessionForUser(userRow.id, 30, 'full', deviceId, {
+    deviceName: deviceInfo.deviceName,
+    platform: deviceInfo.platform,
+    userAgent: deviceInfo.userAgent,
+    ip: deviceInfo.ip,
+    city: deviceInfo.city,
+  });
+
+  if (!options?.isNewSignup && isNewDevice) {
+    recordSecurityAlert({
+      userId: userRow.id,
+      userEmail: userRow.email,
+      type: 'new_device_login',
+      title: 'New device login',
+      detail: `Your account was signed into from ${deviceInfo.deviceName} (${deviceId?.slice(0, 12) || 'device'}).`,
+      deviceLabel: deviceInfo.deviceName,
+      city: deviceInfo.city,
+      readEnv: readEnvSetting,
+    });
+  }
+
+  const profile = getProfileById(userRow.id);
+  if (profile) {
+    upsertProfile({
+      id: userRow.id,
+      username: profile.username,
+      display_name: profile.display_name,
+      is_online: true,
+    });
+    serverProfilesStore.set(userRow.id, { ...profile, is_online: true, status: userRow.status });
+  }
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      session,
+      user: formatAuthUser(userRow),
+      profile: profile ? { ...profile, is_online: true, status: userRow.status } : null,
+      needsOnboarding: !profile,
+      restoredNoticePending: Boolean(userRow.restored_notice_pending),
+      ...(options?.extraFields || {}),
+    },
+  };
+}
+
 // 5. Email or Username / Password Login (Verifies via Firebase Auth REST + SQLite fallback)
 app.post('/api/auth/login-with-username', async (req, res) => {
   try {
@@ -2787,7 +3175,6 @@ app.post('/api/auth/login-with-username', async (req, res) => {
         );
         if (fbRes.ok) {
           verifiedViaFirebase = true;
-          // Sync SQLite password hash in case user reset password via Firebase Reset Link
           db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
             hashPassword(password),
             new Date().toISOString(),
@@ -2802,6 +3189,9 @@ app.post('/api/auth/login-with-username', async (req, res) => {
             return res.status(429).json({ error: 'Too many failed login attempts. Please try again later or reset your password.' });
           } else if (fbMsg.includes('USER_DISABLED')) {
             return res.status(403).json({ error: 'This account has been disabled.' });
+          } else if (userRow.password_hash && verifyPassword(password, userRow.password_hash)) {
+            // Allow local password verification for Google-only users who set a LiveConnect password in Settings
+            firebaseUserNotFound = true;
           } else {
             return res.status(401).json({
               error: 'Invalid email/username or password. If you signed up with Google, use Continue with Google or Forgot Password.',
@@ -2850,31 +3240,13 @@ app.post('/api/auth/login-with-username', async (req, res) => {
       });
     }
 
-    if (userRow.status === 'deactivated') {
-      db.prepare("UPDATE users SET status = 'active', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
-        userRow.id
-      );
-      userRow = findUserById(userRow.id)!;
-    }
-
-    const session = createSessionForUser(userRow.id, 30, 'full', deviceId);
-    const profile = getProfileById(userRow.id);
-    if (profile) {
-      upsertProfile({ id: userRow.id, username: profile.username, display_name: profile.display_name, is_online: true });
-      serverProfilesStore.set(userRow.id, { ...profile, is_online: true, status: userRow.status });
-    }
-
-    return res.json({
-      success: true,
-      email: userRow.email,
-      isFirebaseAccount: verifiedViaFirebase,
-      session,
-      user: formatAuthUser(userRow),
-      profile: profile ? { ...profile, is_online: true, status: userRow.status } : null,
-      needsOnboarding: !profile,
-      restoredNoticePending: Boolean(userRow.restored_notice_pending),
+    const issued = await issueLoginSessionPayload(req, userRow, {
+      extraFields: {
+        email: userRow.email,
+        isFirebaseAccount: verifiedViaFirebase,
+      },
     });
+    return res.status(issued.status).json(issued.body);
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to sign in.' });
   }
@@ -2984,30 +3356,8 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    if (userRow.status === 'deactivated') {
-      // Automatically reactivate self-deactivated account upon valid sign-in
-      db.prepare("UPDATE users SET status = 'active', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
-        userRow.id
-      );
-      userRow = findUserById(userRow.id)!;
-    }
-
-    const session = createSessionForUser(userRow.id, 30, 'full', deviceId);
-    const profile = getProfileById(userRow.id);
-    if (profile) {
-      upsertProfile({ id: userRow.id, username: profile.username, display_name: profile.display_name, is_online: true });
-      serverProfilesStore.set(userRow.id, { ...profile, is_online: true, status: userRow.status });
-    }
-
-    return res.json({
-      success: true,
-      session,
-      user: formatAuthUser(userRow),
-      profile: profile ? { ...profile, is_online: true, status: userRow.status } : null,
-      needsOnboarding: !profile,
-      restoredNoticePending: Boolean(userRow.restored_notice_pending),
-    });
+    const issued = await issueLoginSessionPayload(req, userRow);
+    return res.status(issued.status).json(issued.body);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to sign in' });
   }
@@ -3065,6 +3415,7 @@ app.post('/api/auth/google', async (req, res) => {
     const deviceId = getRequestDeviceId(req);
     let userRow = findUserByEmail(cleanEmail);
     const nowIso = new Date().toISOString();
+    const isNewGoogleUser = !userRow;
 
     if (!userRow) {
       const permanentBlock = findPermanentBanByIdentifier({ email: cleanEmail, deviceId });
@@ -3137,17 +3488,11 @@ app.post('/api/auth/google', async (req, res) => {
       userRow = findUserById(userRow.id)!;
     }
 
-    const session = createSessionForUser(userRow.id, 30, 'full', deviceId);
-    const profile = getProfileById(userRow.id);
-
-    return res.json({
-      success: true,
-      session,
-      user: formatAuthUser(userRow),
-      profile,
-      needsOnboarding: !profile,
-      restoredNoticePending: Boolean(userRow.restored_notice_pending),
+    const issued = await issueLoginSessionPayload(req, userRow, {
+      skipTwoStep: isNewGoogleUser,
+      isNewSignup: isNewGoogleUser,
     });
+    return res.status(issued.status).json(issued.body);
   } catch (err: any) {
     console.error('[Google Auth Error]:', err);
     return res.status(500).json({ error: err.message || 'Google sign-in failed' });
@@ -3190,7 +3535,14 @@ app.get('/api/auth/session', async (req, res) => {
     if (authInfo.session.token_scope === 'appeal_only') {
       // Suspension was lifted! Upgrade to full session cleanly
       deleteSessionToken(token);
-      const upgraded = createSessionForUser(liveRow.id, 30, 'full', getRequestDeviceId(req));
+      const deviceInfo = parseDeviceInfoFromRequest(req);
+      const upgraded = createSessionForUser(liveRow.id, 30, 'full', getRequestDeviceId(req), {
+        deviceName: deviceInfo.deviceName,
+        platform: deviceInfo.platform,
+        userAgent: deviceInfo.userAgent,
+        ip: deviceInfo.ip,
+        city: deviceInfo.city,
+      });
       const profile = getProfileById(liveRow.id);
       return res.json({
         session: upgraded,
@@ -3226,15 +3578,19 @@ app.get('/api/auth/session', async (req, res) => {
 app.post('/api/auth/logout', (req, res) => {
   try {
     const token = extractBearerToken(req);
-    if (token) {
-      const authInfo = getUserBySessionToken(token);
+    const headerSessionToken =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+
+    const tokensToDelete = [token, headerSessionToken].filter(Boolean);
+    for (const tok of tokensToDelete) {
+      const authInfo = getUserBySessionToken(tok);
       if (authInfo?.user?.id) {
         db.prepare('UPDATE profiles SET is_online = 0, last_seen = ? WHERE id = ?').run(
           new Date().toISOString(),
           authInfo.user.id
         );
       }
-      deleteSessionToken(token);
+      deleteSessionToken(tok);
     }
     return res.json({ success: true });
   } catch {
@@ -5368,10 +5724,13 @@ app.post('/api/auth/notify-login', async (req, res) => {
       return res.json({ success: true, message: 'SMTP disabled or unconfigured' });
     }
 
-    const { from } = getSmtpConfig();
+    const fromAddr = getFromAddress('LiveConnect Security', readEnvSetting);
+    if (!fromAddr) {
+      return res.json({ success: true, message: 'SMTP sender not configured' });
+    }
     const transporter = createStandardTransporter();
     await transporter.sendMail({
-      from: `"LiveConnect Security" <${from}>`,
+      from: fromAddr,
       to: cleanEmail,
       subject: 'New Sign-in Notification - LiveConnect',
       html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#0a0a0a;border-radius:16px;color:#fff;"><h2>LiveConnect</h2><p>New sign-in to your account: <strong>${name}</strong> (${cleanEmail})</p></div>`,
@@ -8335,18 +8694,18 @@ app.post('/api/conversations/disappearing', requireAuth, (req, res) => {
   }
 });
 
-// Shared Chat Theme selection (updates both participants)
-app.post('/api/conversations/theme', requireAuth, (req, res) => {
+// Per-user, per-conversation Chat Theme GET/PUT routes (stored in conversation_members.theme_id; NULL = Default)
+app.get('/api/conversations/:id/theme', requireAuth, (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
-    const { conversationId, themeId, otherUserId } = req.body || {};
-    const cleanTheme = String(themeId || 'default').trim();
+    const conversationId = String(req.params.id || '').trim();
+    const otherUserId =
+      typeof req.query?.otherUserId === 'string' && req.query.otherUserId.trim()
+        ? req.query.otherUserId.trim()
+        : undefined;
 
-    if (!conversationId || typeof conversationId !== 'string' || conversationId === OFFICIAL_CHAT_ID) {
-      return res.status(400).json({ error: 'Valid conversationId is required.' });
-    }
-    if (!VALID_CHAT_THEMES.has(cleanTheme)) {
-      return res.status(400).json({ error: 'Invalid chat theme ID.' });
+    if (!conversationId || conversationId === OFFICIAL_CHAT_ID) {
+      return res.status(400).json({ error: 'Valid conversation id is required.' });
     }
 
     const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
@@ -8354,16 +8713,126 @@ app.post('/api/conversations/theme', requireAuth, (req, res) => {
       return res.status(403).json({ error: 'You are not a member of this conversation.' });
     }
 
-    db.prepare('UPDATE conversations SET theme_id = ? WHERE id = ?').run(cleanTheme, conversationId);
-    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ?').run(
-      cleanTheme,
-      conversationId
+    const rawTheme = memberRow.theme_id ? String(memberRow.theme_id).trim() : '';
+    const resolvedThemeId = rawTheme && VALID_CHAT_THEMES.has(rawTheme) ? rawTheme : 'default';
+
+    return res.json({
+      conversationId,
+      themeId: resolvedThemeId,
+      theme_id: resolvedThemeId,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load chat theme' });
+  }
+});
+
+app.put('/api/conversations/:id/theme', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const conversationId = String(req.params.id || '').trim();
+    let body = req.body;
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {}
+    }
+    const { themeId, theme_id, id, otherUserId } = body || {};
+    const rawThemeInput = themeId !== undefined ? themeId : theme_id !== undefined ? theme_id : id;
+
+    if (!conversationId || conversationId === OFFICIAL_CHAT_ID) {
+      return res.status(400).json({ error: 'Valid conversation id is required.' });
+    }
+
+    let resolvedThemeId: string;
+    let dbThemeValue: string | null;
+
+    if (rawThemeInput === null) {
+      resolvedThemeId = 'default';
+      dbThemeValue = null;
+    } else if (typeof rawThemeInput === 'string') {
+      const cleanTheme = rawThemeInput.trim();
+      if (!cleanTheme || cleanTheme === 'default') {
+        resolvedThemeId = 'default';
+        dbThemeValue = null;
+      } else if (VALID_CHAT_THEMES.has(cleanTheme)) {
+        resolvedThemeId = cleanTheme;
+        dbThemeValue = cleanTheme;
+      } else {
+        return res.status(400).json({ error: 'Invalid chat theme ID.' });
+      }
+    } else {
+      return res.status(400).json({ error: 'Invalid chat theme ID.' });
+    }
+
+    const memberRow = ensureConversationMemberForAction(
+      conversationId,
+      authUserId,
+      typeof otherUserId === 'string' ? otherUserId.trim() : undefined
+    );
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ? AND user_id = ?').run(
+      dbThemeValue,
+      conversationId,
+      authUserId
     );
 
     return res.json({
       success: true,
       conversationId,
-      themeId: cleanTheme,
+      themeId: resolvedThemeId,
+      theme_id: resolvedThemeId,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update chat theme' });
+  }
+});
+
+// Legacy POST endpoint kept per-user only for backward compatibility
+app.post('/api/conversations/theme', requireAuth, (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const { conversationId, themeId, theme_id, otherUserId } = req.body || {};
+    const rawInput = themeId !== undefined ? themeId : theme_id;
+
+    if (!conversationId || typeof conversationId !== 'string' || conversationId === OFFICIAL_CHAT_ID) {
+      return res.status(400).json({ error: 'Valid conversationId is required.' });
+    }
+
+    let resolvedThemeId = 'default';
+    let dbThemeValue: string | null = null;
+    if (rawInput !== null && rawInput !== undefined) {
+      if (typeof rawInput !== 'string') {
+        return res.status(400).json({ error: 'Invalid chat theme ID.' });
+      }
+      const cleanTheme = rawInput.trim();
+      if (cleanTheme && cleanTheme !== 'default') {
+        if (!VALID_CHAT_THEMES.has(cleanTheme)) {
+          return res.status(400).json({ error: 'Invalid chat theme ID.' });
+        }
+        resolvedThemeId = cleanTheme;
+        dbThemeValue = cleanTheme;
+      }
+    }
+
+    const memberRow = ensureConversationMemberForAction(conversationId, authUserId, otherUserId);
+    if (!memberRow) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
+
+    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ? AND user_id = ?').run(
+      dbThemeValue,
+      conversationId,
+      authUserId
+    );
+
+    return res.json({
+      success: true,
+      conversationId,
+      themeId: resolvedThemeId,
+      theme_id: resolvedThemeId,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to update chat theme' });
@@ -9561,6 +10030,38 @@ app.post('/api/verification-request', requireAuth, verificationRateLimiter, asyn
   }
 });
 
+// Mount Account & Security Routes (Parts A, B, C, D)
+app.use(
+  '/api',
+  createSecurityRouter({
+    requireAuth,
+    verifyFirebaseClaims,
+    getFirebaseWebApiKey: () => getFirebaseWebApiKey() || '',
+    isSmtpConfigured,
+    isDailySmtpOtpExhausted,
+    sendOtpCodeForPurpose,
+    verifyOtpCodeForPurpose,
+    issueLoginSessionPayload,
+    checkSlidingRateLimit,
+    authRateMap,
+    getClientIp,
+    getRequestDeviceId,
+    readEnvSetting,
+    serverProfilesStore,
+    resolveLiveUserRow,
+    syncProfileCacheAfterModeration,
+    formatRuleLabel,
+    ensureFirebaseUserRowSynced,
+  })
+);
+
+// Digital Asset Links for Android Passkeys (direct HTTP 200 JSON before SPA fallback)
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.status(200).json(buildAssetLinksPayload(readEnvSetting));
+});
+
 // Health check endpoint
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -9575,6 +10076,7 @@ app.get('/favicon.ico', (_req, res) => {
 });
 
 async function startServer() {
+  logSecurityEnvWarnings(readEnvSetting);
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {

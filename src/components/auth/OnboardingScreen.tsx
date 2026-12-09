@@ -6,6 +6,7 @@ import { uploadMediaToCloudinary, compressProfileImageIfNeeded } from '@/src/lib
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
 import { PHONE_COUNTRIES } from '@/src/lib/phoneCountries';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface OnboardingScreenProps {
   prefillName?: string;
@@ -288,7 +289,7 @@ export function OnboardingScreen({
           >
             {avatarUrl ? (
               <img
-                src={avatarUrl}
+                src={resolveServerUrl(avatarUrl)}
                 alt="Profile Photo"
                 className="w-full h-full object-cover"
                 onError={() => setAvatarUrl('')}

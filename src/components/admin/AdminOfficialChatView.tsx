@@ -15,6 +15,7 @@ import type { OfficialMessage } from '@/src/types';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { ImageViewerModal } from '@/src/components/chat/ImageViewerModal';
 import { cn } from '@/src/lib/utils';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface AdminOfficialChatViewProps {
   isSuperAdmin: boolean;
@@ -283,10 +284,10 @@ export const AdminOfficialChatView: React.FC<AdminOfficialChatViewProps> = ({
               {imageUrl ? (
                 <div className="relative rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950">
                   <img
-                    src={imageUrl}
+                    src={resolveServerUrl(imageUrl)}
                     alt="Attachment preview"
                     className="w-full max-h-56 object-cover cursor-pointer"
-                    onClick={() => setPreviewImage(imageUrl)}
+                    onClick={() => setPreviewImage(resolveServerUrl(imageUrl))}
                   />
                   <button
                     type="button"
@@ -393,9 +394,9 @@ export const AdminOfficialChatView: React.FC<AdminOfficialChatViewProps> = ({
 
                   {msg.imageUrl && (
                     <img
-                      src={msg.imageUrl}
+                      src={resolveServerUrl(msg.imageUrl)}
                       alt="Official attachment"
-                      onClick={() => setPreviewImage(msg.imageUrl || null)}
+                      onClick={() => setPreviewImage(resolveServerUrl(msg.imageUrl || null))}
                       className="max-h-60 rounded-lg border border-neutral-200 dark:border-neutral-800 object-cover cursor-pointer hover:opacity-95"
                     />
                   )}

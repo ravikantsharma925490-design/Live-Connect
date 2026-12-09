@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AdMobInterstitialPlugin.class);
         registerPlugin(AudioRoutePlugin.class);
+        registerPlugin(PasskeyPlugin.class);
         super.onCreate(savedInstanceState);
 
         int darkBg = Color.parseColor("#03050C");

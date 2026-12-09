@@ -115,6 +115,7 @@ export interface AuthUser {
   admin_role?: AdminRoleType;
   is_verified?: boolean;
   force_logout_after?: string | null;
+  auth_provider?: string | null;
   created_at?: string;
 }
 
@@ -156,19 +157,8 @@ export interface Profile {
 
 export type ConversationMuteDuration = '1h' | '8h' | '1w' | 'always' | 'off';
 export type DisappearingDurationSeconds = 0 | 86400 | 604800 | 7776000;
-export type ChatThemeId =
-  | 'default'
-  | 'ocean_blue'
-  | 'rose_pink'
-  | 'forest_green'
-  | 'sunset_orange'
-  | 'royal_purple'
-  | 'grad_sunset'
-  | 'grad_aurora'
-  | 'grad_cotton_candy'
-  | 'grad_midnight'
-  | 'pat_doodles'
-  | 'pat_stars_night';
+import type { ChatThemeId } from '@/src/lib/chatThemes';
+export type { ChatThemeId };
 
 export interface Conversation {
   id: string;
@@ -276,7 +266,8 @@ export type NotificationType =
   | 'verification_approved'
   | 'verification_rejected'
   | 'follow_request'
-  | 'follow_request_accepted';
+  | 'follow_request_accepted'
+  | 'security_alert';
 
 export interface AppNotification {
   id: string;
@@ -661,4 +652,82 @@ export interface SocialMediaHandleItem {
   iconType: SocialHandleIconType;
   enabled: boolean;
 }
+
+export type TwoStepMethod = 'email' | 'password' | 'totp';
+
+export interface AccountSecurityState {
+  email: string;
+  maskedPhone: string | null;
+  hasPhoneNumber: boolean;
+  hasPassword: boolean;
+  twoStepEnabled: boolean;
+  twoStepMethod: TwoStepMethod | null;
+  totpAvailable: boolean;
+  passkeysAvailable: boolean;
+  unreadAlertsCount: number;
+  unusedBackupCodesCount: number;
+  smtpAvailable: boolean;
+  isSuperAdmin: boolean;
+}
+
+export interface PasskeyItem {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export type SecurityAlertType =
+  | 'new_device_login'
+  | 'password_changed'
+  | 'password_set'
+  | 'passkey_added'
+  | 'passkey_removed'
+  | 'two_step_on'
+  | 'two_step_off'
+  | 'backup_codes_regenerated'
+  | 'device_removed'
+  | 'logout_all_devices';
+
+export interface SecurityAlertItem {
+  id: string;
+  type: SecurityAlertType | string;
+  title: string;
+  detail: string | null;
+  deviceLabel: string | null;
+  city: string | null;
+  createdAt: string;
+  readAt: string | null;
+}
+
+export interface DeviceSessionItem {
+  tokenId: string;
+  deviceId: string | null;
+  deviceName: string;
+  platform: 'android' | 'ios' | 'web' | string;
+  city: string | null;
+  createdAt: string;
+  lastActiveAt: string;
+  isCurrent: boolean;
+}
+
+export interface TwoStepChallengePayload {
+  challengeToken: string;
+  method: TwoStepMethod;
+  emailHint?: string | null;
+  unusedBackupCodesCount?: number;
+  otpSent?: boolean;
+  otpUnavailableReason?: string | null;
+}
+
+export interface SavedLoginHint {
+  userId: string;
+  email?: string | null;
+  username?: string | null;
+  displayName?: string | null;
+  avatarUrl?: string | null;
+  provider?: 'google' | 'password' | 'passkey' | string;
+  updatedAt?: string;
+}
+
 

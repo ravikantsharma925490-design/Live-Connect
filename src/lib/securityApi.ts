@@ -1,0 +1,454 @@
+import { getAuthHeaders } from '@/src/lib/authHeader';
+import { getClientDeviceId } from '@/src/lib/deviceId';
+import { getCachedDeviceLabel, getClientPlatform } from '@/src/lib/passkeyClient';
+import {
+  AccountSecurityState,
+  DeviceSessionItem,
+  PasskeyItem,
+  SecurityAlertItem,
+  TwoStepMethod,
+} from '@/src/types';
+
+function publicDeviceHeaders(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  return {
+    'x-device-id': getClientDeviceId(),
+    'x-device-name': getCachedDeviceLabel(),
+    'x-device-platform': getClientPlatform(),
+  };
+}
+
+async function parseJsonResponse(res: Response): Promise<any> {
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data?.code === 'FORCE_LOGOUT' && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('liveconnect_force_logout'));
+  }
+  return data;
+}
+
+export async function getAccountSecurityStateApi(): Promise<AccountSecurityState> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/account/security-state', { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to load account security info.');
+  return data as AccountSecurityState;
+}
+
+export async function updateAccountPhoneApi(phoneNumber: string, countryDialCode: string): Promise<{
+  success: boolean;
+  maskedPhone: string;
+  phoneHash: string;
+  previousPhoneHash: string | null;
+  e164PhoneForSync: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/account/phone', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ phoneNumber, countryDialCode }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to update phone number.');
+  }
+  return data;
+}
+
+export async function changeAccountPasswordApi(currentPassword: string, newPassword: string): Promise<{
+  success: boolean;
+  message: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/account/password/change', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to change password.');
+  }
+  return data;
+}
+
+export async function setAccountPasswordApi(stepUpToken: string, newPassword: string): Promise<{
+  success: boolean;
+  message: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/account/password/set', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ stepUpToken, newPassword }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to set password.');
+  }
+  return data;
+}
+
+export async function stepUpGoogleApi(idToken: string, purpose: string): Promise<{
+  success: boolean;
+  stepUpToken: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/auth/step-up/google', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ idToken, purpose }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success || !data?.stepUpToken) {
+    throw new Error(data?.error || 'Google confirmation failed.');
+  }
+  return data;
+}
+
+export async function stepUpSendOtpApi(): Promise<{
+  success: boolean;
+  available: boolean;
+  alreadyActive?: boolean;
+  remainingSeconds?: number;
+  emailHint?: string | null;
+  message?: string;
+  error?: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/auth/step-up/send-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+  const data = await parseJsonResponse(res);
+  if (res.status === 429) {
+    throw new Error(data?.error || 'Please wait before requesting another code.');
+  }
+  return data;
+}
+
+export async function stepUpVerifyOtpApi(code: string, purpose: string): Promise<{
+  success: boolean;
+  stepUpToken: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/auth/step-up/verify-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ code, purpose }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success || !data?.stepUpToken) {
+    throw new Error(data?.error || 'Invalid email verification code.');
+  }
+  return data;
+}
+
+export async function listPasskeysApi(): Promise<{ available: boolean; passkeys: PasskeyItem[] }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/passkeys', { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to load passkeys.');
+  return data;
+}
+
+export async function startPasskeyRegisterApi(stepUpToken: string): Promise<{
+  challengeId: string;
+  options: any;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/passkeys/register/options', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ stepUpToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.challengeId || !data?.options) {
+    throw new Error(data?.error || 'Could not start passkey setup.');
+  }
+  return data;
+}
+
+export async function finishPasskeyRegisterApi(
+  stepUpToken: string,
+  challengeId: string,
+  response: any,
+  name: string
+): Promise<{ success: boolean; passkey: PasskeyItem }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/passkeys/register/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ stepUpToken, challengeId, response, name }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Could not save passkey.');
+  }
+  return data;
+}
+
+export async function deletePasskeyApi(id: string, stepUpToken: string): Promise<void> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(`/api/passkeys/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ stepUpToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to delete passkey.');
+  }
+}
+
+export async function startPasskeyLoginApi(): Promise<{ challengeId: string; options: any }> {
+  const res = await fetch('/api/passkeys/login/options', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.challengeId || !data?.options) {
+    throw new Error(data?.error || 'Could not start passkey sign-in.');
+  }
+  return data;
+}
+
+export async function finishPasskeyLoginApi(challengeId: string, response: any): Promise<any> {
+  const res = await fetch('/api/passkeys/login/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
+    body: JSON.stringify({ challengeId, response }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok && !data?.banned) {
+    throw new Error(data?.error || 'Passkey sign-in failed.');
+  }
+  return data;
+}
+
+export async function getSecurityAlertsApi(): Promise<{
+  unreadCount: number;
+  alerts: SecurityAlertItem[];
+}> {
+  const headers = await getAuthHeaders();
+  if (!headers.Authorization) return { unreadCount: 0, alerts: [] };
+  const res = await fetch('/api/security/alerts', { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to load security alerts.');
+  return data;
+}
+
+export async function markSecurityAlertReadApi(id: string): Promise<{ unreadCount: number }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/alerts/read', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ id }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to mark alert as read.');
+  return data;
+}
+
+export async function markAllSecurityAlertsReadApi(): Promise<{ unreadCount: number }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/alerts/read-all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to mark alerts as read.');
+  return data;
+}
+
+export async function listDevicesApi(): Promise<{ devices: DeviceSessionItem[] }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/devices', { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to load devices.');
+  return data;
+}
+
+export async function revokeDeviceApi(tokenId: string): Promise<{
+  success: boolean;
+  revokedCurrent?: boolean;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/devices/revoke', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ tokenId }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to log out device.');
+  }
+  return data;
+}
+
+export async function revokeOtherDevicesApi(): Promise<{
+  success: boolean;
+  removedCount: number;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/devices/revoke-others', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to log out other devices.');
+  }
+  return data;
+}
+
+export async function getTwoStepStatusApi(): Promise<{
+  enabled: boolean;
+  method: TwoStepMethod | null;
+  totpAvailable: boolean;
+  smtpAvailable: boolean;
+  hasPassword: boolean;
+  unusedBackupCodesCount: number;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/two-step', { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to load 2-step settings.');
+  return data;
+}
+
+export async function prepareTotpSetupApi(stepUpToken: string): Promise<{
+  success: boolean;
+  otpauthUri: string;
+  manualKey: string;
+  setupToken: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/two-step/totp-setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ stepUpToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to start authenticator setup.');
+  }
+  return data;
+}
+
+export async function enableTwoStepApi(payload: {
+  stepUpToken: string;
+  method: TwoStepMethod;
+  setupToken?: string;
+  totpCode?: string;
+}): Promise<{
+  success: boolean;
+  enabled: boolean;
+  method: TwoStepMethod;
+  backupCodes: string[];
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/two-step/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to enable 2-step verification.');
+  }
+  return data;
+}
+
+export async function disableTwoStepApi(stepUpToken: string): Promise<{ success: boolean }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/two-step/disable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ stepUpToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to disable 2-step verification.');
+  }
+  return data;
+}
+
+export async function getBackupCodesStatusApi(): Promise<{
+  unusedCount: number;
+  totalCount: number;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/backup-codes', { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data?.error || 'Failed to load backup codes.');
+  return data;
+}
+
+export async function regenerateBackupCodesApi(stepUpToken: string): Promise<{
+  success: boolean;
+  backupCodes: string[];
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/security/backup-codes/regenerate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ stepUpToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to regenerate backup codes.');
+  }
+  return data;
+}
+
+export async function resendTwoStepOtpApi(challengeToken: string): Promise<{
+  success: boolean;
+  alreadyActive?: boolean;
+  remainingSeconds?: number;
+}> {
+  const res = await fetch('/api/auth/two-step/resend-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
+    body: JSON.stringify({ challengeToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Could not resend verification code.');
+  }
+  return data;
+}
+
+export async function verifyTwoStepChallengeApi(
+  challengeToken: string,
+  code: string,
+  isBackupCode: boolean
+): Promise<any> {
+  const res = await fetch('/api/auth/two-step/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
+    body: JSON.stringify({ challengeToken, code, isBackupCode }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok && !data?.banned) {
+    throw new Error(data?.error || 'Verification failed.');
+  }
+  return data;
+}
+
+export async function issueFirebaseSessionApi(
+  idToken: string,
+  interactiveLogin: boolean,
+  existingSessionToken?: string | null
+): Promise<any> {
+  const res = await fetch('/api/auth/firebase-session', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+      ...(existingSessionToken ? { 'x-session-token': existingSessionToken } : {}),
+      ...publicDeviceHeaders(),
+    },
+    body: JSON.stringify({ interactiveLogin }),
+  });
+  return await parseJsonResponse(res);
+}

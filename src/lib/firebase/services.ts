@@ -54,6 +54,7 @@ import {
   parseMediaBracket,
   stripMessageContentForSearch,
 } from '@/src/lib/messageContentUtils';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 // ============================================================================
 // MAPPERS
@@ -157,12 +158,9 @@ export function buildConversationFromDocs(
   const isPinned = Boolean(inboxData.isPinned);
   const pinnedAt = isPinned && typeof inboxData.pinnedAt === 'string' && inboxData.pinnedAt ? inboxData.pinnedAt : null;
   const disappearingSeconds = Number(convData?.disappearingSeconds || 0);
-  const themeId =
-    typeof convData?.themeId === 'string' && convData.themeId
-      ? convData.themeId
-      : typeof inboxData.themeId === 'string' && inboxData.themeId
-      ? inboxData.themeId
-      : 'default';
+  const rawInboxTheme =
+    typeof inboxData?.themeId === 'string' && inboxData.themeId ? inboxData.themeId : 'default';
+  const themeId = CHAT_THEME_MAP[rawInboxTheme] ? rawInboxTheme : 'default';
 
   const resolvedMeta =
     typeof lastMessageMeta === 'boolean'
@@ -2503,9 +2501,9 @@ export async function setChatThemeFs(params: {
     throw new Error('Conversation and user are required.');
   }
 
-  const convRef = doc(db, 'conversations', conversationId);
-  const existingConv = await getDoc(convRef).catch(() => null);
-  if (!existingConv || !existingConv.exists()) {
+  const inboxRef = doc(db, 'users', senderProfile.id, 'inbox', conversationId);
+  const existingInbox = await getDoc(inboxRef).catch(() => null);
+  if (!existingInbox || !existingInbox.exists()) {
     await createOrGetDirectConversationFs(
       conversationId,
       senderProfile,
@@ -2515,12 +2513,12 @@ export async function setChatThemeFs(params: {
   }
 
   try {
-    await updateDoc(convRef, {
+    await updateDoc(inboxRef, {
       themeId: cleanTheme,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `conversations/${conversationId}`);
+    handleFirestoreError(err, OperationType.UPDATE, `users/${senderProfile.id}/inbox/${conversationId}`);
   }
   return cleanTheme;
 }
@@ -2679,7 +2677,7 @@ export async function fetchSharedMediaFs(params: {
         items.push({
           id: `${mapped.id}_b2doc`,
           messageId: mapped.id,
-          url: `/api/media/file/${encodeURIComponent(raw.b2FileId)}`,
+          url: resolveServerUrl(`/api/media/file/${encodeURIComponent(raw.b2FileId)}`),
           fileName: raw.b2FileName || raw.b2FileId || 'Document',
           senderId: mapped.sender_id,
           senderName,

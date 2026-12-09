@@ -232,12 +232,13 @@ export async function sendModerationEmail(toEmail: string, template: RenderedMod
   if (!toEmail || !toEmail.includes('@')) return false;
   const user = process.env.SMTP_USER || process.env.GMAIL_USER;
   const pass = process.env.SMTP_PASS || process.env.GMAIL_PASS;
-  if (process.env.DISABLE_SMTP === 'true' || !user || !pass) return false;
+  const from = (process.env.SMTP_FROM || user || '').trim();
+  if (process.env.DISABLE_SMTP === 'true' || !user || !pass || !from) return false;
 
   try {
     const transporter = createModerationTransporter();
     await transporter.sendMail({
-      from: `"LiveConnect Safety" <${user}>`,
+      from: `"LiveConnect Safety" <${from}>`,
       to: toEmail,
       subject: template.subject,
       html: template.emailHtml,

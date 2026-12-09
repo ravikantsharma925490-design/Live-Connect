@@ -33,10 +33,11 @@ import { useLanguage } from '@/src/lib/LanguageContext';
 import { FAMILY_QUICK_REACTIONS } from '@/src/lib/family/constants';
 import { WorldLanguage } from '@/src/lib/worldData';
 import { getCachedTranslation, translateChatText } from '@/src/lib/messageTranslation';
-import { ChatThemeConfig } from '@/src/lib/chatThemes';
+import { ChatThemeConfig, ChatThemePalette, resolveChatThemePalette } from '@/src/lib/chatThemes';
 import { getBubbleStyle, isValidBubbleId } from '@/src/lib/chatBubbles';
 import { isPlainTextMessageForBubble } from '@/src/lib/bubbleStyleApi';
 import { StyledBubble, isBubbleTextDark } from './StyledBubble';
+import { getNativeApiBaseUrl, resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 // WhatsApp-style accurate SVG call icons
 const WhatsAppMissedVoiceIcon = ({ className }: { className?: string }) => (
@@ -160,8 +161,13 @@ async function recoverAudio(src: string): Promise<string | null> {
   // Strategy 1: Server-side transcode via FFmpeg (universal, rock-solid for WebM, Opus, Ogg, and AAC)
   try {
     let payload: { base64Data?: string; fileId?: string } | null = null;
-    if (src.startsWith('/api/media/file/')) {
-      const fileId = src.replace('/api/media/file/', '');
+    const baseUrl = getNativeApiBaseUrl();
+    const mediaPathPrefix = '/api/media/file/';
+    if (src.startsWith(mediaPathPrefix)) {
+      const fileId = src.replace(mediaPathPrefix, '');
+      payload = { fileId };
+    } else if (baseUrl && src.startsWith(`${baseUrl}${mediaPathPrefix}`)) {
+      const fileId = src.slice(`${baseUrl}${mediaPathPrefix}`.length);
       payload = { fileId };
     } else if (src.startsWith('data:')) {
       const commaIdx = src.indexOf(',');
@@ -192,7 +198,7 @@ async function recoverAudio(src: string): Promise<string | null> {
       if (response.ok) {
         const data = await response.json();
         if (data.url) {
-          return data.url;
+          return resolveServerUrl(data.url);
         }
       }
     }
@@ -252,12 +258,12 @@ const VoiceNotePlayer = ({
   audioSrc,
   durationSec,
   isMine,
-  chatTheme,
+  chatThemePalette,
 }: {
   audioSrc: string;
   durationSec: number;
   isMine: boolean;
-  chatTheme?: ChatThemeConfig;
+  chatThemePalette?: ChatThemePalette;
 }) => {
   const [playableSrc, setPlayableSrc] = useState<string>(audioSrc);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -475,16 +481,16 @@ const VoiceNotePlayer = ({
         disabled={isRecovering}
         title={isRecovering ? 'Decoding audio...' : hasError ? 'Retry voice message' : isPlaying ? 'Pause' : 'Play voice message'}
         style={
-          isMine && chatTheme
+          isMine && chatThemePalette
             ? {
-                backgroundColor: chatTheme.sentAudioBtnBg,
-                color: chatTheme.sentAudioBtnText,
+                backgroundColor: chatThemePalette.sentAudioBtnBg,
+                color: chatThemePalette.sentAudioBtnText,
               }
             : undefined
         }
         className={cn(
           'w-9 h-9 rounded-full flex items-center justify-center shadow-xs transition-transform active:scale-95 cursor-pointer shrink-0',
-          isMine && !chatTheme
+          isMine && !chatThemePalette
             ? 'bg-white text-blue-600 hover:bg-blue-50'
             : !isMine && hasError
             ? 'bg-amber-600 text-white hover:bg-amber-700'
@@ -520,17 +526,17 @@ const VoiceNotePlayer = ({
                 key={i}
                 style={{
                   height: `${h}%`,
-                  ...(isMine && chatTheme
+                  ...(isMine && chatThemePalette
                     ? {
                         backgroundColor: isFilled
-                          ? chatTheme.sentAudioTrackFilled
-                          : chatTheme.sentAudioTrackEmpty,
+                          ? chatThemePalette.sentAudioTrackFilled
+                          : chatThemePalette.sentAudioTrackEmpty,
                       }
                     : {}),
                 }}
                 className={cn(
                   'w-1 rounded-full transition-colors group-hover/seek:opacity-90',
-                  isMine && chatTheme
+                  isMine && chatThemePalette
                     ? ''
                     : isMine
                     ? isFilled
@@ -547,8 +553,8 @@ const VoiceNotePlayer = ({
 
         <div className="flex items-center justify-between text-[11px] font-mono leading-none">
           <span
-            style={isMine && chatTheme ? { color: chatTheme.sentSubtextColor } : undefined}
-            className={!isMine ? 'text-neutral-500 dark:text-neutral-400' : !chatTheme ? 'text-blue-100' : undefined}
+            style={isMine && chatThemePalette ? { color: chatThemePalette.sentSubtextColor } : undefined}
+            className={!isMine ? 'text-neutral-500 dark:text-neutral-400' : !chatThemePalette ? 'text-blue-100' : undefined}
           >
             {formatAudioTime(isPlaying ? currentTime : totalDuration)}
           </span>
@@ -559,7 +565,7 @@ const VoiceNotePlayer = ({
             className={cn(
               'text-[10px] px-1 py-0.5 rounded-md font-bold cursor-pointer transition-colors',
               isMine
-                ? chatTheme?.sentTextColor === '#1F2937'
+                ? chatThemePalette?.sentTextColor === '#1F2937'
                   ? 'bg-black/10 text-neutral-900 hover:bg-black/20'
                   : 'bg-white/20 text-white hover:bg-white/30'
                 : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-300'
@@ -678,8 +684,13 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
 }) => {
   const effectiveIsSystemMessage = isSystemMessage || message.media_type === 'system';
   const activeSentTheme = isMine && chatTheme && chatTheme.id !== 'default' ? chatTheme : undefined;
+  const isDarkDoc =
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
+  const activeSentPalette = activeSentTheme
+    ? resolveChatThemePalette(activeSentTheme, isDarkDoc)
+    : undefined;
   const isLightSentBubble = Boolean(
-    activeSentTheme && activeSentTheme.sentTextColor.toUpperCase() === '#1F2937'
+    activeSentPalette && activeSentPalette.sentTextColor.toUpperCase() === '#1F2937'
   );
   const { t, currentLanguage } = useLanguage();
   const resolvedTargetLang = defaultTargetLang || currentLanguage;
@@ -1297,6 +1308,9 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
       }
     }
   }
+  if (imageUrl) {
+    imageUrl = resolveServerUrl(imageUrl);
+  }
 
   // 4. Check if message is a VIDEO: [VIDEO:url] or [VIDEO:url:caption]
   const isVideo = message.content?.startsWith('[VIDEO:') && message.content.endsWith(']');
@@ -1340,6 +1354,9 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
       }
     }
   }
+  if (videoUrl) {
+    videoUrl = resolveServerUrl(videoUrl);
+  }
 
   // 5. Check if message is a VOICE NOTE: [VOICE:duration:dataUrl]
   const isVoice = message.content?.startsWith('[VOICE:') && message.content.endsWith(']');
@@ -1350,7 +1367,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     const colonIdx = tokens.indexOf(':');
     if (colonIdx !== -1) {
       voiceDuration = parseInt(tokens.slice(0, colonIdx), 10) || 1;
-      voiceAudioSrc = tokens.slice(colonIdx + 1);
+      voiceAudioSrc = resolveServerUrl(tokens.slice(colonIdx + 1));
     }
   }
 
@@ -1954,18 +1971,18 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
             /* Render Photo / Image Attachment */
             <div
               style={
-                activeSentTheme
+                activeSentPalette
                   ? {
-                      background: activeSentTheme.sentBubbleBackground,
-                      color: activeSentTheme.sentTextColor,
-                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                      background: activeSentPalette.sentBubbleBg,
+                      color: activeSentPalette.sentTextColor,
+                      borderColor: activeSentPalette.sentBubbleBorder || 'transparent',
                     }
                   : undefined
               }
               className={cn(
                 'rounded-2xl shadow-xs overflow-hidden w-[280px] sm:w-[320px] border transition-all select-none',
                 isMine
-                  ? activeSentTheme
+                  ? activeSentPalette
                     ? 'rounded-br-xs'
                     : 'bg-blue-600 text-white rounded-br-xs border-blue-500'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
@@ -2000,10 +2017,10 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                   </>
                 )}
                 <div
-                  style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
+                  style={activeSentPalette ? { color: activeSentPalette.sentSubtextColor } : undefined}
                   className={cn(
                     'flex items-center justify-end gap-1 text-[10px] select-none',
-                    isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
+                    isMine ? (!activeSentPalette ? 'text-blue-100/90' : '') : 'text-neutral-400'
                   )}
                 >
                   {renderPinnedPill(isMine)}
@@ -2030,18 +2047,18 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
             /* Render Video Attachment */
             <div
               style={
-                activeSentTheme
+                activeSentPalette
                   ? {
-                      background: activeSentTheme.sentBubbleBackground,
-                      color: activeSentTheme.sentTextColor,
-                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                      background: activeSentPalette.sentBubbleBg,
+                      color: activeSentPalette.sentTextColor,
+                      borderColor: activeSentPalette.sentBubbleBorder || 'transparent',
                     }
                   : undefined
               }
               className={cn(
                 'rounded-2xl shadow-xs overflow-hidden w-[280px] sm:w-[340px] border transition-all select-none',
                 isMine
-                  ? activeSentTheme
+                  ? activeSentPalette
                     ? 'rounded-br-xs'
                     : 'bg-blue-600 text-white rounded-br-xs border-blue-500'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
@@ -2068,10 +2085,10 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                   </>
                 )}
                 <div
-                  style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
+                  style={activeSentPalette ? { color: activeSentPalette.sentSubtextColor } : undefined}
                   className={cn(
                     'flex items-center justify-end gap-1 text-[10px] select-none',
-                    isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
+                    isMine ? (!activeSentPalette ? 'text-blue-100/90' : '') : 'text-neutral-400'
                   )}
                 >
                   {renderPinnedPill(isMine)}
@@ -2098,19 +2115,19 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
             /* Render Voice Note Player */
             <div
               style={
-                activeSentTheme
+                activeSentPalette
                   ? {
-                      background: activeSentTheme.sentBubbleBackground,
-                      color: activeSentTheme.sentTextColor,
-                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                      background: activeSentPalette.sentBubbleBg,
+                      color: activeSentPalette.sentTextColor,
+                      borderColor: activeSentPalette.sentBubbleBorder || 'transparent',
                     }
                   : undefined
               }
               className={cn(
                 'px-3.5 py-2.5 rounded-2xl shadow-xs relative text-sm select-none transition-all',
-                activeSentTheme && 'border',
+                activeSentPalette && 'border',
                 isMine
-                  ? activeSentTheme
+                  ? activeSentPalette
                     ? 'rounded-br-xs'
                     : 'bg-blue-600 text-white rounded-br-xs'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
@@ -2120,13 +2137,13 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 audioSrc={voiceAudioSrc}
                 durationSec={voiceDuration}
                 isMine={isMine}
-                chatTheme={activeSentTheme}
+                chatThemePalette={activeSentPalette}
               />
               <div
-                style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
+                style={activeSentPalette ? { color: activeSentPalette.sentSubtextColor } : undefined}
                 className={cn(
                   'flex items-center justify-end gap-1 mt-1 text-[10px] select-none',
-                  isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
+                  isMine ? (!activeSentPalette ? 'text-blue-100/90' : '') : 'text-neutral-400'
                 )}
               >
                 {renderPinnedPill(isMine)}
@@ -2207,19 +2224,19 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
             /* Render Standard Text Message */
             <div
               style={
-                activeSentTheme
+                activeSentPalette
                   ? {
-                      background: activeSentTheme.sentBubbleBackground,
-                      color: activeSentTheme.sentTextColor,
-                      borderColor: activeSentTheme.sentBubbleBorder || 'transparent',
+                      background: activeSentPalette.sentBubbleBg,
+                      color: activeSentPalette.sentTextColor,
+                      borderColor: activeSentPalette.sentBubbleBorder || 'transparent',
                     }
                   : undefined
               }
               className={cn(
                 'px-4 py-2.5 rounded-2xl shadow-xs relative text-sm leading-relaxed break-words select-none [-webkit-touch-callout:none] transition-all',
-                activeSentTheme && 'border',
+                activeSentPalette && 'border',
                 isMine
-                  ? activeSentTheme
+                  ? activeSentPalette
                     ? 'rounded-br-xs'
                     : 'bg-blue-600 text-white rounded-br-xs'
                   : 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border border-neutral-200/90 dark:border-neutral-700/60 rounded-bl-xs'
@@ -2240,17 +2257,17 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                     }
                   }}
                   style={
-                    activeSentTheme
+                    activeSentPalette
                       ? {
-                          backgroundColor: activeSentTheme.sentQuoteBg,
-                          borderLeftColor: activeSentTheme.sentQuoteBorder,
-                          color: activeSentTheme.sentTextColor,
+                          backgroundColor: activeSentPalette.sentQuoteBg,
+                          borderLeftColor: activeSentPalette.sentQuoteBorder,
+                          color: activeSentPalette.sentTextColor,
                         }
                       : undefined
                   }
                   className={cn(
                     'mb-2 p-2 rounded-xl border-l-3 text-xs cursor-pointer select-none transition-all hover:opacity-90',
-                    isMine && !activeSentTheme
+                    isMine && !activeSentPalette
                       ? 'bg-black/15 dark:bg-white/10 border-blue-200 text-white'
                       : !isMine
                       ? 'bg-neutral-100 dark:bg-neutral-700/80 border-blue-500 text-neutral-800 dark:text-neutral-200'
@@ -2273,10 +2290,10 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               {renderTranslationBlock(isMine)}
 
               <div
-                style={activeSentTheme ? { color: activeSentTheme.sentSubtextColor } : undefined}
+                style={activeSentPalette ? { color: activeSentPalette.sentSubtextColor } : undefined}
                 className={cn(
                   'flex items-center justify-end gap-1 mt-1 text-[10px] select-none',
-                  isMine ? (!activeSentTheme ? 'text-blue-100/90' : '') : 'text-neutral-400'
+                  isMine ? (!activeSentPalette ? 'text-blue-100/90' : '') : 'text-neutral-400'
                 )}
               >
                 {renderPinnedPill(isMine)}

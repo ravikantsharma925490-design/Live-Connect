@@ -18,11 +18,13 @@ import {
   XCircle,
   UserPlus,
   UserCheck,
+  ShieldAlert,
 } from 'lucide-react';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { AppNotification, Profile } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface NotificationModalProps {
   isOpen: boolean;
@@ -92,6 +94,8 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
         return <UserPlus className="w-4 h-4 text-blue-600" />;
       case 'follow_request_accepted':
         return <UserCheck className="w-4 h-4 text-emerald-500" />;
+      case 'security_alert':
+        return <ShieldAlert className="w-4 h-4 text-amber-500" />;
       default:
         return <Bell className="w-4 h-4 text-neutral-400" />;
     }
@@ -202,7 +206,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                       />
                     ) : actor?.avatar_url ? (
                       <img
-                        src={actor.avatar_url}
+                        src={resolveServerUrl(actor.avatar_url)}
                         alt="Actor"
                         className="w-10 h-10 rounded-2xl object-cover border border-neutral-200 dark:border-neutral-700"
                       />

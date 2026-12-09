@@ -10,6 +10,7 @@ import {
   saveCachedFollowingList,
 } from '@/src/lib/social-cache';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface FollowsListModalProps {
   isOpen: boolean;
@@ -276,7 +277,7 @@ export const FollowsListModal: React.FC<FollowsListModalProps> = ({
                   >
                     {user.avatar_url ? (
                       <img
-                        src={user.avatar_url}
+                        src={resolveServerUrl(user.avatar_url)}
                         alt={user.display_name}
                         className="w-10 h-10 rounded-2xl object-cover border border-neutral-200 dark:border-neutral-700 shrink-0"
                       />

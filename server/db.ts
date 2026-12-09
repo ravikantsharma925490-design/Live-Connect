@@ -575,6 +575,59 @@ db.exec(`
     PRIMARY KEY (user_id, target_id)
   );
   CREATE INDEX IF NOT EXISTS idx_dismissed_suggestions_user ON dismissed_suggestions(user_id);
+
+  CREATE TABLE IF NOT EXISTS passkeys (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    credential_id TEXT UNIQUE NOT NULL,
+    public_key TEXT NOT NULL,
+    counter INTEGER NOT NULL DEFAULT 0,
+    transports TEXT,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
+
+  CREATE TABLE IF NOT EXISTS webauthn_challenges (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NULL,
+    challenge TEXT NOT NULL,
+    type TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_exp ON webauthn_challenges(expires_at);
+
+  CREATE TABLE IF NOT EXISTS security_alerts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT,
+    device_label TEXT,
+    city TEXT,
+    created_at TEXT NOT NULL,
+    read_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_security_alerts_user ON security_alerts(user_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS user_security (
+    user_id TEXT PRIMARY KEY,
+    two_step_enabled INTEGER NOT NULL DEFAULT 0,
+    two_step_method TEXT NULL,
+    totp_secret_enc TEXT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS backup_codes (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_backup_codes_user ON backup_codes(user_id);
 `);
 
 export const SUPER_ADMIN_EMAIL = 'ravikantsharma92547@gmail.com';
@@ -606,6 +659,10 @@ ensureColumn('users', 'last_active_at', 'TEXT');
 ensureColumn('users', 'pin_hash', 'TEXT');
 ensureColumn('users', 'pin_failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('users', 'pin_locked_until', 'TEXT');
+ensureColumn('users', 'password_failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('users', 'password_locked_until', 'TEXT');
+ensureColumn('users', 'two_step_failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('users', 'two_step_locked_until', 'TEXT');
 
 ensureColumn('profiles', 'is_verified', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('profiles', 'phone_hash', 'TEXT');
@@ -631,7 +688,54 @@ ensureColumn('conversation_members', 'pinned_at', 'TEXT');
 ensureColumn('conversation_members', 'muted_until', 'TEXT');
 ensureColumn('conversation_members', 'is_muted_always', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('conversation_members', 'cleared_at', 'TEXT');
-ensureColumn('conversation_members', 'theme_id', "TEXT NOT NULL DEFAULT 'default'");
+ensureColumn('conversation_members', 'theme_id', 'TEXT NULL');
+
+// Safe idempotent migration: older schema had theme_id TEXT NOT NULL DEFAULT 'default';
+// rebuild conversation_members if theme_id is NOT NULL so NULL cleanly represents Default.
+try {
+  const cmCols = db.prepare('PRAGMA table_info(conversation_members)').all() as Array<{
+    name: string;
+    notnull?: number;
+  }>;
+  const themeCol = cmCols.find((c) => c.name === 'theme_id');
+  if (themeCol && Number(themeCol.notnull || 0) === 1) {
+    db.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE conversation_members_migrated (
+        conversation_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT DEFAULT 'member',
+        joined_at TEXT NOT NULL,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        pinned_at TEXT,
+        muted_until TEXT,
+        is_muted_always INTEGER NOT NULL DEFAULT 0,
+        cleared_at TEXT,
+        theme_id TEXT NULL,
+        PRIMARY KEY (conversation_id, user_id)
+      );
+      INSERT INTO conversation_members_migrated (
+        conversation_id, user_id, role, joined_at,
+        is_pinned, pinned_at, muted_until, is_muted_always, cleared_at, theme_id
+      )
+      SELECT
+        conversation_id, user_id, role, joined_at,
+        COALESCE(is_pinned, 0), pinned_at, muted_until, COALESCE(is_muted_always, 0), cleared_at,
+        CASE WHEN theme_id IS NULL OR theme_id = '' OR theme_id = 'default' THEN NULL ELSE theme_id END
+      FROM conversation_members;
+      DROP TABLE conversation_members;
+      ALTER TABLE conversation_members_migrated RENAME TO conversation_members;
+      CREATE INDEX IF NOT EXISTS idx_conv_members_user ON conversation_members(user_id);
+      CREATE INDEX IF NOT EXISTS idx_conv_members_user_pinned ON conversation_members(user_id, is_pinned, pinned_at);
+      COMMIT;
+    `);
+  }
+} catch (migErr: any) {
+  try {
+    db.exec('ROLLBACK');
+  } catch {}
+  console.warn('[DB Migration] conversation_members.theme_id nullable migration notice:', migErr?.message);
+}
 
 ensureColumn('conversations', 'disappearing_seconds', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('conversations', 'theme_id', "TEXT NOT NULL DEFAULT 'default'");
@@ -641,6 +745,12 @@ ensureColumn('family_messages', 'bubble_style', 'TEXT');
 
 ensureColumn('sessions', 'token_scope', "TEXT NOT NULL DEFAULT 'full'");
 ensureColumn('sessions', 'device_id', 'TEXT');
+ensureColumn('sessions', 'device_name', 'TEXT');
+ensureColumn('sessions', 'platform', 'TEXT');
+ensureColumn('sessions', 'user_agent', 'TEXT');
+ensureColumn('sessions', 'ip', 'TEXT');
+ensureColumn('sessions', 'city', 'TEXT');
+ensureColumn('sessions', 'last_active_at', 'TEXT');
 ensureColumn('user_otps', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
 
 ensureColumn('user_reports', 'family_id', 'TEXT');
@@ -875,6 +985,10 @@ export interface DbUserRow {
   pin_hash: string | null;
   pin_failed_attempts: number;
   pin_locked_until: string | null;
+  password_failed_attempts?: number;
+  password_locked_until?: string | null;
+  two_step_failed_attempts?: number;
+  two_step_locked_until?: string | null;
   last_device_id: string | null;
   created_at: string;
   updated_at: string;
@@ -1034,18 +1148,42 @@ export function formatProfile(
 
 // ---------- User & Session Helpers ----------
 
+export interface SessionDeviceMeta {
+  deviceName?: string | null;
+  platform?: string | null;
+  userAgent?: string | null;
+  ip?: string | null;
+  city?: string | null;
+}
+
 export function createSessionForUser(
   userId: string,
   ttlDays = 30,
   tokenScope: 'full' | 'appeal_only' = 'full',
-  deviceId?: string | null
+  deviceId?: string | null,
+  meta?: SessionDeviceMeta
 ) {
   const token = `lc_${crypto.randomBytes(32).toString('hex')}`;
   const now = new Date();
+  const nowIso = now.toISOString();
   const expiresAt = new Date(now.getTime() + ttlDays * 24 * 60 * 60 * 1000).toISOString();
   db.prepare(
-    'INSERT INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(token, userId, expiresAt, now.toISOString(), tokenScope, deviceId || null);
+    `INSERT INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    token,
+    userId,
+    expiresAt,
+    nowIso,
+    tokenScope,
+    deviceId || null,
+    meta?.deviceName ? String(meta.deviceName).slice(0, 120) : null,
+    meta?.platform ? String(meta.platform).slice(0, 32) : null,
+    meta?.userAgent ? String(meta.userAgent).slice(0, 500) : null,
+    meta?.ip ? String(meta.ip).slice(0, 64) : null,
+    meta?.city ? String(meta.city).slice(0, 120) : null,
+    nowIso
+  );
 
   if (deviceId) {
     db.prepare('UPDATE users SET last_device_id = ? WHERE id = ?').run(deviceId, userId);
@@ -1064,12 +1202,47 @@ export function revokeAllSessionsForUser(userId: string) {
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
 }
 
+export function revokeOtherSessionsForUser(userId: string, keepToken?: string | null): number {
+  if (!userId) return 0;
+  if (keepToken) {
+    const info = db
+      .prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?')
+      .run(userId, keepToken);
+    return Number(info?.changes || 0);
+  }
+  const info = db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  return Number(info?.changes || 0);
+}
+
+export function updateSessionLastActive(token: string, nowIso?: string) {
+  if (!token) return;
+  try {
+    db.prepare('UPDATE sessions SET last_active_at = ? WHERE token = ?').run(
+      nowIso || new Date().toISOString(),
+      token
+    );
+  } catch {}
+}
+
 export function getUserBySessionToken(token: string) {
   if (!token) return null;
   const sess = db
-    .prepare('SELECT token, user_id, expires_at, created_at, token_scope FROM sessions WHERE token = ?')
+    .prepare(
+      'SELECT token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, city, last_active_at FROM sessions WHERE token = ?'
+    )
     .get(token) as
-    | { token: string; user_id: string; expires_at: string; created_at?: string; token_scope?: string }
+    | {
+        token: string;
+        user_id: string;
+        expires_at: string;
+        created_at?: string;
+        token_scope?: string;
+        device_id?: string | null;
+        device_name?: string | null;
+        platform?: string | null;
+        city?: string | null;
+        last_active_at?: string | null;
+      }
     | undefined;
   if (!sess) return null;
   if (new Date(sess.expires_at).getTime() <= Date.now()) {
@@ -1086,6 +1259,11 @@ export function getUserBySessionToken(token: string) {
       expires_at: sess.expires_at,
       created_at: sess.created_at || undefined,
       token_scope: (sess.token_scope || 'full') as 'full' | 'appeal_only',
+      device_id: sess.device_id || null,
+      device_name: sess.device_name || null,
+      platform: sess.platform || null,
+      city: sess.city || null,
+      last_active_at: sess.last_active_at || sess.created_at || undefined,
     },
     userRow,
     user: formatAuthUser(userRow),
@@ -1466,6 +1644,11 @@ export function deleteAccountCompletely(userId: string, preserveBannedIdentifier
     );
   }
 
+  db.prepare('DELETE FROM passkeys WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM webauthn_challenges WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM user_security WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM backup_codes WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM security_alerts WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM admin_sessions WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM user_warnings WHERE user_id = ?').run(userId);

@@ -16,6 +16,7 @@ import { COUNTRIES, GENDER_OPTIONS } from '../profile/ProfileModal';
 import { FollowButton, FollowStatus } from '../profile/FollowButton';
 import { VerifiedBadge } from '../ui/VerifiedBadge';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface SearchTabProps {
   currentUser: Profile | null;
@@ -203,7 +204,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                       <div className="relative shrink-0 cursor-pointer" onClick={() => onViewProfile(user)}>
                         {user.avatar_url ? (
                           <img
-                            src={user.avatar_url}
+                            src={resolveServerUrl(user.avatar_url)}
                             alt={user.display_name}
                             className="w-12 h-12 rounded-2xl object-cover border border-neutral-200 dark:border-neutral-700"
                           />

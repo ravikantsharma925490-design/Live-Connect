@@ -3,6 +3,7 @@ import { Loader2, Phone, PhoneOff, Video } from 'lucide-react';
 import { Call } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface IncomingCallModalProps {
   incomingCall: Call | null;
@@ -61,7 +62,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
           <div className="relative z-10">
             {avatarUrl ? (
               <img
-                src={avatarUrl}
+                src={resolveServerUrl(avatarUrl)}
                 alt={displayName}
                 className="w-28 h-28 rounded-full object-cover border-4 border-neutral-800 shadow-2xl"
               />

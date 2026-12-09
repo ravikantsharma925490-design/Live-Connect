@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Bell, X, MessageSquare, Phone } from 'lucide-react';
 import { notificationService, PushNotificationPayload } from '@/src/lib/notification-service';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 export const PushBanner: React.FC = () => {
   const [currentNotification, setCurrentNotification] = useState<PushNotificationPayload | null>(null);
@@ -40,7 +41,7 @@ export const PushBanner: React.FC = () => {
           {currentNotification.icon &&
           (currentNotification.icon.startsWith('http') || currentNotification.icon.startsWith('/')) ? (
             <img
-              src={currentNotification.icon}
+              src={resolveServerUrl(currentNotification.icon)}
               alt=""
               className="w-10 h-10 rounded-xl object-cover border border-neutral-200 dark:border-neutral-700"
             />

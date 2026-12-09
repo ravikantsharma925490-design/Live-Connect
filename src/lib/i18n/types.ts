@@ -99,8 +99,42 @@ export type TranslationKeys = {
   'chat.themeSolid'?: string;
   'chat.themeGradient'?: string;
   'chat.themePattern'?: string;
+  'chat.themeGroup.solid'?: string;
+  'chat.themeGroup.gradient'?: string;
+  'chat.themeGroup.patterns'?: string;
+  'chat.themeGroup.love'?: string;
+  'chat.themeGroup.dogs'?: string;
+  'chat.themeGroup.cats'?: string;
+  'chat.themeGroup.animated'?: string;
+  'chat.themeNoCodeNeeded'?: string;
   'chat.themePreviewSent'?: string;
   'chat.themePreviewReceived'?: string;
+  'theme.default'?: string;
+  'theme.oceanBlue'?: string;
+  'theme.rosePink'?: string;
+  'theme.forestGreen'?: string;
+  'theme.sunsetOrange'?: string;
+  'theme.royalPurple'?: string;
+  'theme.gradSunset'?: string;
+  'theme.gradAurora'?: string;
+  'theme.gradCottonCandy'?: string;
+  'theme.gradMidnight'?: string;
+  'theme.patDoodles'?: string;
+  'theme.patStarsNight'?: string;
+  'theme.patCricket'?: string;
+  'theme.patFlowers'?: string;
+  'theme.loveHearts'?: string;
+  'theme.loveFloatingHearts'?: string;
+  'theme.loveRose'?: string;
+  'theme.dogsPawPrints'?: string;
+  'theme.dogsBonesBalls'?: string;
+  'theme.dogsPuppyFaces'?: string;
+  'theme.catsFaces'?: string;
+  'theme.catsYarnFish'?: string;
+  'theme.catsSleepy'?: string;
+  'theme.animFallingSnow'?: string;
+  'theme.animTwinklingStars'?: string;
+  'theme.animRain'?: string;
   'chat.blockConfirmDesc'?: string;
 
   // Screen Titles & Headers
@@ -330,9 +364,42 @@ export const EN_DICT: TranslationKeys = {
   'chat.disappearingNote': 'Applies to new messages sent in this chat.',
   'chat.themeSolid': 'Solid',
   'chat.themeGradient': 'Gradient',
-  'chat.themePattern': 'Pattern',
+  'chat.themePattern': 'Patterns',
+  'chat.themeGroup.solid': 'Solid',
+  'chat.themeGroup.gradient': 'Gradient',
+  'chat.themeGroup.patterns': 'Patterns',
+  'chat.themeGroup.love': 'Love',
+  'chat.themeGroup.dogs': 'Dogs',
+  'chat.themeGroup.cats': 'Cats',
+  'chat.themeGroup.animated': 'Animated',
   'chat.themePreviewSent': 'Looks awesome! Let’s use this theme.',
   'chat.themePreviewReceived': 'Hey! How does this chat look?',
+  'theme.default': 'Default',
+  'theme.oceanBlue': 'Ocean Blue',
+  'theme.rosePink': 'Rose Pink',
+  'theme.forestGreen': 'Forest Green',
+  'theme.sunsetOrange': 'Sunset Orange',
+  'theme.royalPurple': 'Royal Purple',
+  'theme.gradSunset': 'Sunset',
+  'theme.gradAurora': 'Aurora',
+  'theme.gradCottonCandy': 'Cotton Candy',
+  'theme.gradMidnight': 'Midnight',
+  'theme.patDoodles': 'Doodles',
+  'theme.patStarsNight': 'Stars Night',
+  'theme.patCricket': 'Cricket',
+  'theme.patFlowers': 'Flowers',
+  'theme.loveHearts': 'Hearts',
+  'theme.loveFloatingHearts': 'Floating Hearts',
+  'theme.loveRose': 'Rose Love',
+  'theme.dogsPawPrints': 'Paw Prints',
+  'theme.dogsBonesBalls': 'Bones and Balls',
+  'theme.dogsPuppyFaces': 'Puppy Faces',
+  'theme.catsFaces': 'Cat Faces',
+  'theme.catsYarnFish': 'Yarn and Fish',
+  'theme.catsSleepy': 'Sleepy Cats',
+  'theme.animFallingSnow': 'Falling Snow',
+  'theme.animTwinklingStars': 'Twinkling Stars',
+  'theme.animRain': 'Rain',
   'chat.blockConfirmDesc': 'Block this user? They will not be able to message or call you.',
   'title.messages': 'Messages',
   'title.callsAndContacts': 'Calls & Contacts',

@@ -3,7 +3,11 @@ import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import { LanguageProvider } from './lib/LanguageContext.tsx';
 import { initAppTheme } from './lib/theme.ts';
+import { installNativeNetworkPatch } from './lib/apiBaseUrl.ts';
+import { initClientDeviceMetadata } from './lib/passkeyClient.ts';
 import './index.css';
+
+installNativeNetworkPatch();
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -66,6 +70,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('orientationchange', setAppVh);
   setAppVh();
   initAppTheme();
+  void initClientDeviceMetadata();
 }
 
 createRoot(document.getElementById('root')!).render(

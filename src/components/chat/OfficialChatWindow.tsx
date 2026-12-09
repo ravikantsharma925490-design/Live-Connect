@@ -14,6 +14,7 @@ import {
   isDifferentDay,
   formatTime,
 } from '@/src/lib/utils';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface OfficialChatWindowProps {
   messages: OfficialMessage[];
@@ -224,14 +225,14 @@ export const OfficialChatWindow: React.FC<OfficialChatWindowProps> = ({
                         type="button"
                         onClick={() =>
                           setViewerImage({
-                            url: msg.imageUrl!,
+                            url: resolveServerUrl(msg.imageUrl!),
                             caption: msg.text || undefined,
                           })
                         }
                         className="block w-full bg-neutral-100 dark:bg-neutral-800 overflow-hidden cursor-pointer focus:outline-none"
                       >
                         <img
-                          src={msg.imageUrl}
+                          src={resolveServerUrl(msg.imageUrl)}
                           alt="Official attachment"
                           className="w-full max-h-80 object-cover hover:opacity-95 transition-opacity"
                         />

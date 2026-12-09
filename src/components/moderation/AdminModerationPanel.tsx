@@ -33,6 +33,7 @@ import { ModerationTemplatesModal } from './ModerationTemplatesModal';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getStoredAdminSessionToken } from '@/src/lib/admin/adminApi';
 import { getReportCategoryMeta } from '@/src/lib/reportCategories';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface AdminModerationPanelProps {
   isOpen: boolean;
@@ -1102,7 +1103,7 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({ isOp
                         {ap.verification_doc_url && (
                           <div className="pt-1.5 flex items-center gap-2">
                             <img
-                              src={ap.verification_doc_url}
+                              src={resolveServerUrl(ap.verification_doc_url)}
                               alt="Uploaded Verification"
                               className="h-20 rounded-lg border border-neutral-200 dark:border-neutral-700 object-cover"
                             />

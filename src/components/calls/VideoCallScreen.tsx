@@ -14,6 +14,7 @@ import { ActiveCallState, ConnectionState } from '@/src/types';
 import { cn, formatDuration, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { NetworkQualityIndicator } from './NetworkQualityIndicator';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 interface VideoCallScreenProps {
   activeCallState?: ActiveCallState;
@@ -138,7 +139,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
               <div className="absolute -inset-4 rounded-full bg-blue-500/20 animate-ping" />
               {avatarUrl ? (
                 <img
-                  src={avatarUrl}
+                  src={resolveServerUrl(avatarUrl)}
                   alt={displayName}
                   className="w-28 h-28 rounded-full object-cover border-4 border-neutral-800 shadow-2xl relative z-10"
                 />

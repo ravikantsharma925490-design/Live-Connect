@@ -18,6 +18,7 @@ import { Profile, CallType, Conversation } from '@/src/types';
 import { CallHistoryItem } from '@/src/hooks/useCallHistory';
 import { cn, formatTimestamp, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
 export interface CallsTabProps {
   currentUser: Profile | null;
@@ -307,7 +308,7 @@ export const CallsTab: React.FC<CallsTabProps> = ({
                       >
                         {peer?.avatar_url ? (
                           <img
-                            src={peer.avatar_url}
+                            src={resolveServerUrl(peer.avatar_url)}
                             alt={peerName}
                             className="w-12 h-12 rounded-full object-cover border border-neutral-200 dark:border-neutral-700"
                           />

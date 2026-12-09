@@ -14,7 +14,15 @@ import {
   User as FirebaseUser,
 } from 'firebase/auth';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { AccountStatus, AuthSession, AuthUser, Profile, SelfProfileMeta } from '@/src/types';
+import {
+  AccountStatus,
+  AuthSession,
+  AuthUser,
+  Profile,
+  SavedLoginHint,
+  SelfProfileMeta,
+  TwoStepChallengePayload,
+} from '@/src/types';
 import {
   auth,
   db,
@@ -46,6 +54,24 @@ import { getClientDeviceId } from '@/src/lib/deviceId';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
 import { fetchMyBubbleStyle, saveMyBubbleStyle, setCachedBubbleStyle } from '@/src/lib/bubbleStyleApi';
 import { DEFAULT_BUBBLE_ID } from '@/src/lib/chatBubbles';
+import {
+  authenticatePasskeyClient,
+  getCachedDeviceLabel,
+  getClientPlatform,
+} from '@/src/lib/passkeyClient';
+import {
+  clearSavedLoginHint,
+  getSavedLoginHint,
+  isSaveLoginInfoEnabled,
+  saveLoginHint,
+} from '@/src/lib/saveLoginInfo';
+import {
+  finishPasskeyLoginApi,
+  issueFirebaseSessionApi,
+  resendTwoStepOtpApi,
+  startPasskeyLoginApi,
+  verifyTwoStepChallengeApi,
+} from '@/src/lib/securityApi';
 
 export const SESSION_STORAGE_KEY = 'liveconnect_session_token';
 export const APPEAL_TOKEN_STORAGE_KEY = 'liveconnect_appeal_token';
@@ -104,8 +130,12 @@ function setStoredAppealToken(token: string | null) {
 }
 
 function buildAuthHeaders(token?: string | null, extra?: Record<string, string>): Record<string, string> {
+  const storedSessionTok = getStoredToken();
   return {
     'x-device-id': getClientDeviceId(),
+    'x-device-name': getCachedDeviceLabel(),
+    'x-device-platform': getClientPlatform(),
+    ...(storedSessionTok ? { 'x-session-token': storedSessionTok } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(extra || {}),
   };
@@ -309,10 +339,13 @@ export function useAuth() {
   const [restoredNoticePending, setRestoredNoticePending] = useState(false);
   const [selfMeta, setSelfMeta] = useState<SelfProfileMeta | null>(null);
   const [selfMetaLoading, setSelfMetaLoading] = useState(false);
+  const [twoStepChallenge, setTwoStepChallenge] = useState<TwoStepChallengePayload | null>(null);
+  const [savedLoginHint, setSavedLoginHint] = useState<SavedLoginHint | null>(() => getSavedLoginHint());
   const profileRef = useRef<Profile | null>(profile);
   const suspensionInfoRef = useRef<SuspensionInfo | null>(suspensionInfo);
   const ipSyncedUserRef = useRef<string | null>(null);
   const signupInProgressRef = useRef<boolean>(false);
+  const interactiveLoginRef = useRef<boolean>(false);
   suspensionInfoRef.current = suspensionInfo;
 
   const updateProfileState = useCallback((newProf: Profile | null) => {
@@ -362,6 +395,38 @@ export function useAuth() {
       ipSyncedUserRef.current = null;
     },
     [updateProfileState, updateUserState]
+  );
+
+  const dismissSavedLoginHint = useCallback(() => {
+    clearSavedLoginHint();
+    setSavedLoginHint(null);
+  }, []);
+
+  const persistLoginHintIfAllowed = useCallback(
+    (u: AuthUser | null | undefined, p: Profile | null | undefined, provider: 'google' | 'password') => {
+      if (!isSaveLoginInfoEnabled()) {
+        clearSavedLoginHint();
+        setSavedLoginHint(null);
+        return;
+      }
+      if (!u?.id) return;
+      saveLoginHint({
+        userId: u.id,
+        displayName:
+          p?.display_name ||
+          u.user_metadata?.display_name ||
+          u.user_metadata?.full_name ||
+          p?.username ||
+          u.email ||
+          'LiveConnect User',
+        username: p?.username || u.user_metadata?.username || null,
+        email: u.email || p?.email || null,
+        avatarUrl: p?.avatar_url || u.user_metadata?.avatar_url || u.user_metadata?.picture || null,
+        provider,
+      });
+      setSavedLoginHint(getSavedLoginHint());
+    },
+    []
   );
 
   const loadSelfMetaAndSyncLocation = useCallback(
@@ -576,16 +641,25 @@ export function useAuth() {
         setOnboardingUser(data.user);
       }
 
+      if (data.user) {
+        const providerHint =
+          String(data.user?.auth_provider || '').includes('google') ? 'google' : 'password';
+        persistLoginHintIfAllowed(data.user, data.profile || null, providerHint);
+      }
+
       if (data.restoredNoticePending) {
         setRestoredNoticePending(true);
       }
       setAuthError(null);
     },
-    [enterSuspensionState, updateProfileState, updateUserState]
+    [enterSuspensionState, persistLoginHintIfAllowed, updateProfileState, updateUserState]
   );
 
   const resolveFirebaseUser = useCallback(
-    async (fbUser: FirebaseUser, options?: { silent?: boolean }) => {
+    async (
+      fbUser: FirebaseUser,
+      options?: { silent?: boolean; interactive?: boolean; provider?: 'google' | 'password' }
+    ): Promise<{ two_step_required?: boolean } | void> => {
       const hasSameUserProfile = Boolean(profileRef.current && profileRef.current.id === fbUser.uid);
       if (!options?.silent && !hasSameUserProfile) {
         setProfileCheckPending(true);
@@ -678,6 +752,29 @@ export function useAuth() {
           return;
         }
 
+        // Track SQLite session + enforce PART D 2-step verification on interactive logins
+        try {
+          const fbSessRes = await issueFirebaseSessionApi(
+            token,
+            Boolean(options?.interactive),
+            getStoredToken()
+          );
+          if (fbSessRes?.two_step_required && options?.interactive) {
+            await firebaseSignOut(auth).catch(() => {});
+            clearAuthState(false);
+            setTwoStepChallenge({
+              method: fbSessRes.method,
+              challengeToken: fbSessRes.challengeToken,
+              userId: fbSessRes.userId || fbUser.uid,
+              emailHint: fbSessRes.emailHint || fbUser.email || null,
+            });
+            return { two_step_required: true };
+          }
+          if (fbSessRes?.session?.access_token) {
+            setStoredToken(fbSessRes.session.access_token);
+          }
+        } catch {}
+
         const mappedUser = {
           ...mapFirebaseUserToAuthUser(fbUser, privInfo?.email, privInfo?.phoneNumber),
           admin_role: privInfo?.adminRole || 'none',
@@ -706,6 +803,14 @@ export function useAuth() {
           setNeedsOnboarding(false);
           setOnboardingUser(null);
           setAuthError(null);
+          const hasGoogleProv = Boolean(
+            fbUser.providerData?.some((p) => p.providerId === 'google.com')
+          );
+          persistLoginHintIfAllowed(
+            mappedUser,
+            mergedProf,
+            options?.provider || (hasGoogleProv ? 'google' : 'password')
+          );
 
           await loadSelfMetaAndSyncLocation(fbUser.uid, token, privInfo, mergedProf);
 
@@ -826,9 +931,14 @@ export function useAuth() {
     }, 2500);
 
     getRedirectResult(auth)
-      .then((res) => {
+      .then(async (res) => {
         if (res?.user) {
-          void resolveFirebaseUser(res.user);
+          interactiveLoginRef.current = true;
+          try {
+            await resolveFirebaseUser(res.user, { interactive: true, provider: 'google' });
+          } finally {
+            interactiveLoginRef.current = false;
+          }
         }
       })
       .catch((err: any) => {
@@ -837,15 +947,23 @@ export function useAuth() {
         }
       });
 
+    const onForceLogout = async () => {
+      await firebaseSignOut(auth).catch(() => {});
+      clearAuthState(false);
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('liveconnect_force_logout', onForceLogout);
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       clearTimeout(safetyTimer);
       if (fbUser) {
-        if (signupInProgressRef.current) {
+        if (signupInProgressRef.current || interactiveLoginRef.current) {
           return;
         }
         await resolveFirebaseUser(fbUser);
       } else {
-        if (signupInProgressRef.current) {
+        if (signupInProgressRef.current || interactiveLoginRef.current) {
           return;
         }
         const token = getStoredToken() || getStoredAppealToken();
@@ -936,6 +1054,9 @@ export function useAuth() {
       clearTimeout(safetyTimer);
       clearInterval(banCheckInterval);
       unsubscribe();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('liveconnect_force_logout', onForceLogout);
+      }
     };
   }, [clearAuthState, enterSuspensionState, refreshProfile, resolveFirebaseUser]);
 
@@ -1228,9 +1349,16 @@ export function useAuth() {
     setAuthError(null);
 
     if (!payload?.credential && !payload?.accessToken) {
+      interactiveLoginRef.current = true;
       try {
         const result = await signInWithPopup(auth, googleProvider);
-        await resolveFirebaseUser(result.user);
+        const resolved = await resolveFirebaseUser(result.user, {
+          interactive: true,
+          provider: 'google',
+        });
+        if (resolved?.two_step_required) {
+          return { success: false, two_step_required: true };
+        }
         return { success: true, user: result.user };
       } catch (err: any) {
         const code = err?.code || '';
@@ -1269,6 +1397,8 @@ export function useAuth() {
         const msg = err?.message || 'Failed to sign in with Google.';
         setAuthError(msg);
         return { success: false, code, error: msg };
+      } finally {
+        interactiveLoginRef.current = false;
       }
     }
 
@@ -1278,6 +1408,15 @@ export function useAuth() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (data?.two_step_required) {
+      setTwoStepChallenge({
+        method: data.method,
+        challengeToken: data.challengeToken,
+        userId: data.userId,
+        emailHint: data.emailHint || null,
+      });
+      return { success: false, two_step_required: true };
+    }
     if (!res.ok || !data.success) {
       if (data.banned) {
         enterSuspensionState(data);
@@ -1346,6 +1485,13 @@ export function useAuth() {
       } catch {}
     }
     clearAuthState(false);
+    setTwoStepChallenge(null);
+    if (!isSaveLoginInfoEnabled()) {
+      clearSavedLoginHint();
+      setSavedLoginHint(null);
+    } else {
+      setSavedLoginHint(getSavedLoginHint());
+    }
     setBannedUntilDate(null);
     setRestoredNoticePending(false);
   };
@@ -1837,9 +1983,16 @@ export function useAuth() {
 
     if (cleanId.includes('@')) {
       const cleanEmail = cleanId.toLowerCase();
+      interactiveLoginRef.current = true;
       try {
         const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-        await resolveFirebaseUser(cred.user);
+        const resolved = await resolveFirebaseUser(cred.user, {
+          interactive: true,
+          provider: 'password',
+        });
+        if (resolved?.two_step_required) {
+          return { success: false, two_step_required: true };
+        }
         return { success: true };
       } catch (fbErr: any) {
         const code = fbErr?.code || '';
@@ -1849,7 +2002,7 @@ export function useAuth() {
         if (code === 'auth/user-disabled') {
           throw new Error('This account has been disabled.');
         }
-        // Check backend for ban status or legacy SQLite-only account
+        // Check backend for ban status, local-password Google user, 2-step, or legacy SQLite account
         const res = await fetch('/api/auth/login-with-username', {
           method: 'POST',
           headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
@@ -1860,14 +2013,28 @@ export function useAuth() {
           enterSuspensionState(data);
           return { success: false, banned: true, error: data.error };
         }
-        if (res.ok && data?.success && !data.isFirebaseAccount && data.session) {
+        if (data?.two_step_required) {
+          setTwoStepChallenge({
+            method: data.method,
+            challengeToken: data.challengeToken,
+            userId: data.userId,
+            emailHint: data.emailHint || cleanEmail,
+          });
+          return { success: false, two_step_required: true };
+        }
+        if (res.ok && data?.success && data.session) {
           applyServerAuthPayload(data);
+          if (data.profile && data.user?.id) {
+            await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
+          }
           return { success: true };
         }
         throw new Error(
           data?.error ||
             'Invalid email or password. If you signed up with Google, use Continue with Google or click Forgot Password.'
         );
+      } finally {
+        interactiveLoginRef.current = false;
       }
     } else {
       const res = await fetch('/api/auth/login-with-username', {
@@ -1880,23 +2047,105 @@ export function useAuth() {
         enterSuspensionState(data);
         return { success: false, banned: true, error: data.error };
       }
+      if (data?.two_step_required) {
+        setTwoStepChallenge({
+          method: data.method,
+          challengeToken: data.challengeToken,
+          userId: data.userId,
+          emailHint: data.emailHint || null,
+        });
+        return { success: false, two_step_required: true };
+      }
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Invalid username or password.');
       }
 
-      if (data.isFirebaseAccount && data.email) {
-        const cred = await signInWithEmailAndPassword(auth, data.email, password);
-        await resolveFirebaseUser(cred.user);
-        return { success: true };
+      if (data.isFirebaseAccount && data.email && !data.localPasswordVerified) {
+        interactiveLoginRef.current = true;
+        try {
+          const cred = await signInWithEmailAndPassword(auth, data.email, password);
+          const resolved = await resolveFirebaseUser(cred.user, {
+            interactive: true,
+            provider: 'password',
+          });
+          if (resolved?.two_step_required) {
+            return { success: false, two_step_required: true };
+          }
+          return { success: true };
+        } catch (fbErr: any) {
+          // If server verified local SQLite password (e.g. set via Set password), fall through cleanly if session issued
+          if (!data.session) {
+            throw fbErr;
+          }
+        } finally {
+          interactiveLoginRef.current = false;
+        }
       }
 
       if (data.session) {
         applyServerAuthPayload(data);
+        if (data.profile && data.user?.id) {
+          await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
+        }
         return { success: true };
       }
       throw new Error('Could not complete sign-in. Please try again.');
     }
   };
+
+  const completeTwoStepLogin = useCallback(
+    async (code: string, isBackupCode: boolean) => {
+      if (!twoStepChallenge) {
+        throw new Error('2-step verification session expired. Please log in again.');
+      }
+      const data = await verifyTwoStepChallengeApi(twoStepChallenge.challengeToken, code, isBackupCode);
+      if (data?.banned) {
+        setTwoStepChallenge(null);
+        enterSuspensionState(data);
+        return { success: false, banned: true };
+      }
+      setTwoStepChallenge(null);
+      applyServerAuthPayload(data);
+      if (data?.profile && data?.user?.id && data?.session?.access_token) {
+        await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
+      }
+      return { success: true };
+    },
+    [applyServerAuthPayload, enterSuspensionState, loadSelfMetaAndSyncLocation, twoStepChallenge]
+  );
+
+  const resendTwoStepOtp = useCallback(async () => {
+    if (!twoStepChallenge) {
+      throw new Error('2-step verification session expired. Please log in again.');
+    }
+    return await resendTwoStepOtpApi(twoStepChallenge.challengeToken);
+  }, [twoStepChallenge]);
+
+  const clearTwoStepChallenge = useCallback(() => {
+    setTwoStepChallenge(null);
+    setAuthError(null);
+  }, []);
+
+  const loginWithPasskey = useCallback(async () => {
+    setAuthError(null);
+    const { challengeId, options } = await startPasskeyLoginApi();
+    const assertion = await authenticatePasskeyClient(options);
+    const data = await finishPasskeyLoginApi(challengeId, assertion);
+    if (data?.banned) {
+      enterSuspensionState(data);
+      return { success: false, banned: true, error: data.error };
+    }
+    setTwoStepChallenge(null);
+    applyServerAuthPayload(data);
+    if (data?.profile && data?.user?.id && data?.session?.access_token) {
+      await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
+    }
+    return { success: true };
+  }, [applyServerAuthPayload, enterSuspensionState, loadSelfMetaAndSyncLocation]);
+
+  const refreshSavedLoginHint = useCallback(() => {
+    setSavedLoginHint(getSavedLoginHint());
+  }, []);
 
   const sendPasswordResetLink = async (identifier: string) => {
     setAuthError(null);
@@ -2006,6 +2255,14 @@ export function useAuth() {
     updateProfile,
     updateBubbleStyle,
     refreshProfile,
+    twoStepChallenge,
+    completeTwoStepLogin,
+    resendTwoStepOtp,
+    clearTwoStepChallenge,
+    loginWithPasskey,
+    savedLoginHint,
+    dismissSavedLoginHint,
+    refreshSavedLoginHint,
   };
 }
 

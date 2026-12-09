@@ -69,6 +69,9 @@ interface ProfileTabProps {
   socialMediaHandles?: SocialMediaHandleItem[];
   onRefreshSocialHandles?: () => Promise<void> | void;
   onOpenBubblePicker?: () => void;
+  unreadSecurityAlertsCount?: number;
+  onSecurityAlertsCountChange?: (count: number) => void;
+  onSaveLoginInfoToggleChanged?: () => void;
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({
@@ -97,6 +100,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   socialMediaHandles,
   onRefreshSocialHandles,
   onOpenBubblePicker,
+  unreadSecurityAlertsCount = 0,
+  onSecurityAlertsCountChange,
+  onSaveLoginInfoToggleChanged,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
@@ -293,6 +299,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           onOpenHelpCenter={() => handleOpenHelpCenter('default')}
           socialMediaHandles={socialMediaHandles}
           onRefreshSocialHandles={onRefreshSocialHandles}
+          unreadSecurityAlertsCount={unreadSecurityAlertsCount}
+          onSecurityAlertsCountChange={onSecurityAlertsCountChange}
+          onSaveLoginInfoToggleChanged={onSaveLoginInfoToggleChanged}
           onSignOut={onSignOut}
         />
       ) : (
@@ -323,9 +332,12 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                 onClick={() => setShowSettingsPrivacy(true)}
                 aria-label="Settings and Privacy"
                 title="Settings & Privacy"
-                className="p-2.5 rounded-2xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 transition-colors cursor-pointer"
+                className="relative p-2.5 rounded-2xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 transition-colors cursor-pointer"
               >
                 <Menu className="w-5 h-5" />
+                {unreadSecurityAlertsCount > 0 && (
+                  <span className="absolute -top-1 -end-1 w-2.5 h-2.5 rounded-full bg-blue-600 ring-2 ring-white dark:ring-neutral-900" />
+                )}
               </button>
             </div>
           </header>
