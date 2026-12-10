@@ -102,6 +102,7 @@ interface AccountSecuritySubViewsProps {
   pendingSetPasswordToken: string | null;
   onConsumeSetPasswordToken: () => void;
   onRefreshSecurityState: () => Promise<void>;
+  onPatchSecurityState?: (patch: Partial<AccountSecurityState>) => void;
   onUpdateUnreadCount: (count: number) => void;
   onRequestStepUp: (req: StepUpRequest) => void;
   onSignOut: () => void;
@@ -140,7 +141,7 @@ type SecuritySubViewCacheEntry = {
     hasPassword: boolean;
     unusedBackupCodesCount: number;
   };
-  backupCodesCount?: { unusedCount: number; totalCount: number };
+  backupCodesCount?: { unusedCount: number; totalCount: number; codes?: string[] };
 };
 
 const subViewCacheByUser = new Map<string, SecuritySubViewCacheEntry>();
@@ -169,6 +170,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
   pendingSetPasswordToken,
   onConsumeSetPasswordToken,
   onRefreshSecurityState,
+  onPatchSecurityState,
   onUpdateUnreadCount,
   onRequestStepUp,
   onSignOut,
@@ -252,14 +254,16 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     copiedKey?: boolean;
   } | null>(null);
 
-  const [backupCodesCount, setBackupCodesCount] = useState<{ unusedCount: number; totalCount: number } | null>(
-    () => initialCache.backupCodesCount || null
-  );
+  const [backupCodesCount, setBackupCodesCount] = useState<{
+    unusedCount: number;
+    totalCount: number;
+    codes?: string[];
+  } | null>(() => initialCache.backupCodesCount || null);
   const [backupCodesLoading, setBackupCodesLoading] = useState(false);
   const [backupCodesBusy, setBackupCodesBusy] = useState(false);
   const [oneTimeBackupCodes, setOneTimeBackupCodes] = useState<string[] | null>(null);
-  const [savedBackupCodesChecked, setSavedBackupCodesChecked] = useState(false);
   const [copiedBackupCodes, setCopiedBackupCodes] = useState(false);
+  const [copiedViewBackupCodes, setCopiedViewBackupCodes] = useState(false);
   const [backupMsg, setBackupMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Load view-specific data once per view switch (instant from cache, silent background refresh)
@@ -732,17 +736,39 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           setTwoStepBusy(true);
           try {
             await disableTwoStepApi(stepUpToken);
-            const fresh = await getTwoStepStatusApi();
             const cache = getUserSubViewCache(currentUser.id);
-            cache.twoStepStatus = fresh;
-            cache.backupCodesCount = { unusedCount: 0, totalCount: 0 };
-            setTwoStepStatus(fresh);
-            setBackupCodesCount({ unusedCount: 0, totalCount: 0 });
-            await onRefreshSecurityState();
+            const optimistic = {
+              enabled: false,
+              method: null,
+              totpAvailable: twoStepStatus.totpAvailable,
+              smtpAvailable: twoStepStatus.smtpAvailable,
+              hasPassword: twoStepStatus.hasPassword,
+              unusedBackupCodesCount: 0,
+            };
+            cache.twoStepStatus = optimistic;
+            cache.backupCodesCount = { unusedCount: 0, totalCount: 0, codes: [] };
+            setTwoStepStatus(optimistic);
+            setBackupCodesCount({ unusedCount: 0, totalCount: 0, codes: [] });
+            onPatchSecurityState?.({
+              twoStepEnabled: false,
+              twoStepMethod: null,
+              unusedBackupCodesCount: 0,
+            });
             setTwoStepMsg({
               type: 'ok',
               text: t('security.twoStepTurnedOff', '2-step verification turned off.'),
             });
+            try {
+              const fresh = await getTwoStepStatusApi();
+              cache.twoStepStatus = fresh;
+              setTwoStepStatus(fresh);
+              onPatchSecurityState?.({
+                twoStepEnabled: fresh.enabled,
+                twoStepMethod: fresh.method,
+                unusedBackupCodesCount: fresh.unusedBackupCodesCount,
+              });
+            } catch {}
+            void onRefreshSecurityState();
           } catch (err: any) {
             setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to turn off 2-step verification.' });
           } finally {
@@ -814,17 +840,58 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setupToken: twoStepSetup.totpData?.setupToken,
         totpCode: twoStepSetup.totpCode,
       });
-      setTwoStepSetup(null);
-      setSavedBackupCodesChecked(false);
-      setCopiedBackupCodes(false);
-      setOneTimeBackupCodes(res.backupCodes || []);
-      const fresh = await getTwoStepStatusApi();
+      const enabledCount = res.unusedBackupCodesCount ?? (res.backupCodes?.length || 10);
+      const generatedCodes = res.backupCodes || [];
       const cache = getUserSubViewCache(currentUser.id);
-      cache.twoStepStatus = fresh;
-      cache.backupCodesCount = { unusedCount: fresh.unusedBackupCodesCount, totalCount: 10 };
-      setTwoStepStatus(fresh);
-      setBackupCodesCount({ unusedCount: fresh.unusedBackupCodesCount, totalCount: 10 });
-      await onRefreshSecurityState();
+      const optimisticStatus = {
+        enabled: true,
+        method: res.method,
+        totpAvailable: twoStepStatus?.totpAvailable ?? Boolean(securityState?.totpAvailable),
+        smtpAvailable: twoStepStatus?.smtpAvailable ?? Boolean(securityState?.smtpAvailable),
+        hasPassword: twoStepStatus?.hasPassword ?? Boolean(securityState?.hasPassword),
+        unusedBackupCodesCount: enabledCount,
+      };
+      cache.twoStepStatus = optimisticStatus;
+      cache.backupCodesCount = {
+        unusedCount: enabledCount,
+        totalCount: enabledCount,
+        codes: generatedCodes,
+      };
+      setTwoStepStatus(optimisticStatus);
+      setBackupCodesCount({
+        unusedCount: enabledCount,
+        totalCount: enabledCount,
+        codes: generatedCodes,
+      });
+      onPatchSecurityState?.({
+        twoStepEnabled: true,
+        twoStepMethod: res.method,
+        unusedBackupCodesCount: enabledCount,
+      });
+      setTwoStepSetup(null);
+      setCopiedBackupCodes(false);
+      setOneTimeBackupCodes(generatedCodes);
+      try {
+        const fresh = await getTwoStepStatusApi();
+        cache.twoStepStatus = fresh;
+        cache.backupCodesCount = {
+          unusedCount: fresh.unusedBackupCodesCount,
+          totalCount: Math.max(fresh.unusedBackupCodesCount, 10),
+          codes: generatedCodes,
+        };
+        setTwoStepStatus(fresh);
+        setBackupCodesCount({
+          unusedCount: fresh.unusedBackupCodesCount,
+          totalCount: Math.max(fresh.unusedBackupCodesCount, 10),
+          codes: generatedCodes,
+        });
+        onPatchSecurityState?.({
+          twoStepEnabled: fresh.enabled,
+          twoStepMethod: fresh.method,
+          unusedBackupCodesCount: fresh.unusedBackupCodesCount,
+        });
+      } catch {}
+      void onRefreshSecurityState();
     } catch (err: any) {
       setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to enable 2-step verification.' });
     } finally {
@@ -842,13 +909,25 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setBackupCodesBusy(true);
         try {
           const res = await regenerateBackupCodesApi(stepUpToken);
-          setSavedBackupCodesChecked(false);
+          const generatedCodes = res.backupCodes || [];
+          const count = generatedCodes.length || 10;
+          const cache = getUserSubViewCache(currentUser.id);
+          cache.backupCodesCount = { unusedCount: count, totalCount: count, codes: generatedCodes };
+          if (cache.twoStepStatus) {
+            cache.twoStepStatus = { ...cache.twoStepStatus, unusedBackupCodesCount: count };
+            setTwoStepStatus(cache.twoStepStatus);
+          }
+          setBackupCodesCount({ unusedCount: count, totalCount: count, codes: generatedCodes });
+          onPatchSecurityState?.({ unusedBackupCodesCount: count });
           setCopiedBackupCodes(false);
-          setOneTimeBackupCodes(res.backupCodes || []);
-          const fresh = await getBackupCodesStatusApi();
-          getUserSubViewCache(currentUser.id).backupCodesCount = fresh;
-          setBackupCodesCount(fresh);
-          await onRefreshSecurityState();
+          setOneTimeBackupCodes(generatedCodes);
+          try {
+            const fresh = await getBackupCodesStatusApi();
+            cache.backupCodesCount = fresh;
+            setBackupCodesCount(fresh);
+            onPatchSecurityState?.({ unusedBackupCodesCount: fresh.unusedCount });
+          } catch {}
+          void onRefreshSecurityState();
         } catch (err: any) {
           setBackupMsg({ type: 'err', text: err?.message || 'Failed to regenerate backup codes.' });
         } finally {
@@ -878,22 +957,28 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     } catch {}
   };
 
-  // ==================== SHARED ONE-TIME BACKUP CODES MODAL ====================
+  // ==================== SHARED BACKUP CODES MODAL ====================
   const backupCodesOverlay = oneTimeBackupCodes && (
-    <div className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-xs p-0 sm:p-4 animate-in fade-in">
-      <div className="w-full sm:max-w-md bg-white dark:bg-neutral-900 border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden p-5 sm:p-6 space-y-4">
+    <div
+      className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-xs p-0 sm:p-4 animate-in fade-in"
+      onClick={() => setOneTimeBackupCodes(null)}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full sm:max-w-md bg-white dark:bg-neutral-900 border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden p-5 sm:p-6 space-y-4"
+      >
         <div className="flex items-start gap-3">
           <div className="p-2.5 rounded-2xl bg-amber-500/10 text-amber-500 shrink-0">
             <KeyRound className="w-5 h-5" />
           </div>
           <div>
             <h3 className="text-base font-extrabold text-neutral-900 dark:text-neutral-100">
-              {t('security.saveYourBackupCodes', 'Save your backup codes')}
+              {t('security.yourBackupCodes', 'Your backup codes')}
             </h3>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
               {t(
-                'security.backupCodesShownOnceDesc',
-                'These 10 codes are shown only once. Each code can be used once to log in if you lose your 2-step method.'
+                'security.backupCodesViewAnytimeDesc',
+                'Each code can be used once to log in if you lose your 2-step method. You can view your unused codes anytime in Security > Backup codes.'
               )}
             </p>
           </div>
@@ -936,25 +1021,12 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           </button>
         </div>
 
-        <label className="flex items-center gap-2.5 cursor-pointer select-none pt-1">
-          <input
-            type="checkbox"
-            checked={savedBackupCodesChecked}
-            onChange={(e) => setSavedBackupCodesChecked(e.target.checked)}
-            className="w-4 h-4 rounded accent-blue-600 cursor-pointer shrink-0"
-          />
-          <span className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-            {t('security.savedCodesCheck', 'I saved these backup codes in a safe place')}
-          </span>
-        </label>
-
         <button
           type="button"
-          disabled={!savedBackupCodesChecked}
           onClick={() => setOneTimeBackupCodes(null)}
-          className="w-full h-11 rounded-2xl bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-sm font-bold transition-colors cursor-pointer"
+          className="w-full h-11 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold transition-colors cursor-pointer"
         >
-          {t('security.iSavedThem', 'I saved them')}
+          {t('action.done', 'Done')}
         </button>
       </div>
     </div>
@@ -1906,6 +1978,8 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
   }
 
   // ==================== VIEW: PART D2 BACKUP CODES ====================
+  const activeBackupCodes = backupCodesCount?.codes || [];
+
   return (
     <div className="space-y-4">
       {backupCodesOverlay}
@@ -1944,7 +2018,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
               {t(
                 'security.backupCodesExplain',
-                'Single-use 8-character recovery codes for 2-step login. Used codes are never replaced automatically.'
+                'Single-use 8-character recovery codes for 2-step login. Used codes are automatically removed.'
               )}
             </p>
           </div>
@@ -1955,13 +2029,69 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             <Loader2 className="w-5 h-5 animate-spin text-blue-500" />
           </div>
         ) : (
-          <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/40 border border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
-            <span className="text-xs font-semibold text-neutral-600 dark:text-neutral-300">
-              {t('security.unusedBackupCodes', 'Unused backup codes remaining')}
-            </span>
-            <span className="text-base font-extrabold text-neutral-900 dark:text-neutral-100">
-              {backupCodesCount?.unusedCount ?? 0} / 10
-            </span>
+          <div className="space-y-3">
+            <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/40 border border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
+              <span className="text-xs font-semibold text-neutral-600 dark:text-neutral-300">
+                {t('security.unusedBackupCodes', 'Unused backup codes remaining')}
+              </span>
+              <span className="text-base font-extrabold text-neutral-900 dark:text-neutral-100">
+                {backupCodesCount?.unusedCount ?? 0} / 10
+              </span>
+            </div>
+
+            {activeBackupCodes.length > 0 ? (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2 p-3.5 rounded-2xl bg-neutral-100 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
+                  {activeBackupCodes.map((code) => (
+                    <div
+                      key={code}
+                      className="py-1.5 px-2.5 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200/80 dark:border-neutral-800 text-center font-mono text-xs font-bold text-neutral-900 dark:text-neutral-100 tracking-wider select-all"
+                    >
+                      {code}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(activeBackupCodes.join('\n'));
+                        setCopiedViewBackupCodes(true);
+                        setTimeout(() => setCopiedViewBackupCodes(false), 2000);
+                      } catch {}
+                    }}
+                    className="h-10 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-xs font-bold text-neutral-800 dark:text-neutral-100 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedViewBackupCodes ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {copiedViewBackupCodes ? t('action.copied', 'Copied') : t('security.copyCodes', 'Copy codes')}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => downloadBackupCodesFile(activeBackupCodes)}
+                    className="h-10 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-xs font-bold text-neutral-800 dark:text-neutral-100 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{t('action.download', 'Download')}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (backupCodesCount?.unusedCount ?? 0) > 0 ? (
+              <div className="p-3 rounded-2xl bg-neutral-50 dark:bg-neutral-800/40 border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500 dark:text-neutral-400">
+                {t(
+                  'security.legacyBackupCodesNote',
+                  'These existing codes were created before code viewing was enabled. Tap below to generate 10 viewable codes anytime.'
+                )}
+              </div>
+            ) : null}
           </div>
         )}
 

@@ -2410,6 +2410,7 @@ export async function deleteFirebaseAccountDataFs(userId: string): Promise<void>
     }
     batch.delete(doc(db, 'public_profiles', userId));
     batch.delete(doc(db, 'users', userId, 'private', 'info'));
+    batch.delete(doc(db, 'users', userId, 'security', 'two_step'));
     await batch.commit();
 
     // Clean up user notifications

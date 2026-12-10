@@ -584,6 +584,17 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidUserSecurityConfig(data, userId) {
+      return data.keys().hasAll(['userId', 'enabled', 'updatedAt']) &&
+             data.keys().hasOnly(['userId', 'enabled', 'method', 'totpSecretEnc', 'backupCodeHashes', 'updatedAt']) &&
+             data.userId == userId && isValidId(data.userId) &&
+             data.enabled is bool &&
+             (!('method' in data) || data.method == null || data.method in ['email', 'password', 'totp']) &&
+             isOptionalString(data, 'totpSecretEnc', 512) &&
+             (!('backupCodeHashes' in data) || (data.backupCodeHashes is list && data.backupCodeHashes.size() <= 10)) &&
+             data.updatedAt is timestamp;
+    }
+
     // ====================================================================
     // COLLECTION RULES
     // ====================================================================
@@ -689,6 +700,16 @@ service cloud.firestore {
                           ]))
                        );
       allow delete: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId) && isValidId(docId);
+    }
+
+    // Strictly owner-only 2-step verification config (no staff read, no list; encrypted TOTP & HMAC backup hashes only)
+    match /users/{userId}/security/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'two_step';
+      allow list: if false;
+      allow create, update: if isEmailVerified() && isOwner(userId) && isValidId(userId) && docId == 'two_step' &&
+                               isValidUserSecurityConfig(incoming(), userId) &&
+                               incoming().updatedAt == request.time;
+      allow delete: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId) && docId == 'two_step';
     }
 
     // Follow graph

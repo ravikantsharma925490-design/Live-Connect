@@ -11,6 +11,7 @@
 8. **Terminal State Locking**: Once `/calls/{callId}` enters a terminal status (`ended`, `rejected`, `cancelled`, `missed`, `failed`), no further non-admin updates are permitted.
 9. **Zero-Cost List Queries**: Every `allow list` rule evaluates `resource.data` or path `{userId}` directly without calling `get()` or `exists()`.
 10. **User Report Integrity**: A user report in `/user_reports/{reportId}` must originate from `reporterId == request.auth.uid`, target a distinct existing `reportedUserId != reporterId`, start in `status == 'pending'`, forbid client-set `adminId`/`adminNote` on creation, and only allow verified admins to update review status.
+11. **2-Step Security Isolation**: `/users/{userId}/security/two_step` is strictly owner-only (never readable by staff or listed) and stores only AES-256-GCM encrypted TOTP payloads (`totpSecretEnc`) and HMAC-SHA256 backup code hashes (`backupCodeHashes`).
 
 ## 2. The "Dirty Dozen" Attack Payloads (All Must Return `PERMISSION_DENIED`)
 1. **Unauthenticated Profile Read**: Anonymous client tries `getDoc('/public_profiles/u1')`.

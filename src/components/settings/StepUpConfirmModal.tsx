@@ -1,8 +1,16 @@
-import React, { useState, useEffect } from 'react';
-import { X, ShieldCheck, Mail, Loader2, ArrowLeft, CheckCircle2 } from 'lucide-react';
-import { GoogleAuthProvider, reauthenticateWithPopup, signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth';
-import { auth } from '@/src/lib/firebase/client';
-import { stepUpGoogleApi, stepUpSendOtpApi, stepUpVerifyOtpApi } from '@/src/lib/securityApi';
+import React, { useState, useEffect, useCallback } from 'react';
+import { X, ShieldCheck, Mail, MailCheck, Loader2, ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-react';
+import { GoogleAuthProvider, signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth';
+import { getIsolatedStepUpAuth } from '@/src/lib/firebase/client';
+import {
+  stepUpCheckLinkStatusApi,
+  stepUpGetStatusApi,
+  stepUpGoogleApi,
+  stepUpSendOtpApi,
+  stepUpStartLinkApi,
+  stepUpVerifyOtpApi,
+  StepUpQuotaStatus,
+} from '@/src/lib/securityApi';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
 interface StepUpConfirmModalProps {
@@ -25,7 +33,7 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
   onVerified,
 }) => {
   const { t } = useLanguage();
-  const [step, setStep] = useState<'choose' | 'otp'>('choose');
+  const [step, setStep] = useState<'choose' | 'otp' | 'link'>('choose');
   const [googleLoading, setGoogleLoading] = useState(false);
   const [otpSending, setOtpSending] = useState(false);
   const [otpVerifying, setOtpVerifying] = useState(false);
@@ -34,6 +42,12 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
   const [emailUnavailableMsg, setEmailUnavailableMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [quotaInfo, setQuotaInfo] = useState<StepUpQuotaStatus | null>(null);
+
+  const [linkChallengeId, setLinkChallengeId] = useState<string | null>(null);
+  const [linkChecking, setLinkChecking] = useState(false);
+  const [linkResending, setLinkResending] = useState(false);
+  const [linkCooldown, setLinkCooldown] = useState(0);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -45,7 +59,33 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
     setEmailUnavailableMsg(null);
     setErrorMsg(null);
     setNoticeMsg(null);
+    setLinkChallengeId(null);
+    setLinkChecking(false);
+    setLinkResending(false);
+    setLinkCooldown(0);
+
+    let cancelled = false;
+    void stepUpGetStatusApi()
+      .then((status) => {
+        if (!cancelled) {
+          setQuotaInfo(status);
+          if (status.emailHint) setEmailHint(status.emailHint);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, purpose]);
+
+  useEffect(() => {
+    if (linkCooldown <= 0) return;
+    const id = setInterval(() => {
+      setLinkCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [linkCooldown]);
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined') return;
@@ -68,13 +108,75 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
     };
   }, [isOpen, onClose]);
 
+  const checkLinkStatus = useCallback(
+    async (manual = false) => {
+      if (!linkChallengeId) return false;
+      if (manual) {
+        setErrorMsg(null);
+        setLinkChecking(true);
+      }
+      try {
+        const res = await stepUpCheckLinkStatusApi(linkChallengeId, purpose);
+        if (res.verified && res.stepUpToken) {
+          onVerified(res.stepUpToken);
+          return true;
+        }
+        if (res.expired) {
+          setLinkChallengeId(null);
+          setNoticeMsg(null);
+          setErrorMsg(t('security.linkExpired', 'This verification link expired. Tap Resend link to get a new one.'));
+          return false;
+        }
+        if (manual) {
+          setErrorMsg(
+            t(
+              'security.linkNotConfirmedYet',
+              'Link not confirmed yet. Open Gmail, tap the verification link inside the email, then check again.'
+            )
+          );
+        }
+        return false;
+      } catch (err: any) {
+        if (manual) {
+          setErrorMsg(err?.message || t('security.linkCheckFailed', 'Could not verify link confirmation right now.'));
+        }
+        return false;
+      } finally {
+        if (manual) setLinkChecking(false);
+      }
+    },
+    [linkChallengeId, onVerified, purpose, t]
+  );
+
+  // Auto-poll & resume-check when waiting for user to open Gmail verification link
+  useEffect(() => {
+    if (!isOpen || step !== 'link' || !linkChallengeId) return;
+
+    const pollInterval = setInterval(() => {
+      void checkLinkStatus(false);
+    }, 2500);
+
+    const onResume = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      void checkLinkStatus(false);
+    };
+
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      clearInterval(pollInterval);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  }, [isOpen, step, linkChallengeId, checkLinkStatus]);
+
   if (!isOpen) return null;
 
   const handleGoogleConfirm = async () => {
     setErrorMsg(null);
     setNoticeMsg(null);
     setGoogleLoading(true);
-    const wasSignedIn = Boolean(auth.currentUser);
+    const stepUpAuth = getIsolatedStepUpAuth();
     try {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({
@@ -82,31 +184,12 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
         ...(expectedEmail ? { login_hint: expectedEmail } : {}),
       });
 
-      const current = auth.currentUser;
-      const hasGoogleLinked = Boolean(
-        current?.providerData?.some((p) => p.providerId === 'google.com')
-      );
-
-      let resultUser;
-      if (current && hasGoogleLinked) {
-        const res = await reauthenticateWithPopup(current, provider);
-        resultUser = res.user;
-      } else {
-        const res = await signInWithPopup(auth, provider);
-        resultUser = res.user;
-      }
-
-      const idToken = await resultUser.getIdToken(true);
-      if (!wasSignedIn) {
-        await firebaseSignOut(auth).catch(() => {});
-      }
+      const res = await signInWithPopup(stepUpAuth, provider);
+      const idToken = await res.user.getIdToken(true);
 
       const verified = await stepUpGoogleApi(idToken, purpose);
       onVerified(verified.stepUpToken);
     } catch (err: any) {
-      if (!wasSignedIn && auth.currentUser) {
-        await firebaseSignOut(auth).catch(() => {});
-      }
       const code = err?.code || '';
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         setErrorMsg(t('security.googleCancelled', 'Google confirmation was cancelled.'));
@@ -122,23 +205,59 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
         setErrorMsg(err?.message || t('security.googleStepUpFailed', 'Could not confirm with Google.'));
       }
     } finally {
+      await firebaseSignOut(stepUpAuth).catch(() => {});
       setGoogleLoading(false);
     }
   };
 
-  const handleSendEmailOtp = async () => {
+  const handleSendEmailVerification = async () => {
     setErrorMsg(null);
     setNoticeMsg(null);
     setEmailUnavailableMsg(null);
     setOtpSending(true);
     try {
-      const res = await stepUpSendOtpApi();
+      const res = await stepUpSendOtpApi(purpose);
+      if (typeof res.dailyUsed === 'number' && typeof res.dailyLimit === 'number') {
+        setQuotaInfo({
+          dailyUsed: res.dailyUsed,
+          dailyLimit: res.dailyLimit,
+          remaining: res.remaining ?? Math.max(0, res.dailyLimit - res.dailyUsed),
+          exhausted: Boolean(res.exhausted ?? res.dailyUsed >= res.dailyLimit),
+          smtpConfigured: res.mode !== 'verification_link' || Boolean(res.available),
+          mode: res.mode || (res.available ? 'otp' : 'verification_link'),
+          emailHint: res.emailHint,
+        });
+      }
+
+      if (res.mode === 'verification_link') {
+        if (res.linkSent && res.challengeId) {
+          setEmailHint(res.emailHint || expectedEmail || null);
+          setLinkChallengeId(res.challengeId);
+          setLinkCooldown(Math.max(0, Math.floor(res.cooldownSeconds ?? 60)));
+          setStep('link');
+          setNoticeMsg(
+            res.alreadyActive
+              ? t('security.linkAlreadySent', 'An active confirmation link was already sent to your email.')
+              : t(
+                  'security.linkSent',
+                  'Daily OTP limit reached. A confirmation link has been sent to your Gmail.'
+                )
+          );
+          return;
+        }
+        setEmailUnavailableMsg(
+          res.message || t('security.emailCodesUnavailable', 'Email verification is unavailable right now, use Google')
+        );
+        return;
+      }
+
       if (!res.available) {
         setEmailUnavailableMsg(
           res.message || t('security.emailCodesUnavailable', 'Email codes are unavailable right now, use Google')
         );
         return;
       }
+
       setEmailHint(res.emailHint || expectedEmail || null);
       setStep('otp');
       if (res.alreadyActive) {
@@ -150,6 +269,29 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
       setErrorMsg(err?.message || t('security.otpSendFailed', 'Could not send verification email.'));
     } finally {
       setOtpSending(false);
+    }
+  };
+
+  const handleResendLink = async () => {
+    if (linkCooldown > 0 || linkResending) return;
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setLinkResending(true);
+    try {
+      const res = await stepUpStartLinkApi(purpose, true);
+      if (res.challengeId) {
+        setLinkChallengeId(res.challengeId);
+      }
+      setEmailHint(res.emailHint || expectedEmail || null);
+      setLinkCooldown(Math.max(1, Math.floor(res.cooldownSeconds ?? 60)));
+      setNoticeMsg(t('security.newLinkSent', 'A new confirmation link has been sent to your email.'));
+    } catch (err: any) {
+      if (err?.retryAfterSeconds) {
+        setLinkCooldown(Math.max(1, Math.floor(Number(err.retryAfterSeconds))));
+      }
+      setErrorMsg(err?.message || t('security.linkSendFailed', 'Could not resend confirmation link.'));
+    } finally {
+      setLinkResending(false);
     }
   };
 
@@ -172,6 +314,8 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
     }
   };
 
+  const isLinkFallbackActive = quotaInfo?.mode === 'verification_link';
+
   return (
     <div
       className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/65 backdrop-blur-xs p-0 sm:p-4 animate-in fade-in"
@@ -184,7 +328,7 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
         {/* Header */}
         <div className="px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5 min-w-0">
-            {step === 'otp' ? (
+            {step === 'otp' || step === 'link' ? (
               <button
                 type="button"
                 onClick={() => {
@@ -276,22 +420,38 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
                 <span>{t('security.continueWithGoogle', 'Continue with Google')}</span>
               </button>
 
-              {/* Verify with email */}
+              {/* Verify with email (auto-switches between 6-digit OTP and Email Link after 250 shared daily OTPs) */}
               <button
                 type="button"
                 disabled={googleLoading || otpSending}
-                onClick={handleSendEmailOtp}
-                className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-neutral-100 dark:bg-neutral-800/70 hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-900 dark:text-neutral-100 font-bold text-sm flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60"
+                onClick={handleSendEmailVerification}
+                className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-neutral-100 dark:bg-neutral-800/70 hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-900 dark:text-neutral-100 font-bold text-sm flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer disabled:opacity-60"
               >
-                {otpSending ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
-                ) : (
-                  <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <div className="flex items-center gap-2.5">
+                  {otpSending ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+                  ) : isLinkFallbackActive ? (
+                    <MailCheck className="w-4 h-4 text-sky-500" />
+                  ) : (
+                    <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  )}
+                  <span>
+                    {isLinkFallbackActive
+                      ? t('security.verifyWithEmailLink', 'Verify with email link')
+                      : t('security.verifyWithEmail', 'Verify with email')}
+                  </span>
+                </div>
+                {isLinkFallbackActive && quotaInfo && (
+                  <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                    {t(
+                      'security.dailyOtpLimitLinkSwitch',
+                      `Daily OTP limit reached (${quotaInfo.dailyUsed}/${quotaInfo.dailyLimit}) — confirms via Gmail link`
+                    )}
+                  </span>
                 )}
-                <span>{t('security.verifyWithEmail', 'Verify with email')}</span>
               </button>
             </div>
-          ) : (
+          ) : step === 'otp' ? (
             <form onSubmit={handleVerifyEmailOtp} className="space-y-3.5">
               <p className="text-xs text-neutral-600 dark:text-neutral-400">
                 {t('security.enterCodeSentTo', 'Enter the 6-digit code sent to')}{' '}
@@ -315,7 +475,7 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
                 <button
                   type="button"
                   disabled={otpSending || otpVerifying}
-                  onClick={handleSendEmailOtp}
+                  onClick={handleSendEmailVerification}
                   className="px-4 h-11 rounded-2xl bg-neutral-100 dark:bg-neutral-800 text-xs font-semibold text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700 cursor-pointer disabled:opacity-60"
                 >
                   {otpSending ? t('security.sending', 'Sending...') : t('security.resendCode', 'Resend code')}
@@ -330,6 +490,63 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
                 </button>
               </div>
             </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="p-4 rounded-2xl bg-sky-500/10 border border-sky-500/25 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-sky-700 dark:text-sky-300">
+                  <MailCheck className="w-4 h-4 shrink-0" />
+                  <span>{t('security.emailLinkStepTitle', 'Confirm inside your email link')}</span>
+                </div>
+                <p className="text-xs text-neutral-700 dark:text-neutral-300 leading-relaxed">
+                  {t('security.emailLinkSentTo', 'Open Gmail for')}{' '}
+                  <span className="font-bold text-neutral-900 dark:text-neutral-100">
+                    {emailHint || expectedEmail || 'your email'}
+                  </span>{' '}
+                  {t(
+                    'security.emailLinkTapDesc',
+                    'and tap the confirmation link inside the email. Once opened, this step finishes automatically.'
+                  )}
+                </p>
+                {linkChallengeId && (
+                  <div className="flex items-center gap-2 text-[11px] font-semibold text-sky-600 dark:text-sky-400 pt-1">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>{t('security.waitingForLinkClick', 'Waiting for you to tap the email link...')}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {linkChallengeId && (
+                  <button
+                    type="button"
+                    disabled={linkChecking}
+                    onClick={() => void checkLinkStatus(true)}
+                    className="w-full h-11 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  >
+                    {linkChecking ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                    <span>{t('security.iClickedTheLink', "I've Clicked the Link — Confirm")}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={linkResending || linkCooldown > 0}
+                  onClick={handleResendLink}
+                  className="w-full h-11 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-xs font-semibold text-neutral-700 dark:text-neutral-200 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {linkResending ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {linkCooldown > 0
+                      ? t('security.resendLinkCooldown', `Resend link in ${linkCooldown}s`)
+                      : t('security.resendLink', 'Resend confirmation link')}
+                  </span>
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>

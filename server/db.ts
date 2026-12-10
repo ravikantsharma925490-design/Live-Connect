@@ -624,10 +624,25 @@ db.exec(`
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     code_hash TEXT NOT NULL,
+    code_enc TEXT,
     used_at TEXT,
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_backup_codes_user ON backup_codes(user_id);
+
+  CREATE TABLE IF NOT EXISTS step_up_link_challenges (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    email TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    verified_at TEXT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_step_up_links_user ON step_up_link_challenges(user_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_step_up_links_exp ON step_up_link_challenges(expires_at);
 `);
 
 export const SUPER_ADMIN_EMAIL = 'ravikantsharma92547@gmail.com';
@@ -678,6 +693,7 @@ ensureColumn('profiles', 'bubble_style', "TEXT DEFAULT 'default'");
 ensureColumn('families', 'is_suspended', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('families', 'suspended_reason', 'TEXT');
 ensureColumn('families', 'suspended_at', 'TEXT');
+ensureColumn('backup_codes', 'code_enc', 'TEXT');
 ensureColumn('families', 'suspended_by', 'TEXT');
 
 ensureColumn('family_members', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
@@ -1648,6 +1664,7 @@ export function deleteAccountCompletely(userId: string, preserveBannedIdentifier
   db.prepare('DELETE FROM webauthn_challenges WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM user_security WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM backup_codes WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM step_up_link_challenges WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM security_alerts WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM admin_sessions WHERE user_id = ?').run(userId);

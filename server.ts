@@ -51,6 +51,7 @@ import {
   recordSecurityAlert,
   hasUserSeenDeviceBefore,
   getUnusedBackupCodesCount,
+  restoreTwoStepFromFirestoreIfMissing,
   TwoStepMethod,
 } from './server/securityService';
 import { createSecurityRouter } from './server/securityRoutes';
@@ -254,6 +255,21 @@ function isDailySmtpOtpExhausted(): boolean {
   const limit = getDailySmtpOtpLimit();
   const usage = getDailySmtpOtpUsage();
   return usage.exhausted || usage.count >= limit;
+}
+
+function getDailySmtpOtpStatusSummary() {
+  const limit = getDailySmtpOtpLimit();
+  const usage = getDailySmtpOtpUsage();
+  const smtpConfigured = isSmtpConfigured();
+  const exhausted = usage.exhausted || usage.count >= limit;
+  return {
+    dailyUsed: usage.count,
+    dailyLimit: limit,
+    remaining: Math.max(0, limit - usage.count),
+    exhausted,
+    smtpConfigured,
+    mode: (exhausted || !smtpConfigured ? 'verification_link' : 'otp') as 'otp' | 'verification_link',
+  };
 }
 
 function isSmtpQuotaOrLimitError(err: any): boolean {
@@ -834,7 +850,9 @@ async function verifyAuthToken(token: string): Promise<string | null> {
   }
 
   const claims = await verifyFirebaseClaims(token);
-  return claims?.uid || null;
+  if (!claims?.uid) return null;
+  const live = findUserById(claims.uid) || ensureFirebaseUserRowSynced(claims);
+  return live?.id || claims.uid;
 }
 
 async function getOptionalAuthUserId(req: express.Request): Promise<string | null> {
@@ -984,6 +1002,10 @@ app.use('/api', async (req, res, next) => {
       'LiveConnect is currently undergoing scheduled maintenance. Please check back shortly.'
     );
     const isMediaServe = reqPath.startsWith('/media/file/') || reqPath.startsWith('/b2/file/');
+    if (!isMediaServe) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    }
     const isMaintenanceBypass = MAINTENANCE_BYPASS_PATHS.has(reqPath) || isMediaServe;
 
     const token = extractBearerToken(req);
@@ -1005,8 +1027,8 @@ app.use('/api', async (req, res, next) => {
     const sessionInfo = getUserBySessionToken(token);
     const fbClaims = sessionInfo ? null : await verifyFirebaseClaims(token);
     const headerSessionInfo = !sessionInfo && headerSessionToken ? getUserBySessionToken(headerSessionToken) : null;
-    const uid = sessionInfo?.userRow?.id || fbClaims?.uid;
-    if (!uid) {
+    const rawUid = sessionInfo?.userRow?.id || fbClaims?.uid;
+    if (!rawUid) {
       if (maintenanceOn && !isMaintenanceBypass) {
         return res.status(503).json({
           error: maintenanceMessage,
@@ -1018,10 +1040,37 @@ app.use('/api', async (req, res, next) => {
       return next();
     }
 
+    let liveRow = await resolveLiveUserRow(rawUid, syncProfileCacheAfterModeration);
+    let createdFreshInSqlite = false;
+    if (!liveRow && fbClaims) {
+      const existingByEmail = fbClaims.email ? findUserByEmail(fbClaims.email.trim().toLowerCase()) : undefined;
+      createdFreshInSqlite = !existingByEmail && !findUserById(fbClaims.uid);
+      liveRow = ensureFirebaseUserRowSynced(fbClaims);
+      if (liveRow && liveRow.id !== fbClaims.uid) {
+        liveRow = (await resolveLiveUserRow(liveRow.id, syncProfileCacheAfterModeration)) || liveRow;
+      }
+    }
+    if (!liveRow) return next();
+    const uid = liveRow.id;
+
     // Enforce revoked tracked SQLite session (remote device logout or password change) for Firebase clients too
+    const activeSessionsRow =
+      fbClaims && headerSessionToken
+        ? (db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE user_id = ?').get(uid) as { cnt?: number } | undefined)
+        : undefined;
+    const recentlySyncedFromWipe =
+      createdFreshInSqlite ||
+      Boolean(
+        fbClaims &&
+          Number(activeSessionsRow?.cnt || 0) === 0 &&
+          liveRow.created_at &&
+          Date.now() - Date.parse(liveRow.created_at) < 30_000
+      );
+
     if (
       fbClaims &&
       headerSessionToken &&
+      !recentlySyncedFromWipe &&
       (!headerSessionInfo || headerSessionInfo.userRow.id !== uid) &&
       reqPath !== '/auth/logout' &&
       reqPath !== '/auth/firebase-session' &&
@@ -1032,12 +1081,6 @@ app.use('/api', async (req, res, next) => {
         code: 'FORCE_LOGOUT',
       });
     }
-
-    let liveRow = await resolveLiveUserRow(uid, syncProfileCacheAfterModeration);
-    if (!liveRow && fbClaims) {
-      liveRow = ensureFirebaseUserRowSynced(fbClaims);
-    }
-    if (!liveRow) return next();
 
     if (fbClaims?.emailVerified && !liveRow.email_confirmed) {
       markUserEmailLinkConfirmed(liveRow.id);
@@ -1092,6 +1135,8 @@ app.use('/api', async (req, res, next) => {
     (req as any).authUserRow = liveRow;
     (req as any).tokenScope = tokenScope;
     (req as any).fbClaims = fbClaims || null;
+    (req as any).firebaseAuthToken = fbClaims ? token : null;
+    (req as any).firebaseUid = fbClaims?.uid || null;
     (req as any).currentSessionToken = activeSessionToken || null;
 
     // Enforce Maintenance Mode (admins can still enter)
@@ -3091,6 +3136,8 @@ app.post('/api/auth/login-with-username', async (req, res) => {
     const firebaseApiKey = getFirebaseWebApiKey();
     let verifiedViaFirebase = false;
     let firebaseUserNotFound = false;
+    let fbLoginIdToken: string | null = null;
+    let fbLoginUid: string | null = null;
 
     if (firebaseApiKey) {
       try {
@@ -3102,12 +3149,17 @@ app.post('/api/auth/login-with-username', async (req, res) => {
             body: JSON.stringify({
               email: userRow.email,
               password,
-              returnSecureToken: false,
+              returnSecureToken: true,
             }),
           }
         );
         if (fbRes.ok) {
           verifiedViaFirebase = true;
+          const fbJson = (await fbRes.json().catch(() => null)) as { idToken?: string; localId?: string } | null;
+          if (fbJson?.idToken && fbJson?.localId) {
+            fbLoginIdToken = fbJson.idToken;
+            fbLoginUid = fbJson.localId;
+          }
           db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
             hashPassword(password),
             new Date().toISOString(),
@@ -3171,6 +3223,10 @@ app.post('/api/auth/login-with-username', async (req, res) => {
         appealSession,
         user: formatAuthUser(userRow),
       });
+    }
+
+    if (fbLoginIdToken && fbLoginUid) {
+      await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, fbLoginIdToken, fbLoginUid);
     }
 
     const issued = await issueLoginSessionPayload(req, userRow, {
@@ -9972,6 +10028,7 @@ app.use(
     getFirebaseWebApiKey: () => getFirebaseWebApiKey() || '',
     isSmtpConfigured,
     isDailySmtpOtpExhausted,
+    getDailySmtpOtpStatusSummary,
     sendOtpCodeForPurpose,
     verifyOtpCodeForPurpose,
     issueLoginSessionPayload,

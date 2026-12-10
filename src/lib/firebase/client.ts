@@ -60,6 +60,13 @@ function createFirestoreInstance(): Firestore {
 export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 
+export function getIsolatedStepUpAuth() {
+  const stepUpApp =
+    getApps().find((a) => a.name === 'lc-stepup-auth') ||
+    initializeApp(firebaseConfig, 'lc-stepup-auth');
+  return getAuth(stepUpApp);
+}
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 

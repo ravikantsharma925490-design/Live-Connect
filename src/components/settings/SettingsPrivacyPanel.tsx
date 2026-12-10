@@ -191,6 +191,20 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
     } catch {}
   }, [currentUser.id, onSecurityAlertsCountChange]);
 
+  const patchSecurityState = React.useCallback(
+    (patch: Partial<AccountSecurityState>) => {
+      setSecurityState((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, ...patch };
+        try {
+          sessionStorage.setItem(`lc_sec_state_${currentUser.id}`, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    },
+    [currentUser.id]
+  );
+
   const handleConsumeSetPasswordToken = React.useCallback(() => {
     setPendingSetPasswordToken(null);
   }, []);
@@ -1151,6 +1165,7 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
               pendingSetPasswordToken={pendingSetPasswordToken}
               onConsumeSetPasswordToken={handleConsumeSetPasswordToken}
               onRefreshSecurityState={refreshSecurityState}
+              onPatchSecurityState={patchSecurityState}
               onUpdateUnreadCount={handleUpdateUnreadCount}
               onRequestStepUp={handleRequestStepUp}
               onSignOut={onSignOut}

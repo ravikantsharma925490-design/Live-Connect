@@ -40,14 +40,27 @@ import {
   buildOtpAuthUri,
   verifyTotpCode,
   generateBackupCodesForUser,
+  getUnusedBackupCodesForUser,
   getUnusedBackupCodesCount,
   verifyAndConsumeBackupCode,
   getSimpleWebAuthn,
   getWebAuthnRpInfo,
   recordSecurityAlert,
   getUnreadSecurityAlertsCount,
+  syncTwoStepToFirestoreIfPossible,
+  restoreTwoStepFromFirestoreIfMissing,
   timingSafeEqualStr,
+  getSecurityHmacSecret,
 } from './securityService';
+
+export interface DailySmtpOtpStatusSummary {
+  dailyUsed: number;
+  dailyLimit: number;
+  remaining: number;
+  exhausted: boolean;
+  smtpConfigured: boolean;
+  mode: 'otp' | 'verification_link';
+}
 
 export interface SecurityRouterDeps {
   requireAuth: express.RequestHandler;
@@ -63,6 +76,7 @@ export interface SecurityRouterDeps {
   getFirebaseWebApiKey: () => string;
   isSmtpConfigured: () => boolean;
   isDailySmtpOtpExhausted: () => boolean;
+  getDailySmtpOtpStatusSummary: () => DailySmtpOtpStatusSummary;
   sendOtpCodeForPurpose: (
     email: string,
     purpose: string,
@@ -116,6 +130,103 @@ function maskEmailAddress(email: string | null | undefined): string | null {
   return `${local.slice(0, 2)}${'*'.repeat(Math.min(6, local.length - 2))}${domain}`;
 }
 
+function escapeHtmlText(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function hashStepUpLinkSecret(challengeId: string, linkSecret: string, readEnv: ReadEnvFn): string {
+  return crypto
+    .createHmac('sha256', getSecurityHmacSecret(readEnv))
+    .update(`stepup_link:${challengeId}:${linkSecret}`)
+    .digest('hex');
+}
+
+function getCandidatePublicOrigins(req: express.Request, readEnv: ReadEnvFn): string[] {
+  const candidates: string[] = [];
+  const addOrigin = (rawOrigin: string) => {
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        if (!candidates.includes(parsed.origin)) {
+          candidates.push(parsed.origin);
+        }
+      }
+    } catch {}
+  };
+
+  const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+
+  if (forwardedHost) {
+    const cleanHostOnly = forwardedHost.split(':')[0].toLowerCase();
+    const isLoopback = cleanHostOnly === 'localhost' || cleanHostOnly === '127.0.0.1';
+    if (!isLoopback) {
+      addOrigin(`${forwardedProto === 'http' ? 'http' : 'https'}://${forwardedHost}`);
+    }
+  }
+
+  const appUrlRaw = readEnv('APP_URL').trim();
+  if (appUrlRaw) {
+    addOrigin(appUrlRaw);
+  }
+
+  if (forwardedHost) {
+    addOrigin(`${forwardedProto === 'http' ? 'http' : 'https'}://${forwardedHost}`);
+  }
+
+  return candidates;
+}
+
+function renderStepUpLinkLandingHtml(params: {
+  ok: boolean;
+  title: string;
+  message: string;
+  detail?: string;
+}): string {
+  const safeTitle = escapeHtmlText(params.title);
+  const safeMessage = escapeHtmlText(params.message);
+  const safeDetail = params.detail ? escapeHtmlText(params.detail) : '';
+  const iconBg = params.ok ? 'rgba(16, 185, 129, 0.16)' : 'rgba(239, 68, 68, 0.16)';
+  const iconColor = params.ok ? '#34d399' : '#f87171';
+  const iconSymbol = params.ok ? '&#10003;' : '!';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle} - LiveConnect</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #09090b; color: #f4f4f5; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+    .card { width: 100%; max-width: 420px; background: #18181b; border: 1px solid #27272a; border-radius: 24px; padding: 28px 24px; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,0.45); }
+    .badge { width: 64px; height: 64px; border-radius: 20px; margin: 0 auto 16px; display: flex; align-items: center; justify-content: center; font-size: 30px; font-weight: 800; background: ${iconBg}; color: ${iconColor}; }
+    h1 { margin: 0 0 10px; font-size: 20px; font-weight: 800; }
+    p { margin: 0 0 14px; font-size: 14px; line-height: 1.55; color: #a1a1aa; }
+    .sub { font-size: 12px; color: #71717a; margin-bottom: 20px; }
+    .btn { display: inline-block; width: 100%; box-sizing: border-box; padding: 12px 18px; border-radius: 14px; border: 0; background: #2563eb; color: #ffffff; font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${iconSymbol}</div>
+    <h1>${safeTitle}</h1>
+    <p>${safeMessage}</p>
+    ${safeDetail ? `<p class="sub">${safeDetail}</p>` : ''}
+    <button class="btn" onclick="try{window.close();}catch(e){}">Return to LiveConnect</button>
+  </div>
+</body>
+</html>`;
+}
+
 export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   const router = express.Router();
 
@@ -164,62 +275,543 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
     }
   });
 
+  async function dispatchStepUpVerificationLink(params: {
+    req: express.Request;
+    userId: string;
+    email: string;
+    purpose: string;
+    forceNew?: boolean;
+  }): Promise<{
+    ok: boolean;
+    status?: number;
+    alreadyActive?: boolean;
+    challengeId?: string;
+    expiresInSeconds?: number;
+    retryAfterSeconds?: number;
+    cooldownSeconds?: number;
+    emailHint?: string | null;
+    reason?: string;
+    message?: string;
+  }> {
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const cleanPurpose = String(params.purpose || '*').trim() || '*';
+    const emailHint = maskEmailAddress(cleanEmail);
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+
+    db.prepare('DELETE FROM step_up_link_challenges WHERE expires_at < ?').run(nowIso);
+
+    const activeRow = db
+      .prepare(
+        `SELECT id, expires_at, created_at
+         FROM step_up_link_challenges
+         WHERE user_id = ? AND purpose = ? AND verified = 0 AND expires_at > ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(params.userId, cleanPurpose, nowIso) as
+      | { id: string; expires_at: string; created_at: string }
+      | undefined;
+
+    if (activeRow) {
+      const createdMs = Date.parse(activeRow.created_at);
+      const expiresMs = Date.parse(activeRow.expires_at);
+      const elapsedSec = Number.isFinite(createdMs) ? Math.floor((now - createdMs) / 1000) : 999;
+      if (elapsedSec < 60) {
+        const waitSec = Math.max(1, 60 - elapsedSec);
+        if (params.forceNew) {
+          return {
+            ok: false,
+            status: 429,
+            retryAfterSeconds: waitSec,
+            reason: 'cooldown',
+            message: `Please wait ${waitSec}s before requesting another verification link.`,
+          };
+        }
+        return {
+          ok: true,
+          alreadyActive: true,
+          challengeId: activeRow.id,
+          expiresInSeconds: Number.isFinite(expiresMs)
+            ? Math.max(1, Math.ceil((expiresMs - now) / 1000))
+            : 600,
+          cooldownSeconds: waitSec,
+          emailHint,
+        };
+      }
+    }
+
+    const fbApiKey = deps.getFirebaseWebApiKey();
+    if (!fbApiKey) {
+      return {
+        ok: false,
+        reason: 'firebase_key_missing',
+        message: 'Email verification link is unavailable right now. Please use Continue with Google.',
+      };
+    }
+
+    const originCandidates = getCandidatePublicOrigins(params.req, deps.readEnvSetting);
+    if (originCandidates.length === 0) {
+      return {
+        ok: false,
+        reason: 'no_public_origin',
+        message: 'Server URL is unavailable for email link verification. Please use Continue with Google.',
+      };
+    }
+
+    const challengeId = generateId();
+    const linkSecret = crypto.randomBytes(24).toString('base64url');
+    const secretHash = hashStepUpLinkSecret(challengeId, linkSecret, deps.readEnvSetting);
+    const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
+
+    let sentOk = false;
+    let lastFbErr = '';
+    for (const origin of originCandidates) {
+      const continueUrl = `${origin}/api/auth/step-up/link-landing?c=${encodeURIComponent(
+        challengeId
+      )}&s=${encodeURIComponent(linkSecret)}`;
+      try {
+        const fbRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(fbApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              requestType: 'EMAIL_SIGNIN',
+              email: cleanEmail,
+              continueUrl,
+              canHandleCodeInApp: true,
+            }),
+          }
+        );
+        if (fbRes.ok) {
+          sentOk = true;
+          break;
+        }
+        const errBody = (await fbRes.json().catch(() => ({}))) as any;
+        lastFbErr = String(errBody?.error?.message || '');
+        if (/UNAUTHORIZED_DOMAIN|INVALID_CONTINUE_URI/i.test(lastFbErr)) {
+          continue;
+        }
+        break;
+      } catch (err: any) {
+        lastFbErr = String(err?.message || 'network_error');
+      }
+    }
+
+    if (!sentOk) {
+      if (/OPERATION_NOT_ALLOWED/i.test(lastFbErr)) {
+        return {
+          ok: false,
+          reason: 'email_link_disabled',
+          message:
+            'Daily OTP limit reached. Enable Email link (passwordless sign-in) in Firebase Authentication, or use Continue with Google.',
+        };
+      }
+      if (/UNAUTHORIZED_DOMAIN|INVALID_CONTINUE_URI/i.test(lastFbErr)) {
+        return {
+          ok: false,
+          reason: 'unauthorized_domain',
+          message:
+            'Daily OTP limit reached. Add your app domain to Firebase Authorized Domains for email links, or use Continue with Google.',
+        };
+      }
+      if (/TOO_MANY_ATTEMPTS/i.test(lastFbErr)) {
+        return {
+          ok: false,
+          status: 429,
+          reason: 'rate_limited',
+          message: 'Too many link requests right now. Please wait a minute or use Continue with Google.',
+        };
+      }
+      return {
+        ok: false,
+        reason: 'send_failed',
+        message: 'Could not send verification link right now. Please use Continue with Google.',
+      };
+    }
+
+    db.prepare('DELETE FROM step_up_link_challenges WHERE user_id = ? AND purpose = ?').run(
+      params.userId,
+      cleanPurpose
+    );
+    db.prepare(
+      `INSERT INTO step_up_link_challenges
+       (id, user_id, purpose, email, secret_hash, verified, verified_at, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)`
+    ).run(challengeId, params.userId, cleanPurpose, cleanEmail, secretHash, expiresAt, nowIso);
+
+    return {
+      ok: true,
+      alreadyActive: false,
+      challengeId,
+      expiresInSeconds: 600,
+      cooldownSeconds: 60,
+      emailHint,
+    };
+  }
+
+  router.get('/auth/step-up/status', deps.requireAuth, (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
+      const quota = deps.getDailySmtpOtpStatusSummary();
+      return res.json({
+        ...quota,
+        emailHint: maskEmailAddress(userRow?.email),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to check verification status.' });
+    }
+  });
+
   router.post('/auth/step-up/send-otp', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
+      const purpose = String(req.body?.purpose || '*').trim() || '*';
+      const quota = deps.getDailySmtpOtpStatusSummary();
+
       if (!userRow || !userRow.email) {
         return res.status(400).json({
           available: false,
+          ...quota,
           message: 'Email codes are unavailable right now, use Google',
         });
       }
 
-      if (!deps.isSmtpConfigured() || deps.isDailySmtpOtpExhausted()) {
-        return res.json({
-          success: false,
-          available: false,
-          reason: 'daily_limit_or_smtp',
-          message: 'Email codes are unavailable right now, use Google',
-        });
-      }
+      if (quota.smtpConfigured && !quota.exhausted) {
+        const sendRes = await deps.sendOtpCodeForPurpose(
+          userRow.email,
+          'step_up',
+          'Confirm your identity',
+          'Enter this 6-digit security code in LiveConnect to confirm your identity. Never share this code with anyone.'
+        );
 
-      const sendRes = await deps.sendOtpCodeForPurpose(
-        userRow.email,
-        'step_up',
-        'Confirm your identity',
-        'Enter this 6-digit security code in LiveConnect to confirm your identity. Never share this code with anyone.'
-      );
+        if (sendRes.ok) {
+          const freshQuota = deps.getDailySmtpOtpStatusSummary();
+          return res.json({
+            success: true,
+            available: true,
+            mode: 'otp',
+            alreadyActive: Boolean(sendRes.alreadyActive),
+            remainingSeconds: sendRes.remainingSeconds || 600,
+            emailHint: maskEmailAddress(userRow.email),
+            ...freshQuota,
+          });
+        }
 
-      if (!sendRes.ok) {
         if (sendRes.unavailableReason === 'cooldown') {
           return res.status(429).json({
             available: true,
+            mode: 'otp',
             retryAfterSeconds: sendRes.retryAfterSeconds,
             error: `Please wait ${sendRes.retryAfterSeconds || 60}s before requesting another code.`,
+            ...quota,
+          });
+        }
+
+        if (sendRes.unavailableReason !== 'quota_exceeded' && sendRes.unavailableReason !== 'smtp_unconfigured') {
+          return res.json({
+            success: false,
+            available: false,
+            mode: 'otp',
+            reason: sendRes.unavailableReason || 'send_failed',
+            message: 'Email codes are unavailable right now, use Google',
+            ...quota,
+          });
+        }
+      }
+
+      // Daily 250 SMTP OTP limit reached (or SMTP unavailable) -> automatic Email Link confirmation
+      const linkRes = await dispatchStepUpVerificationLink({
+        req,
+        userId,
+        email: userRow.email,
+        purpose,
+      });
+      const updatedQuota = deps.getDailySmtpOtpStatusSummary();
+
+      if (!linkRes.ok) {
+        if (linkRes.status === 429) {
+          return res.status(429).json({
+            success: false,
+            available: false,
+            mode: 'verification_link',
+            retryAfterSeconds: linkRes.retryAfterSeconds,
+            error: linkRes.message,
+            ...updatedQuota,
           });
         }
         return res.json({
           success: false,
           available: false,
-          reason: sendRes.unavailableReason || 'send_failed',
-          message: 'Email codes are unavailable right now, use Google',
+          mode: 'verification_link',
+          linkSent: false,
+          reason: linkRes.reason || 'daily_limit_or_smtp',
+          message: linkRes.message || 'Email verification link is unavailable right now, use Google',
+          ...updatedQuota,
         });
       }
 
       return res.json({
         success: true,
-        available: true,
-        alreadyActive: Boolean(sendRes.alreadyActive),
-        remainingSeconds: sendRes.remainingSeconds || 600,
-        emailHint: maskEmailAddress(userRow.email),
+        available: false,
+        mode: 'verification_link',
+        linkSent: true,
+        alreadyActive: Boolean(linkRes.alreadyActive),
+        challengeId: linkRes.challengeId,
+        expiresInSeconds: linkRes.expiresInSeconds || 600,
+        cooldownSeconds: linkRes.cooldownSeconds || 60,
+        emailHint: linkRes.emailHint,
+        reason: updatedQuota.exhausted ? 'daily_limit_reached' : 'smtp_unconfigured',
+        ...updatedQuota,
       });
     } catch {
+      const quota = deps.getDailySmtpOtpStatusSummary();
       return res.json({
         success: false,
         available: false,
-        message: 'Email codes are unavailable right now, use Google',
+        mode: quota.mode,
+        message: 'Email confirmation is unavailable right now, use Google',
+        ...quota,
       });
+    }
+  });
+
+  router.post('/auth/step-up/link/start', deps.requireAuth, async (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
+      const quota = deps.getDailySmtpOtpStatusSummary();
+      if (!userRow?.email) {
+        return res.status(400).json({ error: 'Account email not found.' });
+      }
+      const purpose = String(req.body?.purpose || '*').trim() || '*';
+      const forceNew = Boolean(req.body?.forceNew);
+
+      const linkRes = await dispatchStepUpVerificationLink({
+        req,
+        userId,
+        email: userRow.email,
+        purpose,
+        forceNew,
+      });
+
+      if (!linkRes.ok) {
+        return res.status(linkRes.status || 400).json({
+          success: false,
+          mode: 'verification_link',
+          linkSent: false,
+          retryAfterSeconds: linkRes.retryAfterSeconds,
+          reason: linkRes.reason,
+          error: linkRes.message || 'Failed to send verification link.',
+          ...quota,
+        });
+      }
+
+      return res.json({
+        success: true,
+        mode: 'verification_link',
+        linkSent: true,
+        alreadyActive: Boolean(linkRes.alreadyActive),
+        challengeId: linkRes.challengeId,
+        expiresInSeconds: linkRes.expiresInSeconds || 600,
+        cooldownSeconds: linkRes.cooldownSeconds || 60,
+        emailHint: linkRes.emailHint,
+        ...quota,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to send verification link.' });
+    }
+  });
+
+  router.get('/auth/step-up/link/status', deps.requireAuth, (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const challengeId = String(req.query?.challengeId || '').trim();
+      const purpose = String(req.query?.purpose || '*').trim() || '*';
+      if (!challengeId) {
+        return res.status(400).json({ error: 'challengeId is required.' });
+      }
+
+      const row = db
+        .prepare('SELECT * FROM step_up_link_challenges WHERE id = ? AND user_id = ? LIMIT 1')
+        .get(challengeId, userId) as any;
+
+      if (!row) {
+        return res.json({ verified: false, expired: true });
+      }
+
+      const expiresMs = Date.parse(row.expires_at);
+      if (!Number.isFinite(expiresMs) || expiresMs < Date.now()) {
+        db.prepare('DELETE FROM step_up_link_challenges WHERE id = ?').run(row.id);
+        return res.json({ verified: false, expired: true });
+      }
+
+      if (Number(row.verified) !== 1) {
+        return res.json({ verified: false, expired: false });
+      }
+
+      if (row.purpose !== '*' && purpose !== '*' && row.purpose !== purpose) {
+        return res.status(403).json({ error: 'Verification link does not match this action.' });
+      }
+
+      db.prepare('DELETE FROM step_up_link_challenges WHERE id = ?').run(row.id);
+      const stepUpToken = signStepUpToken(
+        userId,
+        purpose !== '*' ? purpose : String(row.purpose || '*'),
+        5 * 60 * 1000,
+        deps.readEnvSetting
+      );
+      return res.json({ verified: true, stepUpToken });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to check verification link status.' });
+    }
+  });
+
+  router.get('/auth/step-up/link-landing', async (req, res) => {
+    if (req.method === 'HEAD') {
+      return res.status(200).end();
+    }
+    const prefetchHeader = String(req.headers.purpose || req.headers['sec-purpose'] || '').toLowerCase();
+    if (prefetchHeader.includes('prefetch')) {
+      return res.status(200).end();
+    }
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+
+    try {
+      const challengeId = String(req.query?.c || '').trim();
+      const linkSecret = String(req.query?.s || '').trim();
+      const oobCode = String(req.query?.oobCode || '').trim();
+
+      if (!challengeId || !linkSecret) {
+        return res.status(400).send(
+          renderStepUpLinkLandingHtml({
+            ok: false,
+            title: 'Invalid Confirmation Link',
+            message: 'This verification link is incomplete. Please request a fresh link inside LiveConnect.',
+          })
+        );
+      }
+
+      const row = db
+        .prepare('SELECT * FROM step_up_link_challenges WHERE id = ? LIMIT 1')
+        .get(challengeId) as any;
+
+      if (!row) {
+        return res.status(400).send(
+          renderStepUpLinkLandingHtml({
+            ok: false,
+            title: 'Link Expired or Used',
+            message: 'This confirmation link is no longer active. Please request a new link in LiveConnect.',
+          })
+        );
+      }
+
+      const expectedHash = hashStepUpLinkSecret(challengeId, linkSecret, deps.readEnvSetting);
+      if (!timingSafeEqualStr(String(row.secret_hash || ''), expectedHash)) {
+        return res.status(403).send(
+          renderStepUpLinkLandingHtml({
+            ok: false,
+            title: 'Invalid Confirmation Link',
+            message: 'This verification link could not be validated.',
+          })
+        );
+      }
+
+      if (Number(row.verified) === 1) {
+        return res.status(200).send(
+          renderStepUpLinkLandingHtml({
+            ok: true,
+            title: 'Already Confirmed',
+            message: 'Your identity is already confirmed.',
+            detail: 'Switch back to LiveConnect to continue your action.',
+          })
+        );
+      }
+
+      const expiresMs = Date.parse(row.expires_at);
+      if (!Number.isFinite(expiresMs) || expiresMs < Date.now()) {
+        db.prepare('DELETE FROM step_up_link_challenges WHERE id = ?').run(row.id);
+        return res.status(410).send(
+          renderStepUpLinkLandingHtml({
+            ok: false,
+            title: 'Link Expired',
+            message: 'This verification link expired after 10 minutes. Request a new link inside LiveConnect.',
+          })
+        );
+      }
+
+      if (!oobCode) {
+        return res.status(400).send(
+          renderStepUpLinkLandingHtml({
+            ok: false,
+            title: 'Invalid Confirmation Link',
+            message: 'Missing verification code. Please open the full link directly from your email.',
+          })
+        );
+      }
+
+      const fbApiKey = deps.getFirebaseWebApiKey();
+      if (!fbApiKey) {
+        return res.status(503).send(
+          renderStepUpLinkLandingHtml({
+            ok: false,
+            title: 'Verification Unavailable',
+            message: 'Server configuration is missing Firebase credentials. Please confirm with Google inside LiveConnect.',
+          })
+        );
+      }
+
+      const verifyRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithEmailLink?key=${encodeURIComponent(fbApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: row.email,
+            oobCode,
+          }),
+        }
+      );
+      const verifyData = (await verifyRes.json().catch(() => ({}))) as any;
+
+      if (
+        !verifyRes.ok ||
+        String(verifyData?.email || '').trim().toLowerCase() !== String(row.email).trim().toLowerCase()
+      ) {
+        return res.status(400).send(
+          renderStepUpLinkLandingHtml({
+            ok: false,
+            title: 'Link Expired or Already Used',
+            message: 'This email confirmation link is invalid or already used. Please request a fresh link inside LiveConnect.',
+          })
+        );
+      }
+
+      db.prepare('UPDATE step_up_link_challenges SET verified = 1, verified_at = ? WHERE id = ? AND verified = 0').run(
+        new Date().toISOString(),
+        row.id
+      );
+
+      return res.status(200).send(
+        renderStepUpLinkLandingHtml({
+          ok: true,
+          title: 'Identity Confirmed',
+          message: 'Your email confirmation succeeded for LiveConnect.',
+          detail: 'You can now switch back to the LiveConnect app or tab — it will continue automatically.',
+        })
+      );
+    } catch {
+      return res.status(500).send(
+        renderStepUpLinkLandingHtml({
+          ok: false,
+          title: 'Something Went Wrong',
+          message: 'Could not complete verification right now. Please try again inside LiveConnect.',
+        })
+      );
     }
   });
 
@@ -250,11 +842,13 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   // ====================================================================
   // PART A1 & A2: ACCOUNT INFORMATION & PASSWORD
   // ====================================================================
-  router.get('/account/security-state', deps.requireAuth, (req, res) => {
+  router.get('/account/security-state', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
       if (!userRow) return res.status(404).json({ error: 'Account not found.' });
+
+      await restoreTwoStepFromFirestoreIfMissing(req, userId);
 
       const prof = db
         .prepare('SELECT phone_number FROM profiles WHERE id = ? LIMIT 1')
@@ -1095,10 +1689,11 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   // ====================================================================
   // PART D: 2-STEP VERIFICATION & BACKUP CODES
   // ====================================================================
-  router.get('/security/two-step', deps.requireAuth, (req, res) => {
+  router.get('/security/two-step', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
-      const userRow = findUserById(userId);
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
+      await restoreTwoStepFromFirestoreIfMissing(req, userId);
       const secRow = db
         .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
         .get(userId) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
@@ -1119,7 +1714,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   router.post('/security/two-step/totp-setup', deps.requireAuth, (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
-      const userRow = findUserById(userId);
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
       if (!userRow) return res.status(404).json({ error: 'Account not found.' });
 
       const { stepUpToken } = req.body || {};
@@ -1151,10 +1746,10 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
     }
   });
 
-  router.post('/security/two-step/enable', deps.requireAuth, (req, res) => {
+  router.post('/security/two-step/enable', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
-      const userRow = findUserById(userId);
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
       if (!userRow) return res.status(404).json({ error: 'Account not found.' });
 
       const { stepUpToken, method, setupToken, totpCode } = req.body || {};
@@ -1225,21 +1820,24 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
+      await syncTwoStepToFirestoreIfPossible(req, userId);
+
       return res.json({
         success: true,
         enabled: true,
         method,
         backupCodes,
+        unusedBackupCodesCount: backupCodes.length,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to enable 2-step verification.' });
     }
   });
 
-  router.post('/security/two-step/disable', deps.requireAuth, (req, res) => {
+  router.post('/security/two-step/disable', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
-      const userRow = findUserById(userId);
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
       if (!userRow) return res.status(404).json({ error: 'Account not found.' });
 
       const { stepUpToken } = req.body || {};
@@ -1274,31 +1872,36 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
+      await syncTwoStepToFirestoreIfPossible(req, userId);
+
       return res.json({ success: true, enabled: false });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to disable 2-step verification.' });
     }
   });
 
-  router.get('/security/backup-codes', deps.requireAuth, (req, res) => {
+  router.get('/security/backup-codes', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
+      await restoreTwoStepFromFirestoreIfMissing(req, userId);
       const totalRow = db
         .prepare('SELECT COUNT(*) AS cnt FROM backup_codes WHERE user_id = ?')
         .get(userId) as { cnt?: number } | undefined;
+      const codes = getUnusedBackupCodesForUser(userId, deps.readEnvSetting);
       return res.json({
         unusedCount: getUnusedBackupCodesCount(userId),
         totalCount: Number(totalRow?.cnt || 0),
+        codes,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load backup code status.' });
     }
   });
 
-  router.post('/security/backup-codes/regenerate', deps.requireAuth, (req, res) => {
+  router.post('/security/backup-codes/regenerate', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
-      const userRow = findUserById(userId);
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
       if (!userRow) return res.status(404).json({ error: 'Account not found.' });
 
       const { stepUpToken } = req.body || {};
@@ -1321,6 +1924,8 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         city: deviceInfo.city,
         readEnv: deps.readEnvSetting,
       });
+
+      await syncTwoStepToFirestoreIfPossible(req, userId);
 
       return res.json({ success: true, backupCodes });
     } catch (err: any) {
@@ -1418,7 +2023,34 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         verified = otpCheck.ok;
         if (!verified) errMsg = otpCheck.error || 'Incorrect email verification code.';
       } else if (parsed.method === 'password') {
-        verified = verifyPassword(submitted, userRow.password_hash);
+        verified = Boolean(userRow.password_hash && verifyPassword(submitted, userRow.password_hash));
+        if (!verified && !userRow.password_hash && userRow.email) {
+          const fbKey = deps.getFirebaseWebApiKey();
+          if (fbKey) {
+            try {
+              const fbRes = await fetch(
+                `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(fbKey)}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    email: userRow.email,
+                    password: submitted,
+                    returnSecureToken: false,
+                  }),
+                }
+              );
+              if (fbRes.ok) {
+                verified = true;
+                db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+                  hashPassword(submitted),
+                  new Date().toISOString(),
+                  userRow.id
+                );
+              }
+            } catch {}
+          }
+        }
         if (!verified) errMsg = 'Incorrect account password.';
       } else if (parsed.method === 'totp') {
         const secRow = db
@@ -1489,11 +2121,30 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       let userRow = await deps.resolveLiveUserRow(claims.uid, deps.syncProfileCacheAfterModeration);
       userRow = userRow || findUserById(claims.uid);
       if (!userRow) {
+        const hadByEmail = Boolean(
+          claims.email &&
+            db
+              .prepare('SELECT 1 FROM users WHERE lower(email) = lower(?) LIMIT 1')
+              .get(claims.email.trim().toLowerCase())
+        );
         userRow = deps.ensureFirebaseUserRowSynced(claims);
-        isBrandNewUser = Boolean(userRow);
+        if (userRow && userRow.id !== claims.uid) {
+          userRow = (await deps.resolveLiveUserRow(userRow.id, deps.syncProfileCacheAfterModeration)) || userRow;
+        }
+        isBrandNewUser = Boolean(userRow && !hadByEmail);
       }
       if (!userRow) {
         return res.json({ success: true, needsOnboarding: true });
+      }
+
+      const restoredTwoStep = await restoreTwoStepFromFirestoreIfMissing(
+        req,
+        userRow.id,
+        bearer,
+        claims.uid
+      );
+      if (restoredTwoStep) {
+        isBrandNewUser = false;
       }
 
       // If client already sends a valid tracked SQLite x-session-token for this user, refresh device metadata cleanly

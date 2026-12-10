@@ -774,6 +774,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "fullName", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "UserSecurityConfig": {
+      "title": "UserSecurityConfig",
+      "description": "Owner-only 2-step verification settings storing encrypted TOTP payload and HMAC-SHA256 backup code hashes.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enabled": { "type": "boolean" },
+        "method": { "type": "string", "enum": ["email", "password", "totp"] },
+        "totpSecretEnc": { "type": "string", "maxLength": 512 },
+        "backupCodeHashes": { "type": "array", "maxItems": 10 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "enabled", "updatedAt"]
     }
   },
   "firestore": {
@@ -792,6 +806,10 @@
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/PrivateUserInfo" },
       "description": "Private PII and role document (docId='info') readable only by owner or admin."
+    },
+    "/users/{userId}/security/{docId}": {
+      "schema": { "$ref": "#/entities/UserSecurityConfig" },
+      "description": "Owner-only 2-step verification config (docId='two_step') storing encrypted TOTP secret and HMAC backup code hashes."
     },
     "/follows/{followId}": {
       "schema": { "$ref": "#/entities/FollowRelation" },

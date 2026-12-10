@@ -395,6 +395,16 @@ export function useAuth() {
       setSelfMetaLoading(false);
       ipSyncedUserRef.current = null;
       clearAccountSecurityCache();
+      if (typeof window !== 'undefined') {
+        try {
+          const keysToRemove: string[] = [];
+          for (let i = 0; i < sessionStorage.length; i++) {
+            const k = sessionStorage.key(i);
+            if (k && k.startsWith('lc_sec_state_')) keysToRemove.push(k);
+          }
+          for (const k of keysToRemove) sessionStorage.removeItem(k);
+        } catch {}
+      }
     },
     [updateProfileState, updateUserState]
   );

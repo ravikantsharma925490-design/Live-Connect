@@ -6,6 +6,7 @@ import nodemailer from 'nodemailer';
 import dns from 'dns';
 import { db, generateId, getAppSetting, setAppSetting } from './db';
 import { getClientIpFromRequest, lookupIpGeo } from './friendsHelpers';
+import { fsRestGetDoc, fsRestSetOrPatchDoc } from './firestoreRest';
 
 export type ReadEnvFn = (key: string) => string;
 
@@ -91,6 +92,18 @@ export function getSecurityHmacSecret(readEnv?: ReadEnvFn): string {
   const existing = getAppSetting('otp_hmac_secret', '');
   if (existing && existing.length >= 32) {
     cachedSecurityHmacSecret = existing;
+    return cachedSecurityHmacSecret;
+  }
+  const encKey = (
+    (readEnv ? readEnv('TWO_STEP_ENC_KEY') : '') ||
+    process.env.TWO_STEP_ENC_KEY ||
+    ''
+  ).trim();
+  if (encKey.length >= 16) {
+    cachedSecurityHmacSecret = crypto
+      .createHmac('sha256', encKey)
+      .update('liveconnect-security-hmac-v1')
+      .digest('hex');
     return cachedSecurityHmacSecret;
   }
   const generated = crypto.randomBytes(32).toString('hex');
@@ -421,6 +434,51 @@ function hashBackupCode(userId: string, normalizedCode: string, readEnv?: ReadEn
     .digest('hex');
 }
 
+function getBackupCodeCipherKey(readEnv?: ReadEnvFn): Buffer {
+  const rawEncKey = (
+    (readEnv ? readEnv('TWO_STEP_ENC_KEY') : '') ||
+    process.env.TWO_STEP_ENC_KEY ||
+    ''
+  ).trim();
+  if (rawEncKey.length >= 16) {
+    return crypto
+      .createHmac('sha256', rawEncKey)
+      .update('liveconnect-backup-code-enc-v1')
+      .digest();
+  }
+  return crypto
+    .createHmac('sha256', getSecurityHmacSecret(readEnv))
+    .update('liveconnect-backup-code-enc-v1')
+    .digest();
+}
+
+function encryptBackupCode(plainCode: string, readEnv?: ReadEnvFn): string {
+  const key = getBackupCodeCipherKey(readEnv);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainCode), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function decryptBackupCode(encryptedPayload: string | null | undefined, readEnv?: ReadEnvFn): string | null {
+  if (!encryptedPayload || typeof encryptedPayload !== 'string') return null;
+  try {
+    const parts = encryptedPayload.split('.');
+    if (parts.length !== 3) return null;
+    const key = getBackupCodeCipherKey(readEnv);
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const ciphertext = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return plain.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
 export function generateBackupCodesForUser(userId: string, readEnv?: ReadEnvFn): string[] {
   const codes: string[] = [];
   const seen = new Set<string>();
@@ -434,11 +492,31 @@ export function generateBackupCodesForUser(userId: string, readEnv?: ReadEnvFn):
   const nowIso = new Date().toISOString();
   db.prepare('DELETE FROM backup_codes WHERE user_id = ?').run(userId);
   const insert = db.prepare(
-    'INSERT INTO backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
+    'INSERT INTO backup_codes (id, user_id, code_hash, code_enc, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)'
   );
   for (const code of codes) {
     const normalized = normalizeBackupCodeInput(code);
-    insert.run(generateId(), userId, hashBackupCode(userId, normalized, readEnv), nowIso);
+    insert.run(
+      generateId(),
+      userId,
+      hashBackupCode(userId, normalized, readEnv),
+      encryptBackupCode(code, readEnv),
+      nowIso
+    );
+  }
+  return codes;
+}
+
+export function getUnusedBackupCodesForUser(userId: string, readEnv?: ReadEnvFn): string[] {
+  const rows = db
+    .prepare(
+      'SELECT code_enc FROM backup_codes WHERE user_id = ? AND used_at IS NULL ORDER BY created_at ASC, rowid ASC'
+    )
+    .all(userId) as Array<{ code_enc?: string | null }>;
+  const codes: string[] = [];
+  for (const row of rows) {
+    const plain = decryptBackupCode(row.code_enc, readEnv);
+    if (plain) codes.push(plain);
   }
   return codes;
 }
@@ -780,4 +858,156 @@ export function getUnreadSecurityAlertsCount(userId: string): number {
     .prepare('SELECT COUNT(*) AS cnt FROM security_alerts WHERE user_id = ? AND read_at IS NULL')
     .get(userId) as { cnt?: number } | undefined;
   return Number(row?.cnt || 0);
+}
+
+// ---------- Firestore 2-Step Verification Durability Helpers ----------
+
+export function getBackupCodeHashesForUser(userId: string): string[] {
+  const rows = db
+    .prepare('SELECT code_hash FROM backup_codes WHERE user_id = ? AND used_at IS NULL ORDER BY created_at ASC')
+    .all(userId) as Array<{ code_hash: string }>;
+  return rows
+    .map((r) => String(r.code_hash || '').trim())
+    .filter((h) => h.length >= 16 && h.length <= 128)
+    .slice(0, 10);
+}
+
+export function restoreUserTwoStepFromFsRecord(
+  userId: string,
+  fsDoc: Record<string, any> | null | undefined
+): boolean {
+  if (!fsDoc || typeof fsDoc !== 'object' || typeof fsDoc.enabled !== 'boolean') {
+    return false;
+  }
+
+  const existing = db
+    .prepare('SELECT user_id FROM user_security WHERE user_id = ? LIMIT 1')
+    .get(userId) as { user_id?: string } | undefined;
+  if (existing?.user_id) {
+    return false;
+  }
+
+  const enabled = Boolean(fsDoc.enabled);
+  const rawMethod = typeof fsDoc.method === 'string' ? fsDoc.method : null;
+  const method: TwoStepMethod | null =
+    enabled && (rawMethod === 'email' || rawMethod === 'password' || rawMethod === 'totp')
+      ? rawMethod
+      : enabled
+        ? 'email'
+        : null;
+  const totpSecretEnc =
+    enabled && method === 'totp' && typeof fsDoc.totpSecretEnc === 'string' && fsDoc.totpSecretEnc.trim()
+      ? fsDoc.totpSecretEnc.trim().slice(0, 512)
+      : null;
+
+  const backupHashes = Array.isArray(fsDoc.backupCodeHashes)
+    ? fsDoc.backupCodeHashes
+        .filter((h): h is string => typeof h === 'string' && h.trim().length >= 16 && h.trim().length <= 128)
+        .map((h) => h.trim())
+        .slice(0, 10)
+    : [];
+
+  const nowIso = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `INSERT OR IGNORE INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(userId, enabled ? 1 : 0, method, totpSecretEnc, nowIso);
+
+    if (enabled && backupHashes.length > 0 && getUnusedBackupCodesCount(userId) === 0) {
+      const insertBackup = db.prepare(
+        'INSERT INTO backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
+      );
+      for (const codeHash of backupHashes) {
+        insertBackup.run(generateId(), userId, codeHash, nowIso);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
+    throw err;
+  }
+
+  return enabled;
+}
+
+export async function syncTwoStepToFirestoreIfPossible(
+  req: express.Request,
+  userId: string
+): Promise<boolean> {
+  const fbToken = (req as any).firebaseAuthToken as string | undefined;
+  const fbUid = (req as any).firebaseUid as string | undefined;
+  if (!fbToken || !fbUid) return false;
+
+  try {
+    const secRow = db
+      .prepare('SELECT two_step_enabled, two_step_method, totp_secret_enc FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userId) as
+      | { two_step_enabled?: number; two_step_method?: string | null; totp_secret_enc?: string | null }
+      | undefined;
+
+    const enabled = Boolean(secRow?.two_step_enabled);
+    const method = enabled ? String(secRow?.two_step_method || 'email') : null;
+    const totpSecretEnc =
+      enabled && method === 'totp' && secRow?.totp_secret_enc ? String(secRow.totp_secret_enc) : null;
+    const backupCodeHashes = enabled ? getBackupCodeHashesForUser(userId) : [];
+
+    return await Promise.race<boolean>([
+      fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${fbUid}/security/two_step`,
+        {
+          userId: fbUid,
+          enabled,
+          method,
+          totpSecretEnc,
+          backupCodeHashes,
+        },
+        { serverTimestampKeys: ['updatedAt'] }
+      ),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 4000)),
+    ]);
+  } catch {
+    return false;
+  }
+}
+
+const twoStepRestoreCheckedAt = new Map<string, number>();
+
+export async function restoreTwoStepFromFirestoreIfMissing(
+  req: express.Request,
+  userId: string,
+  fbTokenOverride?: string | null,
+  fbUidOverride?: string | null
+): Promise<boolean> {
+  const existing = db
+    .prepare('SELECT user_id FROM user_security WHERE user_id = ? LIMIT 1')
+    .get(userId) as { user_id?: string } | undefined;
+  if (existing?.user_id) return false;
+
+  const fbToken = fbTokenOverride || ((req as any).firebaseAuthToken as string | undefined);
+  const fbUid = fbUidOverride || ((req as any).firebaseUid as string | undefined);
+  if (!fbToken || !fbUid) return false;
+
+  if (!fbTokenOverride) {
+    const lastCheck = twoStepRestoreCheckedAt.get(userId) || 0;
+    if (Date.now() - lastCheck < 15_000) {
+      return false;
+    }
+    twoStepRestoreCheckedAt.set(userId, Date.now());
+  }
+
+  try {
+    const fsDoc = await Promise.race<Record<string, any> | null>([
+      fsRestGetDoc(fbToken, `users/${fbUid}/security/two_step`),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+    ]);
+    if (!fsDoc) return false;
+    return restoreUserTwoStepFromFsRecord(userId, fsDoc);
+  } catch {
+    return false;
+  }
 }

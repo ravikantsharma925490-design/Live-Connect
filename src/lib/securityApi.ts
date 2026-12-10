@@ -124,12 +124,42 @@ export async function stepUpGoogleApi(idToken: string, purpose: string): Promise
   return data;
 }
 
-export async function stepUpSendOtpApi(): Promise<{
+export interface StepUpQuotaStatus {
+  dailyUsed: number;
+  dailyLimit: number;
+  remaining: number;
+  exhausted: boolean;
+  smtpConfigured: boolean;
+  mode: 'otp' | 'verification_link';
+  emailHint?: string | null;
+}
+
+export async function stepUpGetStatusApi(): Promise<StepUpQuotaStatus> {
+  const headers = await getAuthHeaders();
+  const res = await fetchWithTimeout('/api/auth/step-up/status', { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) {
+    throw new Error(data?.error || 'Failed to check verification status.');
+  }
+  return data as StepUpQuotaStatus;
+}
+
+export async function stepUpSendOtpApi(purpose?: string): Promise<{
   success: boolean;
   available: boolean;
+  mode?: 'otp' | 'verification_link';
+  linkSent?: boolean;
+  challengeId?: string;
+  expiresInSeconds?: number;
+  cooldownSeconds?: number;
   alreadyActive?: boolean;
   remainingSeconds?: number;
   emailHint?: string | null;
+  dailyUsed?: number;
+  dailyLimit?: number;
+  remaining?: number;
+  exhausted?: boolean;
+  reason?: string;
   message?: string;
   error?: string;
 }> {
@@ -137,10 +167,63 @@ export async function stepUpSendOtpApi(): Promise<{
   const res = await fetchWithTimeout('/api/auth/step-up/send-otp', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ purpose: purpose || '*' }),
   });
   const data = await parseJsonResponse(res);
   if (res.status === 429) {
-    throw new Error(data?.error || 'Please wait before requesting another code.');
+    const err: any = new Error(data?.error || 'Please wait before requesting another verification.');
+    err.retryAfterSeconds = data?.retryAfterSeconds;
+    throw err;
+  }
+  return data;
+}
+
+export async function stepUpStartLinkApi(
+  purpose: string,
+  forceNew = false
+): Promise<{
+  success: boolean;
+  mode: 'verification_link';
+  linkSent: boolean;
+  alreadyActive?: boolean;
+  challengeId?: string;
+  expiresInSeconds?: number;
+  cooldownSeconds?: number;
+  emailHint?: string | null;
+  dailyUsed?: number;
+  dailyLimit?: number;
+  remaining?: number;
+  error?: string;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetchWithTimeout('/api/auth/step-up/link/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ purpose, forceNew }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    const err: any = new Error(data?.error || 'Could not send verification link.');
+    err.retryAfterSeconds = data?.retryAfterSeconds;
+    throw err;
+  }
+  return data;
+}
+
+export async function stepUpCheckLinkStatusApi(
+  challengeId: string,
+  purpose: string
+): Promise<{
+  verified: boolean;
+  expired?: boolean;
+  stepUpToken?: string;
+}> {
+  const headers = await getAuthHeaders();
+  const params = new URLSearchParams({ challengeId, purpose });
+  const res = await fetchWithTimeout(`/api/auth/step-up/link/status?${params.toString()}`, { headers });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) {
+    throw new Error(data?.error || 'Could not check verification link status.');
   }
   return data;
 }
@@ -364,6 +447,7 @@ export async function enableTwoStepApi(payload: {
   enabled: boolean;
   method: TwoStepMethod;
   backupCodes: string[];
+  unusedBackupCodesCount?: number;
 }> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/security/two-step/enable', {
@@ -395,6 +479,7 @@ export async function disableTwoStepApi(stepUpToken: string): Promise<{ success:
 export async function getBackupCodesStatusApi(): Promise<{
   unusedCount: number;
   totalCount: number;
+  codes?: string[];
 }> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/security/backup-codes', { headers });
