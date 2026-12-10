@@ -168,7 +168,7 @@ export async function removeProfilePictureFromB2(options: {
   b2FileId?: string | null;
   onUpdateProfile: (updates: { avatar_url: null; b2_file_id: null; b2_file_name: null }) => Promise<boolean>;
 }): Promise<void> {
-  const { userId, b2FileId, onUpdateProfile } = options;
+  const { b2FileId, onUpdateProfile } = options;
 
   // 1. Delete object from Backblaze B2 if file ID exists
   if (b2FileId) {

@@ -57,7 +57,7 @@ import { initAppTheme, applyAppTheme } from '@/src/lib/theme';
 import { BubbleStylePickerModal } from '@/src/components/chat/BubbleStylePickerModal';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { getSecurityAlertsApi } from '@/src/lib/securityApi';
-import { Profile, Message, UserReportSource } from '@/src/types';
+import { Profile, UserReportSource } from '@/src/types';
 
 // Ensures the cinematic launch animation plays strictly once on cold app launch
 let launchSplashCompleted = false;
@@ -313,7 +313,6 @@ function LiveConnectApp() {
     batchDeleteConversations,
     setDisappearingMessages,
     setChatTheme,
-    markConversationAsRead,
   } = useConversations(readyUserId, activeTab, readyProfile);
 
   isConvMutedRef.current = (conversationId: string) => {
@@ -334,7 +333,6 @@ function LiveConnectApp() {
     startCall,
     acceptCall,
     rejectCall,
-    cancelCall,
     endCall,
     toggleMicrophone,
     toggleCamera,
@@ -941,8 +939,6 @@ function LiveConnectApp() {
             onOpenSettingsModal={() => setIsSettingsOpen(true)}
             onOpenAccountStatus={() => setIsAccountStatusOpen(true)}
             onOpenRequestVerification={() => setIsRequestVerificationOpen(true)}
-            onOpenNotifications={() => setIsNotificationOpen(true)}
-            unreadNotificationsCount={unreadNotificationsCount}
             onSignOut={signOut}
             followersCount={socialRelations.followersCount}
             followingCount={socialRelations.followingCount}

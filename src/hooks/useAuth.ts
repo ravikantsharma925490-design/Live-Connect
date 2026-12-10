@@ -72,6 +72,7 @@ import {
   startPasskeyLoginApi,
   verifyTwoStepChallengeApi,
 } from '@/src/lib/securityApi';
+import { clearAccountSecurityCache } from '@/src/components/settings/AccountSecuritySubViews';
 
 export const SESSION_STORAGE_KEY = 'liveconnect_session_token';
 export const APPEAL_TOKEN_STORAGE_KEY = 'liveconnect_appeal_token';
@@ -393,6 +394,7 @@ export function useAuth() {
       setSelfMeta(null);
       setSelfMetaLoading(false);
       ipSyncedUserRef.current = null;
+      clearAccountSecurityCache();
     },
     [updateProfileState, updateUserState]
   );
@@ -765,8 +767,10 @@ export function useAuth() {
             setTwoStepChallenge({
               method: fbSessRes.method,
               challengeToken: fbSessRes.challengeToken,
-              userId: fbSessRes.userId || fbUser.uid,
               emailHint: fbSessRes.emailHint || fbUser.email || null,
+              unusedBackupCodesCount: fbSessRes.unusedBackupCodesCount,
+              otpSent: fbSessRes.otpSent,
+              otpUnavailableReason: fbSessRes.otpUnavailableReason ?? null,
             });
             return { two_step_required: true };
           }
@@ -1412,8 +1416,10 @@ export function useAuth() {
       setTwoStepChallenge({
         method: data.method,
         challengeToken: data.challengeToken,
-        userId: data.userId,
         emailHint: data.emailHint || null,
+        unusedBackupCodesCount: data.unusedBackupCodesCount,
+        otpSent: data.otpSent,
+        otpUnavailableReason: data.otpUnavailableReason ?? null,
       });
       return { success: false, two_step_required: true };
     }
@@ -2017,8 +2023,10 @@ export function useAuth() {
           setTwoStepChallenge({
             method: data.method,
             challengeToken: data.challengeToken,
-            userId: data.userId,
             emailHint: data.emailHint || cleanEmail,
+            unusedBackupCodesCount: data.unusedBackupCodesCount,
+            otpSent: data.otpSent,
+            otpUnavailableReason: data.otpUnavailableReason ?? null,
           });
           return { success: false, two_step_required: true };
         }
@@ -2051,8 +2059,10 @@ export function useAuth() {
         setTwoStepChallenge({
           method: data.method,
           challengeToken: data.challengeToken,
-          userId: data.userId,
           emailHint: data.emailHint || null,
+          unusedBackupCodesCount: data.unusedBackupCodesCount,
+          otpSent: data.otpSent,
+          otpUnavailableReason: data.otpUnavailableReason ?? null,
         });
         return { success: false, two_step_required: true };
       }

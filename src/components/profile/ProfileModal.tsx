@@ -19,7 +19,6 @@ import {
   Loader2,
   Users,
   UserCheck,
-  UserPlus,
   Camera,
   Upload,
   Trash2,
@@ -27,7 +26,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { Profile, SelfProfileMeta, UserRelationStatus } from '@/src/types';
-import { cn, getAvatarColor, getInitials, formatJoinedYear } from '@/src/lib/utils';
+import { cn, formatJoinedYear } from '@/src/lib/utils';
 import { checkUsernameAvailability } from '@/src/hooks/useAuth';
 import { WORLD_COUNTRIES } from '@/src/lib/worldData';
 import { PHONE_COUNTRIES, splitE164PhoneNumber } from '@/src/lib/phoneCountries';

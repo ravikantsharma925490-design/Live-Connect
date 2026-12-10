@@ -98,7 +98,7 @@ export async function uploadBufferToCloudinary(options: {
   mimeType: string;
   fileName?: string;
 }): Promise<CloudinaryUploadResult> {
-  const { buffer, category, userId, conversationId, mimeType, fileName } = options;
+  const { buffer, category, userId, conversationId } = options;
 
   // 1. Enforce Server-Side Size Validation
   const validation = validateCloudinaryFileSize(buffer.length, category);

@@ -18,6 +18,25 @@ function publicDeviceHeaders(): Record<string, string> {
   };
 }
 
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 12000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out. Please check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function parseJsonResponse(res: Response): Promise<any> {
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && data?.code === 'FORCE_LOGOUT' && typeof window !== 'undefined') {
@@ -28,7 +47,7 @@ async function parseJsonResponse(res: Response): Promise<any> {
 
 export async function getAccountSecurityStateApi(): Promise<AccountSecurityState> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/account/security-state', { headers });
+  const res = await fetchWithTimeout('/api/account/security-state', { headers });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data?.error || 'Failed to load account security info.');
   return data as AccountSecurityState;
@@ -42,7 +61,7 @@ export async function updateAccountPhoneApi(phoneNumber: string, countryDialCode
   e164PhoneForSync: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/account/phone', {
+  const res = await fetchWithTimeout('/api/account/phone', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ phoneNumber, countryDialCode }),
@@ -59,7 +78,7 @@ export async function changeAccountPasswordApi(currentPassword: string, newPassw
   message: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/account/password/change', {
+  const res = await fetchWithTimeout('/api/account/password/change', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ currentPassword, newPassword }),
@@ -76,7 +95,7 @@ export async function setAccountPasswordApi(stepUpToken: string, newPassword: st
   message: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/account/password/set', {
+  const res = await fetchWithTimeout('/api/account/password/set', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ stepUpToken, newPassword }),
@@ -93,7 +112,7 @@ export async function stepUpGoogleApi(idToken: string, purpose: string): Promise
   stepUpToken: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/auth/step-up/google', {
+  const res = await fetchWithTimeout('/api/auth/step-up/google', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ idToken, purpose }),
@@ -115,7 +134,7 @@ export async function stepUpSendOtpApi(): Promise<{
   error?: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/auth/step-up/send-otp', {
+  const res = await fetchWithTimeout('/api/auth/step-up/send-otp', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
   });
@@ -131,7 +150,7 @@ export async function stepUpVerifyOtpApi(code: string, purpose: string): Promise
   stepUpToken: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/auth/step-up/verify-otp', {
+  const res = await fetchWithTimeout('/api/auth/step-up/verify-otp', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ code, purpose }),
@@ -145,7 +164,7 @@ export async function stepUpVerifyOtpApi(code: string, purpose: string): Promise
 
 export async function listPasskeysApi(): Promise<{ available: boolean; passkeys: PasskeyItem[] }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/passkeys', { headers });
+  const res = await fetchWithTimeout('/api/passkeys', { headers });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data?.error || 'Failed to load passkeys.');
   return data;
@@ -156,7 +175,7 @@ export async function startPasskeyRegisterApi(stepUpToken: string): Promise<{
   options: any;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/passkeys/register/options', {
+  const res = await fetchWithTimeout('/api/passkeys/register/options', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ stepUpToken }),
@@ -175,7 +194,7 @@ export async function finishPasskeyRegisterApi(
   name: string
 ): Promise<{ success: boolean; passkey: PasskeyItem }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/passkeys/register/verify', {
+  const res = await fetchWithTimeout('/api/passkeys/register/verify', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ stepUpToken, challengeId, response, name }),
@@ -189,7 +208,7 @@ export async function finishPasskeyRegisterApi(
 
 export async function deletePasskeyApi(id: string, stepUpToken: string): Promise<void> {
   const headers = await getAuthHeaders();
-  const res = await fetch(`/api/passkeys/${encodeURIComponent(id)}`, {
+  const res = await fetchWithTimeout(`/api/passkeys/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ stepUpToken }),
@@ -201,7 +220,7 @@ export async function deletePasskeyApi(id: string, stepUpToken: string): Promise
 }
 
 export async function startPasskeyLoginApi(): Promise<{ challengeId: string; options: any }> {
-  const res = await fetch('/api/passkeys/login/options', {
+  const res = await fetchWithTimeout('/api/passkeys/login/options', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
   });
@@ -213,7 +232,7 @@ export async function startPasskeyLoginApi(): Promise<{ challengeId: string; opt
 }
 
 export async function finishPasskeyLoginApi(challengeId: string, response: any): Promise<any> {
-  const res = await fetch('/api/passkeys/login/verify', {
+  const res = await fetchWithTimeout('/api/passkeys/login/verify', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
     body: JSON.stringify({ challengeId, response }),
@@ -231,7 +250,7 @@ export async function getSecurityAlertsApi(): Promise<{
 }> {
   const headers = await getAuthHeaders();
   if (!headers.Authorization) return { unreadCount: 0, alerts: [] };
-  const res = await fetch('/api/security/alerts', { headers });
+  const res = await fetchWithTimeout('/api/security/alerts', { headers });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data?.error || 'Failed to load security alerts.');
   return data;
@@ -239,7 +258,7 @@ export async function getSecurityAlertsApi(): Promise<{
 
 export async function markSecurityAlertReadApi(id: string): Promise<{ unreadCount: number }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/alerts/read', {
+  const res = await fetchWithTimeout('/api/security/alerts/read', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ id }),
@@ -251,7 +270,7 @@ export async function markSecurityAlertReadApi(id: string): Promise<{ unreadCoun
 
 export async function markAllSecurityAlertsReadApi(): Promise<{ unreadCount: number }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/alerts/read-all', {
+  const res = await fetchWithTimeout('/api/security/alerts/read-all', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
   });
@@ -262,7 +281,7 @@ export async function markAllSecurityAlertsReadApi(): Promise<{ unreadCount: num
 
 export async function listDevicesApi(): Promise<{ devices: DeviceSessionItem[] }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/devices', { headers });
+  const res = await fetchWithTimeout('/api/security/devices', { headers });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data?.error || 'Failed to load devices.');
   return data;
@@ -273,7 +292,7 @@ export async function revokeDeviceApi(tokenId: string): Promise<{
   revokedCurrent?: boolean;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/devices/revoke', {
+  const res = await fetchWithTimeout('/api/security/devices/revoke', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ tokenId }),
@@ -290,7 +309,7 @@ export async function revokeOtherDevicesApi(): Promise<{
   removedCount: number;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/devices/revoke-others', {
+  const res = await fetchWithTimeout('/api/security/devices/revoke-others', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
   });
@@ -310,7 +329,7 @@ export async function getTwoStepStatusApi(): Promise<{
   unusedBackupCodesCount: number;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/two-step', { headers });
+  const res = await fetchWithTimeout('/api/security/two-step', { headers });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data?.error || 'Failed to load 2-step settings.');
   return data;
@@ -323,7 +342,7 @@ export async function prepareTotpSetupApi(stepUpToken: string): Promise<{
   setupToken: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/two-step/totp-setup', {
+  const res = await fetchWithTimeout('/api/security/two-step/totp-setup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ stepUpToken }),
@@ -347,7 +366,7 @@ export async function enableTwoStepApi(payload: {
   backupCodes: string[];
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/two-step/enable', {
+  const res = await fetchWithTimeout('/api/security/two-step/enable', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
@@ -361,7 +380,7 @@ export async function enableTwoStepApi(payload: {
 
 export async function disableTwoStepApi(stepUpToken: string): Promise<{ success: boolean }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/two-step/disable', {
+  const res = await fetchWithTimeout('/api/security/two-step/disable', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ stepUpToken }),
@@ -378,7 +397,7 @@ export async function getBackupCodesStatusApi(): Promise<{
   totalCount: number;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/backup-codes', { headers });
+  const res = await fetchWithTimeout('/api/security/backup-codes', { headers });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data?.error || 'Failed to load backup codes.');
   return data;
@@ -389,7 +408,7 @@ export async function regenerateBackupCodesApi(stepUpToken: string): Promise<{
   backupCodes: string[];
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch('/api/security/backup-codes/regenerate', {
+  const res = await fetchWithTimeout('/api/security/backup-codes/regenerate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ stepUpToken }),
@@ -406,7 +425,7 @@ export async function resendTwoStepOtpApi(challengeToken: string): Promise<{
   alreadyActive?: boolean;
   remainingSeconds?: number;
 }> {
-  const res = await fetch('/api/auth/two-step/resend-otp', {
+  const res = await fetchWithTimeout('/api/auth/two-step/resend-otp', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
     body: JSON.stringify({ challengeToken }),
@@ -423,7 +442,7 @@ export async function verifyTwoStepChallengeApi(
   code: string,
   isBackupCode: boolean
 ): Promise<any> {
-  const res = await fetch('/api/auth/two-step/verify', {
+  const res = await fetchWithTimeout('/api/auth/two-step/verify', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
     body: JSON.stringify({ challengeToken, code, isBackupCode }),
@@ -440,7 +459,7 @@ export async function issueFirebaseSessionApi(
   interactiveLogin: boolean,
   existingSessionToken?: string | null
 ): Promise<any> {
-  const res = await fetch('/api/auth/firebase-session', {
+  const res = await fetchWithTimeout('/api/auth/firebase-session', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

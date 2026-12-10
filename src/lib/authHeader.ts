@@ -25,7 +25,10 @@ export async function getAuthHeaders(forceRefresh = false): Promise<Record<strin
 
   try {
     if (auth.currentUser) {
-      const idToken = await auth.currentUser.getIdToken(forceRefresh);
+      const idToken = await Promise.race<string | null>([
+        auth.currentUser.getIdToken(forceRefresh),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+      ]);
       if (idToken) {
         return {
           ...deviceHeaders,

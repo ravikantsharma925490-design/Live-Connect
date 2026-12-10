@@ -13,7 +13,6 @@ import {
   Search,
   CheckCircle2,
   Send,
-  AlertCircle,
   ExternalLink,
   Database,
   Loader2,
@@ -21,7 +20,6 @@ import {
   FileCheck2,
   LifeBuoy,
 } from 'lucide-react';
-import { cn } from '@/src/lib/utils';
 import { Profile } from '@/src/types';
 import { PrivacyPolicy } from '../legal/PrivacyPolicy';
 import { TermsConditions } from '../legal/TermsConditions';
@@ -107,72 +105,6 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
   const [supportSubmitted, setSupportSubmitted] = useState(false);
   const [lastSupportReportId, setLastSupportReportId] = useState<string | null>(null);
 
-  const sections = [
-    {
-      id: 'faq',
-      title: 'FAQ',
-      icon: HelpCircle,
-      iconColor: 'text-amber-500 bg-amber-500/10',
-      description: 'Frequently asked questions about LiveConnect',
-    },
-    {
-      id: 'messaging',
-      title: 'Messaging Help',
-      icon: MessageSquare,
-      iconColor: 'text-blue-500 bg-blue-500/10',
-      description: 'Chat features, real-time sync, and read receipts',
-    },
-    {
-      id: 'audio-call',
-      title: 'Audio Call Help',
-      icon: Phone,
-      iconColor: 'text-emerald-500 bg-emerald-500/10',
-      description: 'Microphone permissions, audio setup, and call quality',
-    },
-    {
-      id: 'video-call',
-      title: 'Video Call Help',
-      icon: Video,
-      iconColor: 'text-indigo-500 bg-indigo-500/10',
-      description: 'Camera permissions, HD video, and switching cameras',
-    },
-    {
-      id: 'account-privacy',
-      title: 'Account & Privacy',
-      icon: Shield,
-      iconColor: 'text-purple-500 bg-purple-500/10',
-      description: 'Password reset, profile settings, and data security',
-    },
-    {
-      id: 'report-problem',
-      title: 'Report a Problem',
-      icon: Wrench,
-      iconColor: 'text-rose-500 bg-rose-500/10',
-      description: 'Submit a bug report or performance issue',
-    },
-    {
-      id: 'contact-support',
-      title: 'Contact Support',
-      icon: Mail,
-      iconColor: 'text-cyan-500 bg-cyan-500/10',
-      description: 'Get in touch with our technical support team',
-    },
-    {
-      id: 'privacy-policy',
-      title: 'Privacy Policy',
-      icon: FileText,
-      iconColor: 'text-emerald-500 bg-emerald-500/10',
-      description: 'Review data collection, calling, messaging, and permissions policy',
-    },
-    {
-      id: 'terms-conditions',
-      title: 'Terms of Use',
-      icon: FileCheck2,
-      iconColor: 'text-indigo-500 bg-indigo-500/10',
-      description: 'Rules, acceptable use, calling conduct, and user agreement',
-    },
-  ];
-
   const faqs = [
     {
       q: 'How do I start a chat with someone?',
@@ -237,8 +169,6 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
     }
   };
 
-  const SUPPORT_EMAIL = 'ravikantsharma925490@gmail.com';
-
   const handleSupportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!supportSubject.trim() || !supportMessage.trim() || isSubmittingSupport) return;
@@ -281,12 +211,6 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
       }, 500);
     }
   };
-
-  const filteredSections = sections.filter((s) => {
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    return s.title.toLowerCase().includes(q) || s.description.toLowerCase().includes(q);
-  });
 
   if (showPrivacyPolicy) {
     return (

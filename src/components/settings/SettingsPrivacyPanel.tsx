@@ -141,8 +141,15 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   const [privacyError, setPrivacyError] = useState<string | null>(null);
   const [copiedHandleId, setCopiedHandleId] = useState<string | null>(null);
 
-  // Account & Security state
-  const [securityState, setSecurityState] = useState<AccountSecurityState | null>(null);
+  // Account & Security state (cached per user so reopening Account/Security is instant)
+  const [securityState, setSecurityState] = useState<AccountSecurityState | null>(() => {
+    try {
+      const raw = sessionStorage.getItem(`lc_sec_state_${currentUser.id}`);
+      return raw ? (JSON.parse(raw) as AccountSecurityState) : null;
+    } catch {
+      return null;
+    }
+  });
   const [localUnreadAlertsCount, setLocalUnreadAlertsCount] = useState<number>(unreadSecurityAlertsCount);
   const [saveLoginEnabled, setSaveLoginEnabled] = useState<boolean>(() => isSaveLoginInfoEnabled());
   const [pendingSetPasswordToken, setPendingSetPasswordToken] = useState<string | null>(null);
@@ -163,14 +170,50 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
     setLocalUnreadAlertsCount(unreadSecurityAlertsCount);
   }, [unreadSecurityAlertsCount]);
 
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(`lc_sec_state_${currentUser.id}`);
+      setSecurityState(raw ? (JSON.parse(raw) as AccountSecurityState) : null);
+    } catch {
+      setSecurityState(null);
+    }
+  }, [currentUser.id]);
+
   const refreshSecurityState = React.useCallback(async () => {
     try {
       const state = await getAccountSecurityStateApi();
       setSecurityState(state);
+      try {
+        sessionStorage.setItem(`lc_sec_state_${currentUser.id}`, JSON.stringify(state));
+      } catch {}
       setLocalUnreadAlertsCount(state.unreadAlertsCount);
       onSecurityAlertsCountChange?.(state.unreadAlertsCount);
     } catch {}
-  }, [onSecurityAlertsCountChange]);
+  }, [currentUser.id, onSecurityAlertsCountChange]);
+
+  const handleConsumeSetPasswordToken = React.useCallback(() => {
+    setPendingSetPasswordToken(null);
+  }, []);
+
+  const handleUpdateUnreadCount = React.useCallback(
+    (count: number) => {
+      setLocalUnreadAlertsCount(count);
+      onSecurityAlertsCountChange?.(count);
+    },
+    [onSecurityAlertsCountChange]
+  );
+
+  const handleRequestStepUp = React.useCallback(
+    (req: {
+      purpose: string;
+      title?: string;
+      subtitle?: string;
+      onSuccess: (token: string) => Promise<void> | void;
+    }) => {
+      setStepUpModal(req);
+    },
+    []
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1106,13 +1149,10 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
               currentUser={currentUser}
               securityState={securityState}
               pendingSetPasswordToken={pendingSetPasswordToken}
-              onConsumeSetPasswordToken={() => setPendingSetPasswordToken(null)}
+              onConsumeSetPasswordToken={handleConsumeSetPasswordToken}
               onRefreshSecurityState={refreshSecurityState}
-              onUpdateUnreadCount={(count) => {
-                setLocalUnreadAlertsCount(count);
-                onSecurityAlertsCountChange?.(count);
-              }}
-              onRequestStepUp={(req) => setStepUpModal(req)}
+              onUpdateUnreadCount={handleUpdateUnreadCount}
+              onRequestStepUp={handleRequestStepUp}
               onSignOut={onSignOut}
               selectedAlert={selectedSecurityAlert}
               onSelectAlert={setSelectedSecurityAlert}

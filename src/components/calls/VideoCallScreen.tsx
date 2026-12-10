@@ -7,7 +7,6 @@ import {
   PhoneOff,
   SwitchCamera,
   ShieldCheck,
-  Volume2,
   Sparkles,
 } from 'lucide-react';
 import { ActiveCallState, ConnectionState } from '@/src/types';

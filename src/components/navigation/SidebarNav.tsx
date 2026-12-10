@@ -1,6 +1,6 @@
 import React from 'react';
 import { MessageSquare, Search, Phone, User, Users, Radio, LogOut, Bell, Globe } from 'lucide-react';
-import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
+import { cn } from '@/src/lib/utils';
 import { Profile } from '@/src/types';
 import { UserAvatar } from '../ui/UserAvatar';
 import { useLanguage } from '@/src/lib/LanguageContext';

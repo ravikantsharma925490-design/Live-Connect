@@ -1385,7 +1385,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
     }
   });
 
-  router.get('/warnings', requireRoles('super_admin', 'moderator'), (req, res) => {
+  router.get('/warnings', requireRoles('super_admin', 'moderator'), (_req, res) => {
     try {
       const rows = db
         .prepare(`

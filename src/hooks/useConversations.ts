@@ -75,10 +75,6 @@ function loadDeletedConvMap(userId?: string): Record<string, number> {
   return {};
 }
 
-function loadDeletedConvIds(userId?: string): Set<string> {
-  return new Set(Object.keys(loadDeletedConvMap(userId)));
-}
-
 function isConvDeletedForUser(conv: Conversation, deletedMap: Record<string, number>): boolean {
   if (!conv?.id || !(conv.id in deletedMap)) return false;
   const deletedAt = deletedMap[conv.id] || 0;

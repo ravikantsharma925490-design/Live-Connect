@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Smile,
   Mic,
@@ -7,14 +7,7 @@ import {
   Send,
   X,
   Trash2,
-  Square,
   Sparkles,
-  Heart,
-  Flame,
-  ThumbsUp,
-  PartyPopper,
-  Laugh,
-  Check,
   Languages,
   Loader2,
   ShieldCheck,
@@ -224,7 +217,6 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   onSendMessage,
   displayName,
   disabled = false,
-  sending = false,
   onTyping,
   conversation,
   replyingToMessage,

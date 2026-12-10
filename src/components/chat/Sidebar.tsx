@@ -4,18 +4,13 @@ import {
   Settings,
   LogOut,
   Search,
-  User as UserIcon,
-  Video,
-  Phone,
   Radio,
-  SlidersHorizontal,
 } from 'lucide-react';
 import { Conversation, Profile } from '@/src/types';
 import { ConversationItem } from './ConversationItem';
 import { ConversationSkeleton } from '../ui/LoadingSkeleton';
 import { UserAvatar } from '../ui/UserAvatar';
 import { EmptyState } from '../ui/EmptyState';
-import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 
 interface SidebarProps {
   conversations: Conversation[];

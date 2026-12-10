@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Mic, MicOff, PhoneOff, ShieldCheck, Volume2, Volume1, Sparkles, VolumeX } from 'lucide-react';
 import { ActiveCallState, ConnectionState } from '@/src/types';

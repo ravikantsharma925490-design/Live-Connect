@@ -20,7 +20,7 @@ import {
   Menu,
 } from 'lucide-react';
 import { Profile } from '@/src/types';
-import { cn, getAvatarColor, getInitials, formatJoinedYear } from '@/src/lib/utils';
+import { cn, formatJoinedYear } from '@/src/lib/utils';
 import { UserAvatar } from '../ui/UserAvatar';
 import { VerifiedBadge } from '../ui/VerifiedBadge';
 import { SupportTicketsModal } from '../support/SupportTicketsModal';
@@ -51,8 +51,6 @@ interface ProfileTabProps {
   onOpenSettingsModal: () => void;
   onOpenAccountStatus?: () => void;
   onOpenRequestVerification?: () => void;
-  onOpenNotifications?: () => void;
-  unreadNotificationsCount?: number;
   onSignOut: () => void;
   followersCount?: number;
   followingCount?: number;
@@ -82,8 +80,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onOpenSettingsModal,
   onOpenAccountStatus,
   onOpenRequestVerification,
-  onOpenNotifications,
-  unreadNotificationsCount = 0,
   onSignOut,
   followersCount = 0,
   followingCount = 0,

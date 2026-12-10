@@ -1331,7 +1331,6 @@ export async function processFamilyJoinRequests(
     const actorName = actor.display_name || actor.username || 'Admin';
 
     for (const reqDoc of targets) {
-      const rd = reqDoc.data();
       if (isApprove) {
         await updateDoc(reqDoc.ref, {
           status: 'approved',

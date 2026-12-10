@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Search, X, MessageSquare, AtSign, User, Phone, Video } from 'lucide-react';
+import { Search, X, MessageSquare, AtSign, Phone, Video } from 'lucide-react';
 import { Profile } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';

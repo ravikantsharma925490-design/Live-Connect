@@ -19,7 +19,6 @@ import {
   isAccountHiddenStatus,
   createSessionForUser,
   revokeAllSessionsForUser,
-  revokeOtherSessionsForUser,
   updateSessionLastActive,
   getUserBySessionToken,
   deleteSessionToken,
@@ -61,8 +60,6 @@ import {
   AccountStatus,
   buildModerationTemplate,
   sendModerationEmail,
-  executeModerationAction,
-  restoreUserAccount,
   resolveLiveUserRow,
   startModerationScheduler,
   writeAuditLog,
@@ -156,58 +153,6 @@ function createStandardTransporter(host?: string, port?: number, user?: string, 
     greetingTimeout: 10000,
     socketTimeout: 20000,
   } as any);
-}
-
-// Helper: Send Ban Email Notification to User's Email
-async function sendBanNotificationEmail(toEmail: string, username: string, displayName: string, reason?: string) {
-  if (!toEmail || !toEmail.includes('@')) {
-    return false;
-  }
-
-  if (!isSmtpConfigured()) {
-    return false;
-  }
-
-  const fromAddr = getFromAddress('LiveConnect Security', readEnvSetting);
-  if (!fromAddr) return false;
-  const transporter = createStandardTransporter();
-  const htmlContent = `
-<div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px 24px; background-color: #0a0a0a; border-radius: 16px; color: #ffffff; border: 1px solid #262626;">
-  <div style="text-align: center; margin-bottom: 24px;">
-    <h2 style="color: #ef4444; font-size: 24px; margin: 0; font-weight: 800;">LiveConnect Account Notice</h2>
-    <p style="color: #a3a3a3; font-size: 14px; margin-top: 6px;">Important security & account status notification</p>
-  </div>
-  <div style="background-color: #171717; border: 1px solid #262626; border-radius: 12px; padding: 24px; margin-bottom: 24px;">
-    <p style="color: #ffffff; font-size: 16px; margin: 0 0 12px 0;">
-      Hello <strong>${displayName || username}</strong> (@${username}),
-    </p>
-    <p style="color: #d4d4d4; font-size: 14px; line-height: 1.6; margin: 0 0 16px 0;">
-      Your LiveConnect account (<strong>${toEmail}</strong> / @${username}) has been <span style="color: #ef4444; font-weight: bold;">banned / suspended</span>.
-    </p>
-    ${
-      reason
-        ? `<div style="background-color: #262626; border-left: 4px solid #ef4444; padding: 14px 16px; border-radius: 8px; margin-bottom: 16px;">
-            <p style="color: #a3a3a3; font-size: 11px; margin: 0 0 4px 0; font-weight: bold; text-transform: uppercase;">Reason for Ban:</p>
-            <p style="color: #f87171; font-size: 14px; margin: 0; font-weight: 600;">${reason}</p>
-          </div>`
-        : ''
-    }
-  </div>
-</div>`;
-
-  try {
-    await transporter.sendMail({
-      from: fromAddr,
-      to: toEmail,
-      subject: `Account Banned Notice: LiveConnect (@${username})`,
-      html: htmlContent,
-    });
-    return true;
-  } catch (err: any) {
-    const errCode = err?.responseCode ?? err?.code ?? 'UNKNOWN';
-    console.warn(`[Ban Email] failed: ${errCode} ${err?.message || err}`);
-    return false;
-  }
 }
 
 function getDailySmtpOtpLimit(): number {
@@ -1234,18 +1179,6 @@ async function requireAuth(req: express.Request, res: express.Response, next: ex
     (req as any).authUserRow = await resolveLiveUserRow(uid, syncProfileCacheAfterModeration);
   }
   (req as any).authUserId = uid;
-  return next();
-}
-
-// Role middleware: only admin and moderator may access moderation endpoints
-function requireModeratorOrAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const userRow = (req as any).authUserRow as DbUserRow | undefined;
-  const uid = (req as any).authUserId as string | undefined;
-  const live = userRow || (uid ? findUserById(uid) : undefined);
-  const effective = live ? resolveEffectiveAdminRole(live) : 'none';
-  if (effective !== 'super_admin' && effective !== 'moderator') {
-    return res.status(403).json({ error: 'Admin or moderator privileges required' });
-  }
   return next();
 }
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, Download, ZoomIn } from 'lucide-react';
+import { X, Download } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 

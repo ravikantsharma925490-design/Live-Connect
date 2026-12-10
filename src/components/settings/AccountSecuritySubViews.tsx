@@ -1,8 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Mail,
   Phone,
-  Lock,
   Eye,
   EyeOff,
   Fingerprint,
@@ -127,6 +126,42 @@ function formatDateTime(iso?: string | null): string {
   }
 }
 
+type SecuritySubViewCacheEntry = {
+  passkeySupport?: { supported: boolean; isAndroidNative: boolean };
+  passkeys?: PasskeyItem[];
+  androidFingerprint?: string | null;
+  alerts?: SecurityAlertItem[];
+  devices?: DeviceSessionItem[];
+  twoStepStatus?: {
+    enabled: boolean;
+    method: TwoStepMethod | null;
+    totpAvailable: boolean;
+    smtpAvailable: boolean;
+    hasPassword: boolean;
+    unusedBackupCodesCount: number;
+  };
+  backupCodesCount?: { unusedCount: number; totalCount: number };
+};
+
+const subViewCacheByUser = new Map<string, SecuritySubViewCacheEntry>();
+
+function getUserSubViewCache(userId: string): SecuritySubViewCacheEntry {
+  let entry = subViewCacheByUser.get(userId);
+  if (!entry) {
+    entry = {};
+    subViewCacheByUser.set(userId, entry);
+  }
+  return entry;
+}
+
+export function clearAccountSecurityCache(userId?: string) {
+  if (userId) {
+    subViewCacheByUser.delete(userId);
+  } else {
+    subViewCacheByUser.clear();
+  }
+}
+
 export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = ({
   view,
   currentUser,
@@ -141,6 +176,12 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
   onSelectAlert,
 }) => {
   const { t } = useLanguage();
+  const initialCache = getUserSubViewCache(currentUser.id);
+
+  const onUpdateUnreadCountRef = useRef(onUpdateUnreadCount);
+  onUpdateUnreadCountRef.current = onUpdateUnreadCount;
+
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   // ==================== PART A1: ACCOUNT INFORMATION ====================
   const [editingPhone, setEditingPhone] = useState(false);
@@ -158,11 +199,10 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
   const [passMsg, setPassMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // ==================== PART B: PASSKEYS ====================
-  const [passkeySupport, setPasskeySupport] = useState<{ supported: boolean; isAndroidNative: boolean }>({
-    supported: true,
-    isAndroidNative: false,
-  });
-  const [passkeys, setPasskeys] = useState<PasskeyItem[]>([]);
+  const [passkeySupport, setPasskeySupport] = useState<{ supported: boolean; isAndroidNative: boolean }>(
+    () => initialCache.passkeySupport || { supported: true, isAndroidNative: false }
+  );
+  const [passkeys, setPasskeys] = useState<PasskeyItem[]>(() => initialCache.passkeys || []);
   const [passkeysLoading, setPasskeysLoading] = useState(false);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [passkeyMsg, setPasskeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -170,16 +210,18 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     stepUpToken: string;
     name: string;
   } | null>(null);
-  const [androidFingerprint, setAndroidFingerprint] = useState<string | null>(null);
+  const [androidFingerprint, setAndroidFingerprint] = useState<string | null>(
+    () => initialCache.androidFingerprint ?? null
+  );
   const [copiedFingerprint, setCopiedFingerprint] = useState(false);
 
   // ==================== PART C1: SECURITY ALERTS ====================
-  const [alerts, setAlerts] = useState<SecurityAlertItem[]>([]);
+  const [alerts, setAlerts] = useState<SecurityAlertItem[]>(() => initialCache.alerts || []);
   const [alertsLoading, setAlertsLoading] = useState(false);
   const [alertsMsg, setAlertsMsg] = useState<string | null>(null);
 
   // ==================== PART C2: YOUR DEVICES ====================
-  const [devices, setDevices] = useState<DeviceSessionItem[]>([]);
+  const [devices, setDevices] = useState<DeviceSessionItem[]>(() => initialCache.devices || []);
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [deviceBusyId, setDeviceBusyId] = useState<string | null>(null);
   const [confirmLogoutOthers, setConfirmLogoutOthers] = useState(false);
@@ -193,7 +235,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     smtpAvailable: boolean;
     hasPassword: boolean;
     unusedBackupCodesCount: number;
-  } | null>(null);
+  } | null>(() => initialCache.twoStepStatus || null);
   const [twoStepLoading, setTwoStepLoading] = useState(false);
   const [twoStepBusy, setTwoStepBusy] = useState(false);
   const [twoStepMsg, setTwoStepMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -210,7 +252,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     copiedKey?: boolean;
   } | null>(null);
 
-  const [backupCodesCount, setBackupCodesCount] = useState<{ unusedCount: number; totalCount: number } | null>(null);
+  const [backupCodesCount, setBackupCodesCount] = useState<{ unusedCount: number; totalCount: number } | null>(
+    () => initialCache.backupCodesCount || null
+  );
   const [backupCodesLoading, setBackupCodesLoading] = useState(false);
   const [backupCodesBusy, setBackupCodesBusy] = useState(false);
   const [oneTimeBackupCodes, setOneTimeBackupCodes] = useState<string[] | null>(null);
@@ -218,8 +262,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
   const [copiedBackupCodes, setCopiedBackupCodes] = useState(false);
   const [backupMsg, setBackupMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Load view-specific data
+  // Load view-specific data once per view switch (instant from cache, silent background refresh)
   useEffect(() => {
+    let cancelled = false;
+    const cache = getUserSubViewCache(currentUser.id);
+
     setPhoneMsg(null);
     setPassMsg(null);
     setPasskeyMsg(null);
@@ -229,74 +276,155 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     setBackupMsg(null);
 
     if (view === 'account_passkeys') {
-      void (async () => {
+      if (cache.passkeys) {
+        setPasskeys(cache.passkeys);
+        if (cache.passkeySupport) setPasskeySupport(cache.passkeySupport);
+        setPasskeysLoading(false);
+      } else {
         setPasskeysLoading(true);
+      }
+      void (async () => {
         try {
-          const sup = await isPasskeySupportedOnDevice();
+          const [sup, res] = await Promise.all([
+            isPasskeySupportedOnDevice(),
+            listPasskeysApi(),
+          ]);
+          if (cancelled) return;
+          const nextPasskeys = res.passkeys || [];
+          cache.passkeySupport = sup;
+          cache.passkeys = nextPasskeys;
           setPasskeySupport(sup);
-          if (sup.isAndroidNative && securityState?.isSuperAdmin) {
-            const fp = await getAndroidSigningFingerprint();
-            setAndroidFingerprint(fp);
-          }
-          const res = await listPasskeysApi();
-          setPasskeys(res.passkeys || []);
+          setPasskeys(nextPasskeys);
         } catch (err: any) {
-          setPasskeyMsg({ type: 'err', text: err?.message || 'Failed to load passkeys.' });
+          if (cancelled) return;
+          if (!cache.passkeys) {
+            setPasskeyMsg({ type: 'err', text: err?.message || 'Failed to load passkeys.' });
+          }
         } finally {
-          setPasskeysLoading(false);
+          if (!cancelled) setPasskeysLoading(false);
         }
       })();
     } else if (view === 'security_alerts') {
-      void (async () => {
+      if (cache.alerts) {
+        setAlerts(cache.alerts);
+        setAlertsLoading(false);
+      } else {
         setAlertsLoading(true);
+      }
+      void (async () => {
         try {
           const res = await getSecurityAlertsApi();
-          setAlerts(res.alerts || []);
-          onUpdateUnreadCount(res.unreadCount || 0);
+          if (cancelled) return;
+          const nextAlerts = res.alerts || [];
+          cache.alerts = nextAlerts;
+          setAlerts(nextAlerts);
+          onUpdateUnreadCountRef.current(res.unreadCount || 0);
         } catch (err: any) {
-          setAlertsMsg(err?.message || 'Failed to load security alerts.');
+          if (cancelled) return;
+          if (!cache.alerts) {
+            setAlertsMsg(err?.message || 'Failed to load security alerts.');
+          }
         } finally {
-          setAlertsLoading(false);
+          if (!cancelled) setAlertsLoading(false);
         }
       })();
     } else if (view === 'security_devices') {
-      void (async () => {
+      if (cache.devices) {
+        setDevices(cache.devices);
+        setDevicesLoading(false);
+      } else {
         setDevicesLoading(true);
+      }
+      void (async () => {
         try {
           const res = await listDevicesApi();
-          setDevices(res.devices || []);
+          if (cancelled) return;
+          const nextDevices = res.devices || [];
+          cache.devices = nextDevices;
+          setDevices(nextDevices);
         } catch (err: any) {
-          setDevicesMsg({ type: 'err', text: err?.message || 'Failed to load signed-in devices.' });
+          if (cancelled) return;
+          if (!cache.devices) {
+            setDevicesMsg({ type: 'err', text: err?.message || 'Failed to load signed-in devices.' });
+          }
         } finally {
-          setDevicesLoading(false);
+          if (!cancelled) setDevicesLoading(false);
         }
       })();
     } else if (view === 'security_two_step') {
-      void (async () => {
+      if (cache.twoStepStatus) {
+        setTwoStepStatus(cache.twoStepStatus);
+        setTwoStepLoading(false);
+      } else {
         setTwoStepLoading(true);
+      }
+      void (async () => {
         try {
           const res = await getTwoStepStatusApi();
+          if (cancelled) return;
+          cache.twoStepStatus = res;
           setTwoStepStatus(res);
         } catch (err: any) {
-          setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to load 2-step settings.' });
+          if (cancelled) return;
+          if (!cache.twoStepStatus) {
+            setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to load 2-step settings.' });
+          }
         } finally {
-          setTwoStepLoading(false);
+          if (!cancelled) setTwoStepLoading(false);
         }
       })();
     } else if (view === 'security_backup_codes') {
-      void (async () => {
+      if (cache.backupCodesCount) {
+        setBackupCodesCount(cache.backupCodesCount);
+        setBackupCodesLoading(false);
+      } else {
         setBackupCodesLoading(true);
+      }
+      void (async () => {
         try {
           const res = await getBackupCodesStatusApi();
+          if (cancelled) return;
+          cache.backupCodesCount = res;
           setBackupCodesCount(res);
         } catch (err: any) {
-          setBackupMsg({ type: 'err', text: err?.message || 'Failed to load backup codes.' });
+          if (cancelled) return;
+          if (!cache.backupCodesCount) {
+            setBackupMsg({ type: 'err', text: err?.message || 'Failed to load backup codes.' });
+          }
         } finally {
-          setBackupCodesLoading(false);
+          if (!cancelled) setBackupCodesLoading(false);
         }
       })();
     }
-  }, [view, onUpdateUnreadCount, securityState?.isSuperAdmin]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [view, currentUser.id, reloadNonce]);
+
+  // Separate lightweight fetch for Super Admin APK SHA-256 fingerprint (does not re-run passkey list loading)
+  useEffect(() => {
+    if (
+      view !== 'account_passkeys' ||
+      !passkeySupport.isAndroidNative ||
+      !securityState?.isSuperAdmin ||
+      androidFingerprint
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void getAndroidSigningFingerprint()
+      .then((fp) => {
+        if (!cancelled && fp) {
+          getUserSubViewCache(currentUser.id).androidFingerprint = fp;
+          setAndroidFingerprint(fp);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [view, passkeySupport.isAndroidNative, securityState?.isSuperAdmin, androidFingerprint, currentUser.id]);
 
   // ==================== HANDLERS ====================
   const handleSavePhone = async (e: React.FormEvent) => {
@@ -399,32 +527,46 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           text: res.message || t('account.passwordChangedMsg', 'Password changed. Other devices were logged out.'),
         });
       } else {
+        const executeSetPassword = async (tok: string) => {
+          const res = await setAccountPasswordApi(tok, newPass);
+          // Best-effort Firebase password credential linking
+          if (auth.currentUser && securityState?.email) {
+            try {
+              const cred = EmailAuthProvider.credential(securityState.email, newPass);
+              await linkWithCredential(auth.currentUser, cred);
+            } catch {}
+          }
+          onConsumeSetPasswordToken();
+          setNewPass('');
+          setConfirmPass('');
+          await onRefreshSecurityState();
+          setPassMsg({
+            type: 'ok',
+            text: res.message || t('account.passwordSetMsg', 'Password set. Other devices were logged out.'),
+          });
+        };
+
         if (!pendingSetPasswordToken) {
+          setPassSaving(false);
           onRequestStepUp({
             purpose: 'set_password',
             title: t('security.stepUpTitle', "Confirm it's you"),
             subtitle: t('account.confirmToSetPassword', 'Confirm your identity to set a password'),
-            onSuccess: () => {},
+            onSuccess: async (tok) => {
+              setPassSaving(true);
+              setPassMsg(null);
+              try {
+                await executeSetPassword(tok);
+              } catch (err: any) {
+                setPassMsg({ type: 'err', text: err?.message || 'Failed to update password.' });
+              } finally {
+                setPassSaving(false);
+              }
+            },
           });
-          setPassSaving(false);
           return;
         }
-        const res = await setAccountPasswordApi(pendingSetPasswordToken, newPass);
-        // Best-effort Firebase password credential linking
-        if (auth.currentUser && securityState?.email) {
-          try {
-            const cred = EmailAuthProvider.credential(securityState.email, newPass);
-            await linkWithCredential(auth.currentUser, cred);
-          } catch {}
-        }
-        onConsumeSetPasswordToken();
-        setNewPass('');
-        setConfirmPass('');
-        await onRefreshSecurityState();
-        setPassMsg({
-          type: 'ok',
-          text: res.message || t('account.passwordSetMsg', 'Password set. Other devices were logged out.'),
-        });
+        await executeSetPassword(pendingSetPasswordToken);
       }
     } catch (err: any) {
       setPassMsg({ type: 'err', text: err?.message || 'Failed to update password.' });
@@ -461,7 +603,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
       const attestation = await registerPasskeyClient(options);
       const saved = await finishPasskeyRegisterApi(token, challengeId, attestation, cleanName);
       if (saved.passkey) {
-        setPasskeys((prev) => [saved.passkey, ...prev]);
+        setPasskeys((prev) => {
+          const next = [saved.passkey, ...prev];
+          getUserSubViewCache(currentUser.id).passkeys = next;
+          return next;
+        });
       }
       setPasskeyMsg({ type: 'ok', text: t('security.passkeyCreated', 'Passkey created and ready to use.') });
     } catch (err: any) {
@@ -481,7 +627,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setPasskeyBusy(true);
         try {
           await deletePasskeyApi(item.id, stepUpToken);
-          setPasskeys((prev) => prev.filter((p) => p.id !== item.id));
+          setPasskeys((prev) => {
+            const next = prev.filter((p) => p.id !== item.id);
+            getUserSubViewCache(currentUser.id).passkeys = next;
+            return next;
+          });
           setPasskeyMsg({ type: 'ok', text: t('security.passkeyDeleted', 'Passkey removed.') });
         } catch (err: any) {
           setPasskeyMsg({ type: 'err', text: err?.message || 'Failed to delete passkey.' });
@@ -498,7 +648,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
       try {
         const res = await markSecurityAlertReadApi(alert.id);
         const nowIso = new Date().toISOString();
-        setAlerts((prev) => prev.map((a) => (a.id === alert.id ? { ...a, readAt: a.readAt || nowIso } : a)));
+        setAlerts((prev) => {
+          const next = prev.map((a) => (a.id === alert.id ? { ...a, readAt: a.readAt || nowIso } : a));
+          getUserSubViewCache(currentUser.id).alerts = next;
+          return next;
+        });
         onUpdateUnreadCount(res.unreadCount);
       } catch {}
     }
@@ -508,7 +662,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     try {
       await markAllSecurityAlertsReadApi();
       const nowIso = new Date().toISOString();
-      setAlerts((prev) => prev.map((a) => ({ ...a, readAt: a.readAt || nowIso })));
+      setAlerts((prev) => {
+        const next = prev.map((a) => ({ ...a, readAt: a.readAt || nowIso }));
+        getUserSubViewCache(currentUser.id).alerts = next;
+        return next;
+      });
       onUpdateUnreadCount(0);
     } catch (err: any) {
       setAlertsMsg(err?.message || 'Failed to mark alerts as read.');
@@ -520,7 +678,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     setDeviceBusyId(dev.tokenId);
     try {
       const res = await revokeDeviceApi(dev.tokenId);
-      setDevices((prev) => prev.filter((d) => d.tokenId !== dev.tokenId));
+      setDevices((prev) => {
+        const next = prev.filter((d) => d.tokenId !== dev.tokenId);
+        getUserSubViewCache(currentUser.id).devices = next;
+        return next;
+      });
       if (res.revokedCurrent) {
         onSignOut();
       } else {
@@ -542,7 +704,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     setDeviceBusyId('all_others');
     try {
       const res = await revokeOtherDevicesApi();
-      setDevices((prev) => prev.filter((d) => d.isCurrent));
+      setDevices((prev) => {
+        const next = prev.filter((d) => d.isCurrent);
+        getUserSubViewCache(currentUser.id).devices = next;
+        return next;
+      });
       setDevicesMsg({
         type: 'ok',
         text: `${res.removedCount} ${t('security.otherDevicesLoggedOut', 'other device session(s) logged out.')}`,
@@ -567,7 +733,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           try {
             await disableTwoStepApi(stepUpToken);
             const fresh = await getTwoStepStatusApi();
+            const cache = getUserSubViewCache(currentUser.id);
+            cache.twoStepStatus = fresh;
+            cache.backupCodesCount = { unusedCount: 0, totalCount: 0 };
             setTwoStepStatus(fresh);
+            setBackupCodesCount({ unusedCount: 0, totalCount: 0 });
             await onRefreshSecurityState();
             setTwoStepMsg({
               type: 'ok',
@@ -649,7 +819,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
       setCopiedBackupCodes(false);
       setOneTimeBackupCodes(res.backupCodes || []);
       const fresh = await getTwoStepStatusApi();
+      const cache = getUserSubViewCache(currentUser.id);
+      cache.twoStepStatus = fresh;
+      cache.backupCodesCount = { unusedCount: fresh.unusedBackupCodesCount, totalCount: 10 };
       setTwoStepStatus(fresh);
+      setBackupCodesCount({ unusedCount: fresh.unusedBackupCodesCount, totalCount: 10 });
       await onRefreshSecurityState();
     } catch (err: any) {
       setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to enable 2-step verification.' });
@@ -672,6 +846,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           setCopiedBackupCodes(false);
           setOneTimeBackupCodes(res.backupCodes || []);
           const fresh = await getBackupCodesStatusApi();
+          getUserSubViewCache(currentUser.id).backupCodesCount = fresh;
           setBackupCodesCount(fresh);
           await onRefreshSecurityState();
         } catch (err: any) {
@@ -1025,13 +1200,22 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         {passkeyMsg && (
           <div
             className={cn(
-              'p-3.5 rounded-2xl border text-xs font-medium',
+              'p-3.5 rounded-2xl border text-xs font-medium flex items-center justify-between gap-2',
               passkeyMsg.type === 'ok'
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
                 : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
             )}
           >
-            {passkeyMsg.text}
+            <span>{passkeyMsg.text}</span>
+            {passkeyMsg.type === 'err' && (
+              <button
+                type="button"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="px-2.5 py-1 rounded-lg bg-red-500/15 font-bold shrink-0 cursor-pointer"
+              >
+                {t('action.retry', 'Retry')}
+              </button>
+            )}
           </div>
         )}
 
@@ -1253,8 +1437,15 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     return (
       <div className="space-y-4">
         {alertsMsg && (
-          <div className="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-400 font-medium">
-            {alertsMsg}
+          <div className="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-400 font-medium flex items-center justify-between gap-2">
+            <span>{alertsMsg}</span>
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="px-2.5 py-1 rounded-lg bg-red-500/15 font-bold shrink-0 cursor-pointer"
+            >
+              {t('action.retry', 'Retry')}
+            </button>
           </div>
         )}
 
@@ -1332,13 +1523,22 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         {devicesMsg && (
           <div
             className={cn(
-              'p-3.5 rounded-2xl border text-xs font-medium',
+              'p-3.5 rounded-2xl border text-xs font-medium flex items-center justify-between gap-2',
               devicesMsg.type === 'ok'
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
                 : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
             )}
           >
-            {devicesMsg.text}
+            <span>{devicesMsg.text}</span>
+            {devicesMsg.type === 'err' && (
+              <button
+                type="button"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="px-2.5 py-1 rounded-lg bg-red-500/15 font-bold shrink-0 cursor-pointer"
+              >
+                {t('action.retry', 'Retry')}
+              </button>
+            )}
           </div>
         )}
 
@@ -1470,20 +1670,40 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         {twoStepMsg && (
           <div
             className={cn(
-              'p-3.5 rounded-2xl border text-xs font-medium',
+              'p-3.5 rounded-2xl border text-xs font-medium flex items-center justify-between gap-2',
               twoStepMsg.type === 'ok'
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
                 : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
             )}
           >
-            {twoStepMsg.text}
+            <span>{twoStepMsg.text}</span>
+            {twoStepMsg.type === 'err' && (
+              <button
+                type="button"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="px-2.5 py-1 rounded-lg bg-red-500/15 font-bold shrink-0 cursor-pointer"
+              >
+                {t('action.retry', 'Retry')}
+              </button>
+            )}
           </div>
         )}
 
         <div className="p-5 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
-          {twoStepLoading || !twoStepStatus ? (
+          {twoStepLoading ? (
             <div className="py-8 flex justify-center">
               <Loader2 className="w-5 h-5 animate-spin text-blue-500" />
+            </div>
+          ) : !twoStepStatus ? (
+            <div className="py-6 text-center space-y-2">
+              <p className="text-xs text-neutral-500">{t('security.couldNotLoadTwoStep', 'Could not load 2-step settings.')}</p>
+              <button
+                type="button"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="px-3.5 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold cursor-pointer"
+              >
+                {t('action.retry', 'Retry')}
+              </button>
             </div>
           ) : (
             <>
@@ -1693,13 +1913,22 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
       {backupMsg && (
         <div
           className={cn(
-            'p-3.5 rounded-2xl border text-xs font-medium',
+            'p-3.5 rounded-2xl border text-xs font-medium flex items-center justify-between gap-2',
             backupMsg.type === 'ok'
               ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
               : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
           )}
         >
-          {backupMsg.text}
+          <span>{backupMsg.text}</span>
+          {backupMsg.type === 'err' && (
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="px-2.5 py-1 rounded-lg bg-red-500/15 font-bold shrink-0 cursor-pointer"
+            >
+              {t('action.retry', 'Retry')}
+            </button>
+          )}
         </div>
       )}
 

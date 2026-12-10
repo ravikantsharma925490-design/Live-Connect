@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { LifeBuoy, RefreshCw, Send, Loader2, X, CheckCircle2 } from 'lucide-react';
+import { LifeBuoy, RefreshCw, Send, Loader2, X } from 'lucide-react';
 import { adminApi } from '@/src/lib/admin/adminApi';
 import { cn } from '@/src/lib/utils';
 

@@ -67,7 +67,7 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
   onFamilyListChanged,
   onOpenBubblePicker,
 }) => {
-  const { t, currentLanguage } = useLanguage();
+  const { currentLanguage } = useLanguage();
   const {
     family,
     membership,

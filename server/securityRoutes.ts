@@ -32,7 +32,6 @@ import {
   parseDeviceInfoFromRequest,
   signStepUpToken,
   verifyStepUpToken,
-  signTwoStepChallengeToken,
   verifyTwoStepChallengeToken,
   isTotpKeyConfigured,
   encryptTotpSecret,

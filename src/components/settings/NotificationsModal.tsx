@@ -44,13 +44,10 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     return notificationService.isPushEnabled();
   });
 
-  const [browserPermission, setBrowserPermission] = useState<string>('default');
   const [isPlayingRingtone, setIsPlayingRingtone] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
 
   const checkStatus = () => {
-    const perm = notificationService.getPermissionStatus();
-    setBrowserPermission(perm);
     setPushNotifEnabled(notificationService.isPushEnabled());
   };
 
