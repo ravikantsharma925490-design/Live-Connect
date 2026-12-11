@@ -246,7 +246,7 @@ service cloud.firestore {
              isOptionalString(data, 'avatarUrl', 1024) &&
              isOptionalString(data, 'pinnedMessageId', 128) &&
              (!('disappearingSeconds' in data) || data.disappearingSeconds == null || (data.disappearingSeconds is int && data.disappearingSeconds in [0, 86400, 604800, 7776000])) &&
-             (!('themeId' in data) || data.themeId == null || (data.themeId is string && data.themeId in ['default', 'ocean_blue', 'rose_pink', 'forest_green', 'sunset_orange', 'royal_purple', 'grad_sunset', 'grad_aurora', 'grad_cotton_candy', 'grad_midnight', 'pat_doodles', 'pat_stars_night'])) &&
+             (!('themeId' in data) || data.themeId == null || (data.themeId is string && data.themeId in ['default', 'ocean_blue', 'rose_pink', 'forest_green', 'sunset_orange', 'royal_purple', 'grad_sunset', 'grad_aurora', 'grad_cotton_candy', 'grad_midnight', 'pat_doodles', 'pat_stars_night', 'pat_cricket', 'pat_flowers', 'love_hearts', 'love_floating_hearts', 'love_rose', 'dogs_paw_prints', 'dogs_bones_balls', 'dogs_puppy_faces', 'cats_faces', 'cats_yarn_fish', 'cats_sleepy', 'anim_falling_snow', 'anim_twinkling_stars', 'anim_rain'])) &&
              isValidId(data.ownerId) &&
              data.memberRoles is map && data.memberRoles.size() >= 1 && data.memberRoles.size() <= 50 &&
              (!('removedMembers' in data) || (data.removedMembers is map && data.removedMembers.size() <= 100)) &&

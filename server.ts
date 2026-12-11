@@ -31,6 +31,7 @@ import {
   getProfileByUsername,
   getProfileBubbleStyle,
   updateProfileBubbleStyle,
+  refreshSessionTokenForBubbleStyle,
   findOtherUserByPhone,
   upsertProfile,
   deleteAccountCompletely,
@@ -1352,8 +1353,19 @@ function getProfileCachedOrDb(userId: string) {
 function ensureProfileRecord(userId: string, meta?: any) {
   if (!userId) return null;
   const existing = getProfileById(userId);
+  const incomingNonDefaultBubble =
+    meta?.bubble_style && meta.bubble_style !== 'default' && isValidBubbleId(meta.bubble_style)
+      ? meta.bubble_style
+      : undefined;
   if (existing) {
-    if (meta && (meta.display_name || meta.username || meta.avatar_url || meta.phone_number !== undefined)) {
+    if (
+      meta &&
+      (meta.display_name ||
+        meta.username ||
+        meta.avatar_url ||
+        meta.phone_number !== undefined ||
+        incomingNonDefaultBubble)
+    ) {
       const updated = upsertProfile({
         id: userId,
         username: meta.username || existing.username,
@@ -1363,6 +1375,7 @@ function ensureProfileRecord(userId: string, meta?: any) {
         country: meta.country ?? existing.country,
         gender: meta.gender ?? existing.gender,
         email: meta.email,
+        ...(incomingNonDefaultBubble ? { bubble_style: incomingNonDefaultBubble } : {}),
         ...(meta.phone_number !== undefined ? { phone_number: meta.phone_number } : {}),
       });
       serverProfilesStore.set(userId, updated);
@@ -1388,6 +1401,7 @@ function ensureProfileRecord(userId: string, meta?: any) {
     gender: meta?.gender || null,
     email: meta?.email || null,
     phone_number: meta?.phone_number || null,
+    ...(incomingNonDefaultBubble ? { bubble_style: incomingNonDefaultBubble } : {}),
     is_online: true,
   });
   serverProfilesStore.set(userId, created);
@@ -2023,8 +2037,14 @@ function buildConversationObject(convId: string, requestingUserId?: string) {
       };
   }
 
-  const rawThemeId = reqMember?.theme_id ? String(reqMember.theme_id).trim() : '';
-  const safeThemeId = rawThemeId && isValidChatThemeId(rawThemeId) ? rawThemeId : 'default';
+  const rawConvTheme = convRow.theme_id ? String(convRow.theme_id).trim() : '';
+  const rawMemberTheme = reqMember?.theme_id ? String(reqMember.theme_id).trim() : '';
+  const safeThemeId =
+    rawConvTheme && rawConvTheme !== 'default' && isValidChatThemeId(rawConvTheme)
+      ? rawConvTheme
+      : rawMemberTheme && rawMemberTheme !== 'default' && isValidChatThemeId(rawMemberTheme)
+      ? rawMemberTheme
+      : 'default';
 
   return {
     id: convRow.id,
@@ -8745,8 +8765,17 @@ app.get('/api/conversations/:id/theme', requireAuth, (req, res) => {
       return res.status(403).json({ error: 'You are not a member of this conversation.' });
     }
 
-    const rawTheme = memberRow.theme_id ? String(memberRow.theme_id).trim() : '';
-    const resolvedThemeId = rawTheme && VALID_CHAT_THEMES.has(rawTheme) ? rawTheme : 'default';
+    const convThemeRow = db
+      .prepare('SELECT theme_id FROM conversations WHERE id = ? LIMIT 1')
+      .get(conversationId) as { theme_id?: string | null } | undefined;
+    const rawConvTheme = convThemeRow?.theme_id ? String(convThemeRow.theme_id).trim() : '';
+    const rawMemberTheme = memberRow.theme_id ? String(memberRow.theme_id).trim() : '';
+    const resolvedThemeId =
+      rawConvTheme && rawConvTheme !== 'default' && VALID_CHAT_THEMES.has(rawConvTheme)
+        ? rawConvTheme
+        : rawMemberTheme && rawMemberTheme !== 'default' && VALID_CHAT_THEMES.has(rawMemberTheme)
+        ? rawMemberTheme
+        : 'default';
 
     return res.json({
       conversationId,
@@ -8805,10 +8834,15 @@ app.put('/api/conversations/:id/theme', requireAuth, (req, res) => {
       return res.status(403).json({ error: 'You are not a member of this conversation.' });
     }
 
-    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ? AND user_id = ?').run(
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE conversations SET theme_id = ?, updated_at = ? WHERE id = ?').run(
+      resolvedThemeId,
+      nowIso,
+      conversationId
+    );
+    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ?').run(
       dbThemeValue,
-      conversationId,
-      authUserId
+      conversationId
     );
 
     return res.json({
@@ -8822,7 +8856,7 @@ app.put('/api/conversations/:id/theme', requireAuth, (req, res) => {
   }
 });
 
-// Legacy POST endpoint kept per-user only for backward compatibility
+// Shared conversation theme POST endpoint (backwards compatible)
 app.post('/api/conversations/theme', requireAuth, (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
@@ -8854,10 +8888,15 @@ app.post('/api/conversations/theme', requireAuth, (req, res) => {
       return res.status(403).json({ error: 'You are not a member of this conversation.' });
     }
 
-    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ? AND user_id = ?').run(
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE conversations SET theme_id = ?, updated_at = ? WHERE id = ?').run(
+      resolvedThemeId,
+      nowIso,
+      conversationId
+    );
+    db.prepare('UPDATE conversation_members SET theme_id = ? WHERE conversation_id = ?').run(
       dbThemeValue,
-      conversationId,
-      authUserId
+      conversationId
     );
 
     return res.json({
@@ -8902,7 +8941,16 @@ app.put('/api/me/bubble-style', requireAuth, (req, res) => {
       serverProfilesStore.set(authUserId, refreshed);
     }
 
-    return res.json({ success: true, id: savedId });
+    const refreshedSessionToken = refreshSessionTokenForBubbleStyle(
+      (req as any).currentSessionToken,
+      authUserId
+    );
+
+    return res.json({
+      success: true,
+      id: savedId,
+      ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to update chat bubble style' });
   }

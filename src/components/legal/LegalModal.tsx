@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { X, ShieldCheck, Lock, Eye, FileText, CheckCircle2, Users, Mail, ExternalLink } from 'lucide-react';
+import { LIVECONNECT_INVITE_URL } from '@/src/lib/capacitorPlugins';
 
 interface LegalModalProps {
   isOpen: boolean;
@@ -186,10 +188,18 @@ export const LegalModal: React.FC<LegalModalProps> = ({
           )}
 
           <div className="pt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-400 border-t border-neutral-200 dark:border-neutral-800">
-            <span>Questions? Contact support@liveconnect.app</span>
+            <span>
+              Questions? Contact{' '}
+              <a
+                href="mailto:ravikantsharma925490@gmail.com"
+                className="text-sky-600 dark:text-sky-400 hover:underline font-medium"
+              >
+                ravikantsharma925490@gmail.com
+              </a>
+            </span>
             <div className="flex items-center gap-3">
               <a
-                href="/terms"
+                href={Capacitor.isNativePlatform() ? `${LIVECONNECT_INVITE_URL}/terms` : '/terms'}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 hover:underline font-semibold"
@@ -198,7 +208,7 @@ export const LegalModal: React.FC<LegalModalProps> = ({
                 <ExternalLink className="w-3 h-3" />
               </a>
               <a
-                href="/privacy"
+                href={Capacitor.isNativePlatform() ? `${LIVECONNECT_INVITE_URL}/privacy` : '/privacy'}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 hover:underline font-semibold"

@@ -1816,7 +1816,7 @@ export async function sendFamilyMessage(params: {
     media_type: params.mediaType,
   });
   const resolvedBubbleStyle = plainTextEligible
-    ? await fetchMyBubbleStyle(params.user.id)
+    ? await fetchMyBubbleStyle(params.user.id, null, params.user.bubble_style)
     : null;
 
   try {

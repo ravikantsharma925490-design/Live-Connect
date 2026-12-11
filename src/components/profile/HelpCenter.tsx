@@ -96,6 +96,7 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
   const [reportDetails, setReportDetails] = useState('');
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [reportSubmitted, setReportSubmitted] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [lastReportId, setLastReportId] = useState<string | null>(null);
 
   // Contact Support Form State
@@ -103,6 +104,7 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
   const [supportMessage, setSupportMessage] = useState('');
   const [isSubmittingSupport, setIsSubmittingSupport] = useState(false);
   const [supportSubmitted, setSupportSubmitted] = useState(false);
+  const [supportError, setSupportError] = useState<string | null>(null);
   const [lastSupportReportId, setLastSupportReportId] = useState<string | null>(null);
 
   const faqs = [
@@ -128,11 +130,46 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
     },
   ];
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredFaqs = normalizedQuery
+    ? faqs.filter(
+        (faq) =>
+          faq.q.toLowerCase().includes(normalizedQuery) ||
+          faq.a.toLowerCase().includes(normalizedQuery)
+      )
+    : faqs;
+
+  const matchesSection = (keywords: string) =>
+    !normalizedQuery || keywords.toLowerCase().includes(normalizedQuery);
+
+  const showFaqSection = !normalizedQuery || filteredFaqs.length > 0 || matchesSection('faq frequently asked questions chat call profile');
+  const showMessagingSection = matchesSection('messaging help real-time delivery unread counts search enter online presence');
+  const showAudioSection = matchesSection('audio call help microphone setup noise cancellation mute end call history');
+  const showVideoSection = matchesSection('video call help camera streaming front rear bandwidth webrtc picture');
+  const showPrivacySection = matchesSection('account privacy security password reset sign out firestore rules data protection');
+  const showReportSection = matchesSection('report a problem bug audio video glitch connection issue');
+  const showSupportSection = matchesSection('contact support email inquiry technical assistance');
+  const showPrivacyPolicyCard = matchesSection('privacy policy data storage permissions webrtc admob');
+  const showTermsCard = matchesSection('terms of use conditions rules agreement conduct');
+  const showTicketsCard = matchesSection('support tickets replies complaints feedback track admin');
+  const hasAnySectionMatch =
+    showFaqSection ||
+    showMessagingSection ||
+    showAudioSection ||
+    showVideoSection ||
+    showPrivacySection ||
+    showReportSection ||
+    showSupportSection ||
+    showPrivacyPolicyCard ||
+    showTermsCard ||
+    showTicketsCard;
+
   const handleReportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reportDetails.trim() || isSubmittingReport) return;
 
     setIsSubmittingReport(true);
+    setReportError(null);
     let generatedReportId = `rep_${Date.now().toString(36)}`;
 
     try {
@@ -153,19 +190,21 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
           }),
         });
         const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(data?.error || 'Could not submit problem report. Please try again.');
+        }
         if (data?.reportId) {
           generatedReportId = data.reportId;
         }
       }
-    } catch (err) {
-      console.warn('Report submission notice:', err);
-    } finally {
-      setIsSubmittingReport(false);
       setLastReportId(generatedReportId);
       setReportSubmitted(true);
-      setTimeout(() => {
-        setReportDetails('');
-      }, 500);
+      setReportDetails('');
+    } catch (err: any) {
+      console.warn('Report submission error:', err);
+      setReportError(err?.message || 'Could not submit report. Please check your connection and try again.');
+    } finally {
+      setIsSubmittingReport(false);
     }
   };
 
@@ -174,6 +213,7 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
     if (!supportSubject.trim() || !supportMessage.trim() || isSubmittingSupport) return;
 
     setIsSubmittingSupport(true);
+    setSupportError(null);
     let generatedReportId = `sup_${Date.now().toString(36)}`;
 
     try {
@@ -195,20 +235,22 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
           }),
         });
         const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(data?.error || 'Could not submit support inquiry. Please try again.');
+        }
         if (data?.reportId) {
           generatedReportId = data.reportId;
         }
       }
-    } catch (err) {
-      console.warn('Support submission notice:', err);
-    } finally {
-      setIsSubmittingSupport(false);
       setLastSupportReportId(generatedReportId);
       setSupportSubmitted(true);
-      setTimeout(() => {
-        setSupportSubject('');
-        setSupportMessage('');
-      }, 500);
+      setSupportSubject('');
+      setSupportMessage('');
+    } catch (err: any) {
+      console.warn('Support submission error:', err);
+      setSupportError(err?.message || 'Could not send inquiry. Please check your connection and try again.');
+    } finally {
+      setIsSubmittingSupport(false);
     }
   };
 
@@ -284,7 +326,35 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
       {/* Main Content Sections */}
       <div className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6">
         <div className="max-w-3xl mx-auto space-y-4">
+          {!hasAnySectionMatch && (
+            <div className="p-8 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-center space-y-3">
+              <p className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                No help topics matched &quot;{searchQuery.trim()}&quot;
+              </p>
+              <p className="text-xs text-neutral-500">
+                Try another keyword or open a support ticket to ask our team directly.
+              </p>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="px-4 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-800 text-xs font-bold text-neutral-700 dark:text-neutral-200 cursor-pointer"
+                >
+                  Clear Search
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowTicketsModal(true)}
+                  className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Open Support Tickets
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Section 1: ❓ FAQ */}
+          {showFaqSection && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <button
               onClick={() => setSelectedSection(selectedSection === 'faq' ? null : 'faq')}
@@ -303,16 +373,16 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
                   </p>
                 </div>
               </div>
-              {selectedSection === 'faq' ? (
+              {(selectedSection === 'faq' || (normalizedQuery && filteredFaqs.length > 0)) ? (
                 <ChevronUp className="w-5 h-5 text-neutral-400" />
               ) : (
                 <ChevronDown className="w-5 h-5 text-neutral-400" />
               )}
             </button>
 
-            {selectedSection === 'faq' && (
+            {(selectedSection === 'faq' || (normalizedQuery && filteredFaqs.length > 0)) && (
               <div className="p-4 md:p-6 border-t border-neutral-100 dark:border-neutral-800 space-y-3 bg-neutral-50/50 dark:bg-neutral-950/40">
-                {faqs.map((faq, idx) => (
+                {filteredFaqs.map((faq, idx) => (
                   <div
                     key={idx}
                     className="p-4 rounded-2xl bg-neutral-100 dark:bg-neutral-800/90 border border-neutral-200 dark:border-neutral-700/80 shadow-xs"
@@ -322,13 +392,13 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
                       className="w-full flex items-center justify-between text-left font-bold text-sm text-neutral-900 dark:text-white"
                     >
                       <span className="text-neutral-900 dark:text-white">{faq.q}</span>
-                      {expandedFaq === idx ? (
+                      {(expandedFaq === idx || Boolean(normalizedQuery)) ? (
                         <ChevronUp className="w-4 h-4 text-blue-500 shrink-0 ml-2" />
                       ) : (
                         <ChevronDown className="w-4 h-4 text-neutral-500 dark:text-neutral-400 shrink-0 ml-2" />
                       )}
                     </button>
-                    {expandedFaq === idx && (
+                    {(expandedFaq === idx || Boolean(normalizedQuery)) && (
                       <p className="text-xs text-neutral-700 dark:text-neutral-300 mt-2.5 pt-2.5 border-t border-neutral-200 dark:border-neutral-700/60 leading-relaxed">
                         {faq.a}
                       </p>
@@ -338,8 +408,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 2: 💬 Messaging Help */}
+          {showMessagingSection && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <button
               onClick={() => setSelectedSection(selectedSection === 'messaging' ? null : 'messaging')}
@@ -387,8 +459,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 3: 📞 Audio Call Help */}
+          {showAudioSection && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <button
               onClick={() => setSelectedSection(selectedSection === 'audio-call' ? null : 'audio-call')}
@@ -436,8 +510,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 4: 📹 Video Call Help */}
+          {showVideoSection && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <button
               onClick={() => setSelectedSection(selectedSection === 'video-call' ? null : 'video-call')}
@@ -485,8 +561,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 5: 🔐 Account & Privacy */}
+          {showPrivacySection && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <button
               onClick={() => setSelectedSection(selectedSection === 'account-privacy' ? null : 'account-privacy')}
@@ -516,10 +594,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               <div className="p-4 md:p-6 border-t border-neutral-100 dark:border-neutral-800 space-y-3 text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed bg-neutral-50/30 dark:bg-neutral-950/20">
                 <div className="p-3.5 rounded-2xl bg-purple-50/50 dark:bg-purple-950/30 border border-purple-200/60 dark:border-purple-900/40">
                   <h4 className="font-bold text-sm text-purple-700 dark:text-purple-300 mb-1">
-                    🔒 Row-Level Security (RLS)
+                    🔒 Firestore Security Rules &amp; Session Isolation
                   </h4>
                   <p>
-                    All messages, conversations, and call logs are protected by database-level Row-Level Security policies. Only participants can read or query their respective data.
+                    All messages, conversations, and call logs are protected by strict Firestore security rules and authenticated server session checks. Only authorized participants can read or query their respective data.
                   </p>
                 </div>
 
@@ -547,8 +625,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 6: 🛠️ Report a Problem */}
+          {showReportSection && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <button
               onClick={() => setSelectedSection(selectedSection === 'report-problem' ? null : 'report-problem')}
@@ -619,6 +699,11 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
                   </div>
                 ) : (
                   <form onSubmit={handleReportSubmit} className="space-y-3.5">
+                    {reportError && (
+                      <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300">
+                        {reportError}
+                      </div>
+                    )}
                     <div>
                       <label className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1">
                         Issue Category
@@ -672,8 +757,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 7: 📩 Contact Support */}
+          {showSupportSection && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <button
               onClick={() => setSelectedSection(selectedSection === 'contact-support' ? null : 'contact-support')}
@@ -762,6 +849,11 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
                   </div>
                 ) : (
                   <form onSubmit={handleSupportSubmit} className="space-y-3">
+                    {supportError && (
+                      <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300">
+                        {supportError}
+                      </div>
+                    )}
                     <div>
                       <label className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1">
                         Subject
@@ -812,8 +904,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 8: 📄 Privacy Policy */}
+          {showPrivacyPolicyCard && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <div className="p-4 md:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3.5">
@@ -842,8 +936,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </button>
             </div>
           </div>
+          )}
 
           {/* Section 9: 📜 Terms of Use */}
+          {showTermsCard && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <div className="p-4 md:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3.5">
@@ -872,8 +968,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </button>
             </div>
           </div>
+          )}
 
           {/* Support Tickets Card */}
+          {showTicketsCard && (
           <div className="rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs overflow-hidden">
             <div className="p-4 md:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3.5">
@@ -899,6 +997,7 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
               </button>
             </div>
           </div>
+          )}
 
           {/* Copyright Footer */}
           <div className="pt-6 pb-2 text-center">

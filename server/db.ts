@@ -1510,6 +1510,58 @@ export function createSessionForUser(
   };
 }
 
+export function refreshSessionTokenForBubbleStyle(
+  currentToken: string | null | undefined,
+  userId: string
+): string | null {
+  if (!currentToken || !userId || !currentToken.startsWith('lcs1.')) {
+    return null;
+  }
+  const parsed = verifySignedSessionToken(currentToken);
+  if (!parsed || parsed.uid !== userId) {
+    return null;
+  }
+  if (isSessionTokenRevoked(currentToken, userId, parsed.iat * 1000)) {
+    return null;
+  }
+
+  const profileRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+    | DbProfileRow
+    | undefined;
+  const updatedPayload: SignedSessionPayload = { ...parsed };
+  const styleId =
+    profileRow?.bubble_style && isValidBubbleId(profileRow.bubble_style)
+      ? profileRow.bubble_style
+      : DEFAULT_BUBBLE_ID;
+  if (styleId && styleId !== DEFAULT_BUBBLE_ID) {
+    updatedPayload.bs = styleId;
+  } else {
+    delete updatedPayload.bs;
+  }
+
+  const payloadB64 = Buffer.from(JSON.stringify(updatedPayload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(`lcs1:${payloadB64}`)
+    .digest('base64url');
+  const nextToken = `lcs1.${payloadB64}.${sig}`;
+  if (nextToken === currentToken) {
+    return currentToken;
+  }
+
+  try {
+    db.prepare('UPDATE sessions SET token = ? WHERE token = ? AND user_id = ?').run(
+      nextToken,
+      currentToken,
+      userId
+    );
+  } catch {
+    return null;
+  }
+
+  return nextToken;
+}
+
 export function revokeAllSessionsForUser(userId: string) {
   if (!userId) return;
   const nowIso = new Date().toISOString();

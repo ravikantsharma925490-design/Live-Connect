@@ -628,6 +628,30 @@ function LiveConnectApp() {
         </div>
       );
     }
+    if (pathname === '/terms') {
+      return (
+        <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
+          <TermsConditions
+            onBack={() => {
+              window.history.pushState({}, '', '/app');
+              window.location.href = '/';
+            }}
+          />
+        </div>
+      );
+    }
+    if (pathname === '/privacy') {
+      return (
+        <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
+          <PrivacyPolicy
+            onBack={() => {
+              window.history.pushState({}, '', '/app');
+              window.location.href = '/';
+            }}
+          />
+        </div>
+      );
+    }
   }
 
   // Maintenance mode gate for non-admin users

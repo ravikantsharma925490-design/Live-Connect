@@ -552,7 +552,11 @@ export function useAuth() {
             void syncIpLocationApi(headers);
           }
         }
-        const serverBubbleId = await fetchMyBubbleStyle(userId, token);
+        const serverBubbleId = await fetchMyBubbleStyle(
+          userId,
+          token,
+          profileRef.current?.bubble_style
+        );
         if (profileRef.current && profileRef.current.id === userId && profileRef.current.bubble_style !== serverBubbleId) {
           updateProfileState({
             ...profileRef.current,
@@ -814,6 +818,7 @@ export function useAuth() {
             is_verified: Boolean(publicProf.is_verified || privInfo?.isVerified),
           };
           updateProfileState(mergedProf);
+          setCachedBubbleStyle(fbUser.uid, mergedProf.bubble_style || DEFAULT_BUBBLE_ID);
           setNeedsOnboarding(false);
           setOnboardingUser(null);
           setAuthError(null);
@@ -2217,6 +2222,20 @@ export function useAuth() {
       selfMeta !== null &&
       !selfMeta.profileCompleted
   );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onTokenRefresh = (e: Event) => {
+      const nextToken = (e as CustomEvent<{ token?: string }>)?.detail?.token;
+      if (nextToken) {
+        setSession((prev) => (prev ? { ...prev, access_token: nextToken } : prev));
+      }
+    };
+    window.addEventListener('liveconnect_session_token_refreshed', onTokenRefresh);
+    return () => {
+      window.removeEventListener('liveconnect_session_token_refreshed', onTokenRefresh);
+    };
+  }, []);
 
   const updateBubbleStyle = useCallback(
     async (id: string): Promise<string> => {

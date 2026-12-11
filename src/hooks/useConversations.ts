@@ -780,7 +780,6 @@ export function useConversations(
       const handleLocalConvTheme = (e: any) => {
         const detail = e?.detail;
         if (!detail?.conversationId || typeof detail?.themeId !== 'string') return;
-        if (detail?.userId && detail.userId !== currentUserId) return;
         updateConversationsState((prev) =>
           prev.map((c) =>
             c.id === detail.conversationId ? { ...c, theme_id: detail.themeId } : c
@@ -868,8 +867,7 @@ export function useConversations(
         } else if (
           data.type === 'theme_updated' &&
           data.conversationId &&
-          typeof data.themeId === 'string' &&
-          (!data.userId || data.userId === currentUserId)
+          typeof data.themeId === 'string'
         ) {
           updateConversationsState((prev) =>
             prev.map((c) =>
@@ -1124,6 +1122,7 @@ export function useConversations(
             updated_at: nowIso,
           };
 
+        const existingInList = convRef.current.find((c) => c.id === newConvId);
         const optimisticConv: Conversation = {
           id: newConvId,
           type: 'direct',
@@ -1132,6 +1131,13 @@ export function useConversations(
           other_member: targetProf,
           unread_count: 0,
           member_ids: isSelfChat ? [currentUserId] : [currentUserId, targetUserId],
+          ...(existingInList?.theme_id ? { theme_id: existingInList.theme_id } : {}),
+          ...(existingInList?.disappearing_seconds !== undefined
+            ? { disappearing_seconds: existingInList.disappearing_seconds }
+            : {}),
+          ...(existingInList?.pinned_message_id !== undefined
+            ? { pinned_message_id: existingInList.pinned_message_id }
+            : {}),
         };
 
         updateConversationsState((prev) =>
@@ -1730,19 +1736,15 @@ export function useConversations(
       updateConversationsState((prev) =>
         prev.map((c) => (c.id === conversationId ? { ...c, theme_id: themeId } : c))
       );
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('liveconnect_conversation_theme', {
+            detail: { conversationId, themeId },
+          })
+        );
+      }
 
       try {
-        const authHeaders = await getAuthHeaders();
-        const res = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/theme`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({
-            themeId,
-            otherUserId: targetConv?.other_member?.id,
-          }),
-        });
-        if (!res.ok) throw new Error('Failed to update theme');
-
         if (isFirebaseSessionActive(currentUserId)) {
           const resolvedSender: Profile = senderProfile ||
             currentUserProfile || {
@@ -1761,14 +1763,39 @@ export function useConversations(
             senderProfile: resolvedSender,
             receiverProfile: targetConv?.other_member,
             themeId,
-          }).catch(() => {});
+          });
+
+          // Best-effort sync to SQLite cache without failing Firestore update
+          try {
+            const authHeaders = await getAuthHeaders();
+            if (authHeaders.Authorization) {
+              await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/theme`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', ...authHeaders },
+                body: JSON.stringify({
+                  themeId,
+                  otherUserId: targetConv?.other_member?.id,
+                }),
+              });
+            }
+          } catch {}
+        } else {
+          const authHeaders = await getAuthHeaders();
+          const res = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/theme`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({
+              themeId,
+              otherUserId: targetConv?.other_member?.id,
+            }),
+          });
+          if (!res.ok) throw new Error('Failed to update theme');
         }
 
         msgBusRef.current?.postMessage({
           type: 'theme_updated',
           conversationId,
           themeId,
-          userId: currentUserId,
         });
         return true;
       } catch (err: any) {
@@ -1776,6 +1803,13 @@ export function useConversations(
         updateConversationsState((prev) =>
           prev.map((c) => (c.id === conversationId ? { ...c, theme_id: prevTheme } : c))
         );
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('liveconnect_conversation_theme', {
+              detail: { conversationId, themeId: prevTheme },
+            })
+          );
+        }
         return false;
       }
     },

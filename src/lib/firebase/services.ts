@@ -158,9 +158,17 @@ export function buildConversationFromDocs(
   const isPinned = Boolean(inboxData.isPinned);
   const pinnedAt = isPinned && typeof inboxData.pinnedAt === 'string' && inboxData.pinnedAt ? inboxData.pinnedAt : null;
   const disappearingSeconds = Number(convData?.disappearingSeconds || 0);
+  const rawConvTheme =
+    typeof convData?.themeId === 'string' && convData.themeId ? convData.themeId : '';
   const rawInboxTheme =
-    typeof inboxData?.themeId === 'string' && inboxData.themeId ? inboxData.themeId : 'default';
-  const themeId = CHAT_THEME_MAP[rawInboxTheme] ? rawInboxTheme : 'default';
+    typeof inboxData?.themeId === 'string' && inboxData.themeId ? inboxData.themeId : '';
+  const candidateTheme =
+    rawConvTheme && CHAT_THEME_MAP[rawConvTheme]
+      ? rawConvTheme
+      : rawInboxTheme && CHAT_THEME_MAP[rawInboxTheme]
+      ? rawInboxTheme
+      : 'default';
+  const themeId = CHAT_THEME_MAP[candidateTheme] ? candidateTheme : 'default';
 
   const resolvedMeta =
     typeof lastMessageMeta === 'boolean'
@@ -1782,6 +1790,13 @@ export async function createOrGetDirectConversationFs(
     }
   }
 
+  const existingConvData = 'data' in existingConv ? existingConv.data : undefined;
+  const rawConvTheme =
+    typeof existingConvData?.themeId === 'string' && existingConvData.themeId
+      ? existingConvData.themeId
+      : 'default';
+  const resolvedThemeId = CHAT_THEME_MAP[rawConvTheme] ? rawConvTheme : 'default';
+
   const nowIso = new Date().toISOString();
   return {
     id: convId,
@@ -1791,6 +1806,9 @@ export async function createOrGetDirectConversationFs(
     other_member: targetProfile,
     unread_count: 0,
     member_ids: isSelf ? [userId] : [userId, targetUserId],
+    theme_id: resolvedThemeId,
+    disappearing_seconds: Number(existingConvData?.disappearingSeconds || 0),
+    pinned_message_id: (existingConvData?.pinnedMessageId as string | null) || null,
   };
 }
 
@@ -1916,7 +1934,7 @@ export async function sendMessageToFirestoreFs(params: {
     isSystemMessage: isSystemMsg,
   });
   const resolvedBubbleStyle = plainTextEligible
-    ? await fetchMyBubbleStyle(senderId)
+    ? await fetchMyBubbleStyle(senderId, null, senderProfile.bubble_style)
     : null;
 
   memberIds.forEach((mUid) => {
@@ -2502,9 +2520,14 @@ export async function setChatThemeFs(params: {
     throw new Error('Conversation and user are required.');
   }
 
+  const convRef = doc(db, 'conversations', conversationId);
   const inboxRef = doc(db, 'users', senderProfile.id, 'inbox', conversationId);
-  const existingInbox = await getDoc(inboxRef).catch(() => null);
-  if (!existingInbox || !existingInbox.exists()) {
+  const convLookup = await getDocDataWithRestFallback(
+    `conversations/${conversationId}`,
+    'conversations',
+    conversationId
+  ).catch(() => ({ exists: false }));
+  if (!convLookup.exists) {
     await createOrGetDirectConversationFs(
       conversationId,
       senderProfile,
@@ -2513,14 +2536,37 @@ export async function setChatThemeFs(params: {
     );
   }
 
+  // Write to the shared conversations/{conversationId} doc so both participants stay synced
   try {
-    await updateDoc(inboxRef, {
-      themeId: cleanTheme,
-      updatedAt: serverTimestamp(),
-    });
+    await withFirestoreTimeout(
+      updateDoc(convRef, {
+        themeId: cleanTheme,
+        updatedAt: serverTimestamp(),
+      }),
+      6000
+    );
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `users/${senderProfile.id}/inbox/${conversationId}`);
+    if (isOfflineOrUnavailableError(err)) {
+      await restCommitWrites([
+        {
+          type: 'update',
+          path: `conversations/${conversationId}`,
+          data: { themeId: cleanTheme },
+          updateMaskFields: ['themeId', 'updatedAt'],
+          serverTimestampFields: ['updatedAt'],
+        },
+      ]);
+    } else {
+      handleFirestoreError(err, OperationType.UPDATE, `conversations/${conversationId}`);
+    }
   }
+
+  // Best-effort mirror to sender's own inbox entry for list display
+  await updateDoc(inboxRef, {
+    themeId: cleanTheme,
+    updatedAt: serverTimestamp(),
+  }).catch(() => {});
+
   return cleanTheme;
 }
 

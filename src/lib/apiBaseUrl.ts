@@ -13,6 +13,9 @@ export function isRelativeServerPath(value: string): boolean {
   );
 }
 
+const DEFAULT_NATIVE_API_BASE_URL =
+  'https://ais-pre-h3vwiet5wqetdprbxzglfu-452046164672.asia-southeast1.run.app';
+
 export function getNativeApiBaseUrl(): string {
   try {
     if (!Capacitor.isNativePlatform()) {
@@ -23,11 +26,10 @@ export function getNativeApiBaseUrl(): string {
   }
 
   const raw = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (!raw) return '';
-  if (raw.startsWith('https://') || raw.startsWith('http://')) {
+  if (raw && (raw.startsWith('https://') || raw.startsWith('http://'))) {
     return raw;
   }
-  return '';
+  return DEFAULT_NATIVE_API_BASE_URL;
 }
 
 export function resolveServerUrl<T extends string | null | undefined>(url: T): T {

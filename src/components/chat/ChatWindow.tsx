@@ -62,6 +62,7 @@ import {
   pinConversationMessageFs,
   inboxMessageDocToMessage,
 } from '@/src/lib/firebase/services';
+import { restGetDocument, isOfflineOrUnavailableError } from '@/src/lib/firebase/restFallback';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { WorldLanguage } from '@/src/lib/worldData';
@@ -72,7 +73,7 @@ import {
 } from '@/src/lib/messageTranslation';
 import { TranslateLanguageModal } from './TranslateLanguageModal';
 import { CONV_MUTE_OPTIONS, isConversationMuted } from '@/src/lib/conversationState';
-import { getChatTheme, getChatThemeTilePreviewStyle } from '@/src/lib/chatThemes';
+import { getChatTheme, getChatThemeTilePreviewStyle, isValidChatThemeId } from '@/src/lib/chatThemes';
 import {
   DISAPPEARING_OPTIONS,
   formatDisappearingShortBadge,
@@ -281,7 +282,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     conversation?.theme_id,
   ]);
 
-  // Real-time Firestore listener on conversations/{id} for pin/unpin & disappearing (theme is strictly per-user!)
+  // Real-time Firestore listener on conversations/{id} for pin/unpin, disappearing & shared theme
   useEffect(() => {
     if (!conversation?.id || !currentUser?.id) return;
 
@@ -296,6 +297,17 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           setLivePinnedMessageId(nextPinnedId);
           if (typeof data?.disappearingSeconds === 'number') {
             setLiveDisappearingSeconds(data.disappearingSeconds);
+          }
+          if (typeof data?.themeId === 'string' && isValidChatThemeId(data.themeId)) {
+            const nextTheme = data.themeId;
+            setLiveThemeId(nextTheme);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('liveconnect_conversation_theme', {
+                  detail: { conversationId: conversation.id, themeId: nextTheme },
+                })
+              );
+            }
           }
         },
         () => {}
@@ -314,7 +326,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           data?.type === 'theme_updated' &&
           data.conversationId === conversation.id &&
           typeof data.themeId === 'string' &&
-          (!data.userId || data.userId === currentUser.id)
+          isValidChatThemeId(data.themeId)
         ) {
           setLiveThemeId(data.themeId);
         }
@@ -323,11 +335,71 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
   }, [conversation?.id, currentUser?.id]);
 
-  // Fetch per-user conversation theme from authenticated server route
+  // Fetch shared conversation theme cleanly (Firestore authoritative in Firebase mode, SQLite in local mode)
   useEffect(() => {
     if (!conversation?.id || !currentUser?.id) return;
     let cancelled = false;
     (async () => {
+      if (isFirebaseSessionActive(currentUser.id)) {
+        try {
+          let convData: Record<string, any> | undefined;
+          try {
+            const snap = await getDoc(doc(db, 'conversations', conversation.id));
+            if (snap.exists()) convData = snap.data();
+          } catch (err) {
+            if (isOfflineOrUnavailableError(err)) {
+              const restRes = await restGetDocument(`conversations/${conversation.id}`).catch(() => ({
+                exists: false,
+                data: undefined,
+              }));
+              if (restRes.exists) convData = restRes.data;
+            }
+          }
+          if (cancelled) return;
+
+          if (typeof convData?.themeId === 'string' && isValidChatThemeId(convData.themeId)) {
+            setLiveThemeId(convData.themeId);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('liveconnect_conversation_theme', {
+                  detail: { conversationId: conversation.id, themeId: convData.themeId },
+                })
+              );
+            }
+            return;
+          }
+
+          // Legacy fallback: check user's inbox entry or non-default SQLite theme without overwriting to 'default'
+          try {
+            const inboxSnap = await getDoc(
+              doc(db, 'users', currentUser.id, 'inbox', conversation.id)
+            ).catch(() => null);
+            const inboxTheme = inboxSnap?.exists() ? inboxSnap.data()?.themeId : null;
+            if (!cancelled && typeof inboxTheme === 'string' && isValidChatThemeId(inboxTheme) && inboxTheme !== 'default') {
+              setLiveThemeId(inboxTheme);
+              return;
+            }
+          } catch {}
+        } catch {}
+
+        try {
+          const authHeaders = await getAuthHeaders();
+          if (!authHeaders.Authorization || cancelled) return;
+          const qs = otherUser?.id ? `?otherUserId=${encodeURIComponent(otherUser.id)}` : '';
+          const res = await fetch(
+            `/api/conversations/${encodeURIComponent(conversation.id)}/theme${qs}`,
+            { headers: authHeaders }
+          );
+          if (!res.ok || cancelled) return;
+          const data = await res.json();
+          const serverThemeId = typeof data?.themeId === 'string' ? data.themeId : '';
+          if (!cancelled && serverThemeId && serverThemeId !== 'default' && isValidChatThemeId(serverThemeId)) {
+            setLiveThemeId(serverThemeId);
+          }
+        } catch {}
+        return;
+      }
+
       try {
         const authHeaders = await getAuthHeaders();
         const qs = otherUser?.id ? `?otherUserId=${encodeURIComponent(otherUser.id)}` : '';
@@ -338,7 +410,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         if (!res.ok || cancelled) return;
         const data = await res.json();
         const serverThemeId =
-          typeof data?.themeId === 'string' && data.themeId ? data.themeId : 'default';
+          typeof data?.themeId === 'string' && isValidChatThemeId(data.themeId)
+            ? data.themeId
+            : 'default';
         if (!cancelled) {
           setLiveThemeId(serverThemeId);
         }

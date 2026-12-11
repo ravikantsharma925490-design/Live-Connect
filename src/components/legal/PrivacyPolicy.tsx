@@ -253,7 +253,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  <strong>Text Messaging:</strong> Messages are delivered over encrypted HTTPS/WSS transport connections and stored in our LiveConnect SQLite database protected by strict participant access checks. Messages are queryable only by the authenticated participants of each conversation.
+                  <strong>Text Messaging:</strong> Messages are delivered over encrypted HTTPS/TLS transport connections and stored in <strong>Google Cloud Firestore</strong> and our LiveConnect backend database protected by strict participant access checks. Messages are queryable only by the authenticated participants of each conversation.
                 </p>
                 <div className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-900/60 text-xs text-amber-800 dark:text-amber-200">
                   <p className="font-semibold mb-1">Notice Regarding Encryption:</p>
