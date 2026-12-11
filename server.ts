@@ -22,6 +22,8 @@ import {
   updateSessionLastActive,
   getUserBySessionToken,
   deleteSessionToken,
+  restoreFirebaseSessionRow,
+  getSessionSigningSecret,
   findPermanentBanByIdentifier,
   findUserByEmail,
   findUserById,
@@ -356,7 +358,13 @@ function isSmtpConfigured(): boolean {
 let cachedOtpHmacSecret: string | null = null;
 function getOtpHmacSecret(): string {
   if (cachedOtpHmacSecret) return cachedOtpHmacSecret;
-  const fromEnv = (process.env.OTP_HMAC_SECRET || process.env.PHONE_HASH_SECRET || '').trim();
+  const fromEnv = (
+    readEnvSetting('OTP_HMAC_SECRET') ||
+    readEnvSetting('PHONE_HASH_SECRET') ||
+    process.env.OTP_HMAC_SECRET ||
+    process.env.PHONE_HASH_SECRET ||
+    ''
+  ).trim();
   if (fromEnv) {
     cachedOtpHmacSecret = fromEnv;
     return cachedOtpHmacSecret;
@@ -364,6 +372,14 @@ function getOtpHmacSecret(): string {
   const existing = getAppSetting('otp_hmac_secret', '');
   if (existing && existing.length >= 32) {
     cachedOtpHmacSecret = existing;
+    return cachedOtpHmacSecret;
+  }
+  const encKey = (readEnvSetting('TWO_STEP_ENC_KEY') || process.env.TWO_STEP_ENC_KEY || '').trim();
+  if (encKey.length >= 16) {
+    cachedOtpHmacSecret = crypto
+      .createHmac('sha256', encKey)
+      .update('liveconnect-otp-hmac-v1')
+      .digest('hex');
     return cachedOtpHmacSecret;
   }
   const generated = crypto.randomBytes(32).toString('hex');
@@ -1024,7 +1040,12 @@ app.use('/api', async (req, res, next) => {
       return next();
     }
 
-    const sessionInfo = getUserBySessionToken(token);
+    const sessionInfo = token.startsWith('lcs1.')
+      ? getUserBySessionToken(token, {
+          ...parseDeviceInfoFromRequest(req),
+          deviceId: getRequestDeviceId(req),
+        })
+      : getUserBySessionToken(token);
     const fbClaims = sessionInfo ? null : await verifyFirebaseClaims(token);
     const headerSessionInfo = !sessionInfo && headerSessionToken ? getUserBySessionToken(headerSessionToken) : null;
     const rawUid = sessionInfo?.userRow?.id || fbClaims?.uid;
@@ -1041,10 +1062,7 @@ app.use('/api', async (req, res, next) => {
     }
 
     let liveRow = await resolveLiveUserRow(rawUid, syncProfileCacheAfterModeration);
-    let createdFreshInSqlite = false;
     if (!liveRow && fbClaims) {
-      const existingByEmail = fbClaims.email ? findUserByEmail(fbClaims.email.trim().toLowerCase()) : undefined;
-      createdFreshInSqlite = !existingByEmail && !findUserById(fbClaims.uid);
       liveRow = ensureFirebaseUserRowSynced(fbClaims);
       if (liveRow && liveRow.id !== fbClaims.uid) {
         liveRow = (await resolveLiveUserRow(liveRow.id, syncProfileCacheAfterModeration)) || liveRow;
@@ -1053,33 +1071,48 @@ app.use('/api', async (req, res, next) => {
     if (!liveRow) return next();
     const uid = liveRow.id;
 
-    // Enforce revoked tracked SQLite session (remote device logout or password change) for Firebase clients too
-    const activeSessionsRow =
-      fbClaims && headerSessionToken
-        ? (db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE user_id = ?').get(uid) as { cnt?: number } | undefined)
-        : undefined;
-    const recentlySyncedFromWipe =
-      createdFreshInSqlite ||
-      Boolean(
-        fbClaims &&
-          Number(activeSessionsRow?.cnt || 0) === 0 &&
-          liveRow.created_at &&
-          Date.now() - Date.parse(liveRow.created_at) < 30_000
-      );
+    // Backfill phone_hash if a wipe-restored profile has phone_number without phone_hash
+    try {
+      const profPhoneRow = db
+        .prepare('SELECT phone_number, phone_hash FROM profiles WHERE id = ? LIMIT 1')
+        .get(uid) as { phone_number?: string | null; phone_hash?: string | null } | undefined;
+      if (profPhoneRow?.phone_number && !profPhoneRow.phone_hash) {
+        db.prepare('UPDATE profiles SET phone_hash = ? WHERE id = ? AND phone_hash IS NULL').run(
+          computePhoneHash(profPhoneRow.phone_number),
+          uid
+        );
+      }
+    } catch {}
 
+    // Enforce revoked tracked sessions (remote device logout, password change) without false logouts after ephemeral DB wipes
+    let restoredHeaderSessionToken: string | null = null;
     if (
       fbClaims &&
       headerSessionToken &&
-      !recentlySyncedFromWipe &&
       (!headerSessionInfo || headerSessionInfo.userRow.id !== uid) &&
       reqPath !== '/auth/logout' &&
       reqPath !== '/auth/firebase-session' &&
       reqPath !== '/health'
     ) {
-      return res.status(401).json({
-        error: 'Your session has ended. Please sign in again.',
-        code: 'FORCE_LOGOUT',
-      });
+      const fbIssuedMs = fbClaims.authTime
+        ? fbClaims.authTime * 1000
+        : fbClaims.iat
+          ? fbClaims.iat * 1000
+          : undefined;
+      const restored = restoreFirebaseSessionRow(
+        headerSessionToken,
+        uid,
+        parseDeviceInfoFromRequest(req),
+        getRequestDeviceId(req),
+        fbIssuedMs
+      );
+      if (!restored.ok) {
+        return res.status(401).json({
+          error: 'Your session has ended. Please sign in again.',
+          code: 'FORCE_LOGOUT',
+        });
+      }
+      restoredHeaderSessionToken = restored.token;
     }
 
     if (fbClaims?.emailVerified && !liveRow.email_confirmed) {
@@ -1121,7 +1154,9 @@ app.use('/api', async (req, res, next) => {
     // Track active session last_active_at (throttled every 5 minutes per session)
     const activeSessionToken =
       sessionInfo?.session?.access_token ||
-      (headerSessionInfo?.userRow?.id === uid ? headerSessionInfo.session.access_token : null);
+      (headerSessionInfo?.userRow?.id === uid ? headerSessionInfo.session.access_token : null) ||
+      restoredHeaderSessionToken ||
+      null;
     if (activeSessionToken) {
       const sessLastTouch = sessionLastActiveTouchMap.get(activeSessionToken) || 0;
       if (nowMs - sessLastTouch > 5 * 60_000) {
@@ -2995,7 +3030,12 @@ function maskChallengeEmailHint(email?: string | null): string | null {
 async function issueLoginSessionPayload(
   req: express.Request,
   userRowInput: DbUserRow,
-  options?: { skipTwoStep?: boolean; isNewSignup?: boolean; extraFields?: Record<string, any> }
+  options?: {
+    skipTwoStep?: boolean;
+    isNewSignup?: boolean;
+    suppressNewDeviceAlert?: boolean;
+    extraFields?: Record<string, any>;
+  }
 ): Promise<{ status: number; body: any }> {
   let userRow = userRowInput;
   if (userRow.status === 'deactivated') {
@@ -3061,7 +3101,7 @@ async function issueLoginSessionPayload(
     city: deviceInfo.city,
   });
 
-  if (!options?.isNewSignup && isNewDevice) {
+  if (!options?.isNewSignup && !options?.suppressNewDeviceAlert && isNewDevice) {
     recordSecurityAlert({
       userId: userRow.id,
       userEmail: userRow.email,
@@ -3496,7 +3536,10 @@ app.get('/api/auth/session', async (req, res) => {
       return res.json({ session: null, user: null, profile: null });
     }
 
-    const authInfo = getUserBySessionToken(token);
+    const authInfo = getUserBySessionToken(token, {
+      ...parseDeviceInfoFromRequest(req),
+      deviceId: getRequestDeviceId(req),
+    });
     if (!authInfo) {
       return res.json({ session: null, user: null, profile: null });
     }
@@ -10067,6 +10110,7 @@ app.get('/favicon.ico', (_req, res) => {
 
 async function startServer() {
   logSecurityEnvWarnings(readEnvSetting);
+  getSessionSigningSecret();
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {

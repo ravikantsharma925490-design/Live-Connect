@@ -45,6 +45,14 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
+  CREATE TABLE IF NOT EXISTS revoked_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    revoked_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_revoked_sessions_user ON revoked_sessions(user_id);
+
   CREATE TABLE IF NOT EXISTS profiles (
     id TEXT PRIMARY KEY,
     username TEXT UNIQUE NOT NULL,
@@ -678,6 +686,8 @@ ensureColumn('users', 'password_failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('users', 'password_locked_until', 'TEXT');
 ensureColumn('users', 'two_step_failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('users', 'two_step_locked_until', 'TEXT');
+ensureColumn('users', 'sessions_invalidated_before', 'TEXT');
+ensureColumn('users', 'sessions_exempt_hash', 'TEXT');
 
 ensureColumn('profiles', 'is_verified', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('profiles', 'phone_hash', 'TEXT');
@@ -1005,6 +1015,8 @@ export interface DbUserRow {
   password_locked_until?: string | null;
   two_step_failed_attempts?: number;
   two_step_locked_until?: string | null;
+  sessions_invalidated_before?: string | null;
+  sessions_exempt_hash?: string | null;
   last_device_id: string | null;
   created_at: string;
   updated_at: string;
@@ -1172,6 +1184,234 @@ export interface SessionDeviceMeta {
   city?: string | null;
 }
 
+interface SignedSessionPayload {
+  v: 1;
+  tid: string;
+  uid: string;
+  sc: 'full' | 'appeal_only';
+  iat: number;
+  exp: number;
+  em?: string;
+  ec?: number;
+  rl?: string;
+  ar?: string;
+  pr?: string;
+  un?: string;
+  dn?: string;
+  av?: string;
+  gn?: string;
+  cn?: string;
+  ipr?: number;
+  bs?: string;
+  pv?: string;
+  did?: string;
+  dnm?: string;
+  pl?: string;
+}
+
+let cachedSessionSecret: string | null = null;
+let warnedEphemeralSessionSecret = false;
+
+function readRawEnvOrDotEnv(key: string): string {
+  const fromProc = (process.env[key] || '').trim();
+  if (fromProc) return fromProc;
+  const envCandidates = [
+    path.join(process.cwd(), '.env'),
+    ...(typeof __dirname !== 'undefined'
+      ? [path.resolve(__dirname, '.env'), path.resolve(__dirname, '..', '.env')]
+      : []),
+  ];
+  for (const envPath of envCandidates) {
+    try {
+      if (!fs.existsSync(envPath)) continue;
+      const raw = fs.readFileSync(envPath, 'utf8');
+      const regex = new RegExp(`^\\s*${key}\\s*=\\s*(.*)\\s*$`, 'm');
+      const m = raw.match(regex);
+      if (m && m[1]) {
+        const val = m[1].trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+        if (val) return val;
+      }
+    } catch {}
+  }
+  return '';
+}
+
+export function getSessionSigningSecret(): string {
+  if (cachedSessionSecret) return cachedSessionSecret;
+
+  const dedicatedKeys = ['SESSION_SECRET', 'TWO_STEP_ENC_KEY', 'OTP_HMAC_SECRET', 'PHONE_HASH_SECRET'];
+  for (const k of dedicatedKeys) {
+    const val = readRawEnvOrDotEnv(k);
+    if (val.length >= 16) {
+      cachedSessionSecret = crypto
+        .createHmac('sha256', val)
+        .update('liveconnect-session-signing-v1')
+        .digest('hex');
+      return cachedSessionSecret;
+    }
+  }
+
+  const secondarySecrets = [
+    readRawEnvOrDotEnv('SMTP_PASS'),
+    readRawEnvOrDotEnv('CLOUDINARY_API_SECRET'),
+    readRawEnvOrDotEnv('GEMINI_API_KEY'),
+  ].filter((v) => v.length >= 8);
+
+  if (secondarySecrets.length > 0) {
+    cachedSessionSecret = crypto
+      .createHmac('sha256', secondarySecrets.join('|'))
+      .update('liveconnect-session-signing-fallback-v1')
+      .digest('hex');
+    return cachedSessionSecret;
+  }
+
+  const row = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'session_signing_secret' LIMIT 1")
+    .get() as { value?: string } | undefined;
+  if (row?.value && row.value.length >= 32) {
+    cachedSessionSecret = row.value;
+    return cachedSessionSecret;
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  db.prepare(
+    'INSERT OR REPLACE INTO app_settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)'
+  ).run('session_signing_secret', generated, 'system', new Date().toISOString());
+  cachedSessionSecret = generated;
+
+  if (!warnedEphemeralSessionSecret) {
+    warnedEphemeralSessionSecret = true;
+    console.warn(
+      '[LiveConnect Security] No SESSION_SECRET, TWO_STEP_ENC_KEY, OTP_HMAC_SECRET, or PHONE_HASH_SECRET found — generated an ephemeral SQLite session key. Set SESSION_SECRET or TWO_STEP_ENC_KEY so non-Firebase logins survive container wipes.'
+    );
+  }
+  return cachedSessionSecret;
+}
+
+export function hashSessionTokenKey(token: string): string {
+  return crypto.createHash('sha256').update(`sess:${token}`).digest('hex');
+}
+
+function getSessionAesKey(): Buffer {
+  return crypto
+    .createHash('sha256')
+    .update(`lcs1-aes-v1:${getSessionSigningSecret()}`)
+    .digest();
+}
+
+function encryptSessionPriv(obj: Record<string, any>): string | null {
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', getSessionAesKey(), iv);
+    const enc = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString('base64url')}.${enc.toString('base64url')}.${tag.toString('base64url')}`;
+  } catch {
+    return null;
+  }
+}
+
+function decryptSessionPriv(blob: string | undefined): { p?: string; a?: number; ff?: number; ul?: number } | null {
+  try {
+    if (!blob || typeof blob !== 'string') return null;
+    const parts = blob.split('.');
+    if (parts.length !== 3) return null;
+    const iv = Buffer.from(parts[0], 'base64url');
+    const enc = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getSessionAesKey(), iv);
+    decipher.setAuthTag(tag);
+    const dec = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+    return JSON.parse(dec) as { p?: string; a?: number; ff?: number; ul?: number };
+  } catch {
+    return null;
+  }
+}
+
+export function verifySignedSessionToken(token: string): SignedSessionPayload | null {
+  try {
+    if (!token || typeof token !== 'string' || !token.startsWith('lcs1.')) return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [, payloadB64, sig] = parts;
+    if (!payloadB64 || !sig) return null;
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSigningSecret())
+      .update(`lcs1:${payloadB64}`)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SignedSessionPayload;
+    if (!parsed || parsed.v !== 1 || !parsed.uid || !parsed.exp || parsed.exp * 1000 <= Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function isSessionTokenRevoked(
+  token: string,
+  userId?: string | null,
+  issuedAtMs?: number | null
+): boolean {
+  if (!token) return true;
+  const tokHash = hashSessionTokenKey(token);
+  const revRow = db
+    .prepare('SELECT 1 FROM revoked_sessions WHERE token_hash = ? LIMIT 1')
+    .get(tokHash) as { 1?: number } | undefined;
+  if (revRow) return true;
+
+  const targetUid = userId || verifySignedSessionToken(token)?.uid;
+  if (!targetUid) return false;
+
+  const userRow = db
+    .prepare('SELECT force_logout_after, sessions_invalidated_before, sessions_exempt_hash FROM users WHERE id = ? LIMIT 1')
+    .get(targetUid) as
+    | {
+        force_logout_after?: string | null;
+        sessions_invalidated_before?: string | null;
+        sessions_exempt_hash?: string | null;
+      }
+    | undefined;
+  if (!userRow) return false;
+
+  if (userRow.force_logout_after) {
+    const cutoffMs = Date.parse(userRow.force_logout_after);
+    if (Number.isFinite(cutoffMs) && (!issuedAtMs || issuedAtMs < cutoffMs - 2000)) {
+      return true;
+    }
+  }
+
+  if (userRow.sessions_invalidated_before && tokHash !== userRow.sessions_exempt_hash) {
+    const invMs = Date.parse(userRow.sessions_invalidated_before);
+    if (Number.isFinite(invMs) && (!issuedAtMs || issuedAtMs < invMs)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function recordRevokedTokenHash(token: string, userId: string, expiresAtIso?: string | null) {
+  if (!token) return;
+  const nowIso = new Date().toISOString();
+  const expIso =
+    expiresAtIso && Number.isFinite(Date.parse(expiresAtIso))
+      ? expiresAtIso
+      : new Date(Date.now() + 35 * 24 * 60 * 60 * 1000).toISOString();
+  try {
+    db.prepare(
+      'INSERT OR REPLACE INTO revoked_sessions (token_hash, user_id, revoked_at, expires_at) VALUES (?, ?, ?, ?)'
+    ).run(hashSessionTokenKey(token), userId, nowIso, expIso);
+    db.prepare('DELETE FROM revoked_sessions WHERE expires_at < ?').run(nowIso);
+  } catch {}
+}
+
 export function createSessionForUser(
   userId: string,
   ttlDays = 30,
@@ -1179,10 +1419,67 @@ export function createSessionForUser(
   deviceId?: string | null,
   meta?: SessionDeviceMeta
 ) {
-  const token = `lc_${crypto.randomBytes(32).toString('hex')}`;
   const now = new Date();
   const nowIso = now.toISOString();
-  const expiresAt = new Date(now.getTime() + ttlDays * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAtDate = new Date(now.getTime() + ttlDays * 24 * 60 * 60 * 1000);
+  const expiresAt = expiresAtDate.toISOString();
+
+  const userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(userId) as unknown as
+    | DbUserRow
+    | undefined;
+  const profileRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+    | DbProfileRow
+    | undefined;
+
+  const payload: SignedSessionPayload = {
+    v: 1,
+    tid: crypto.randomBytes(12).toString('hex'),
+    uid: userId,
+    sc: tokenScope,
+    iat: Math.floor(now.getTime() / 1000),
+    exp: Math.floor(expiresAtDate.getTime() / 1000),
+  };
+
+  if (userRow?.email) payload.em = userRow.email;
+  if (userRow?.email_confirmed) payload.ec = 1;
+  if (userRow?.role && userRow.role !== 'user') payload.rl = userRow.role;
+  if (userRow?.admin_role && userRow.admin_role !== 'none') payload.ar = userRow.admin_role;
+  try {
+    const md = userRow?.user_metadata ? JSON.parse(userRow.user_metadata) : null;
+    if (md?.provider) payload.pr = String(md.provider).slice(0, 32);
+  } catch {}
+
+  if (profileRow?.username) {
+    payload.un = profileRow.username;
+    payload.dn = (profileRow.display_name || profileRow.username).slice(0, 80);
+    if (profileRow.avatar_url) payload.av = String(profileRow.avatar_url).slice(0, 512);
+    if (profileRow.gender) payload.gn = String(profileRow.gender).slice(0, 32);
+    if (profileRow.country) payload.cn = String(profileRow.country).slice(0, 64);
+    if (profileRow.is_private) payload.ipr = 1;
+    if (profileRow.bubble_style && profileRow.bubble_style !== DEFAULT_BUBBLE_ID) {
+      payload.bs = profileRow.bubble_style;
+    }
+    if (profileRow.phone_number && profileRow.age && Number(profileRow.age) >= 18) {
+      const encPriv = encryptSessionPriv({
+        p: String(profileRow.phone_number),
+        a: Number(profileRow.age),
+        ff: profileRow.find_friends_enabled !== 0 ? 1 : 0,
+        ul: profileRow.use_my_location !== 0 ? 1 : 0,
+      });
+      if (encPriv) payload.pv = encPriv;
+    }
+  }
+  if (deviceId) payload.did = String(deviceId).slice(0, 128);
+  if (meta?.deviceName) payload.dnm = String(meta.deviceName).slice(0, 120);
+  if (meta?.platform) payload.pl = String(meta.platform).slice(0, 32);
+
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(`lcs1:${payloadB64}`)
+    .digest('base64url');
+  const token = `lcs1.${payloadB64}.${sig}`;
+
   db.prepare(
     `INSERT INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1215,11 +1512,37 @@ export function createSessionForUser(
 
 export function revokeAllSessionsForUser(userId: string) {
   if (!userId) return;
+  const nowIso = new Date().toISOString();
+  const rows = db
+    .prepare('SELECT token, expires_at FROM sessions WHERE user_id = ?')
+    .all(userId) as Array<{ token: string; expires_at: string }>;
+  for (const r of rows) {
+    recordRevokedTokenHash(r.token, userId, r.expires_at);
+  }
+  db.prepare('UPDATE users SET sessions_invalidated_before = ?, sessions_exempt_hash = NULL WHERE id = ?').run(
+    nowIso,
+    userId
+  );
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
 }
 
 export function revokeOtherSessionsForUser(userId: string, keepToken?: string | null): number {
   if (!userId) return 0;
+  const nowIso = new Date().toISOString();
+  const rows = db
+    .prepare('SELECT token, expires_at FROM sessions WHERE user_id = ?')
+    .all(userId) as Array<{ token: string; expires_at: string }>;
+  for (const r of rows) {
+    if (!keepToken || r.token !== keepToken) {
+      recordRevokedTokenHash(r.token, userId, r.expires_at);
+    }
+  }
+  const keepHash = keepToken ? hashSessionTokenKey(keepToken) : null;
+  db.prepare('UPDATE users SET sessions_invalidated_before = ?, sessions_exempt_hash = ? WHERE id = ?').run(
+    nowIso,
+    keepHash,
+    userId
+  );
   if (keepToken) {
     const info = db
       .prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?')
@@ -1228,6 +1551,12 @@ export function revokeOtherSessionsForUser(userId: string, keepToken?: string | 
   }
   const info = db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
   return Number(info?.changes || 0);
+}
+
+export function revokeSingleSession(userId: string, token: string, expiresAtIso?: string | null) {
+  if (!userId || !token) return;
+  recordRevokedTokenHash(token, userId, expiresAtIso);
+  db.prepare('DELETE FROM sessions WHERE token = ? AND user_id = ?').run(token, userId);
 }
 
 export function updateSessionLastActive(token: string, nowIso?: string) {
@@ -1240,9 +1569,176 @@ export function updateSessionLastActive(token: string, nowIso?: string) {
   } catch {}
 }
 
-export function getUserBySessionToken(token: string) {
+function hydrateWipedUserAndProfileFromSignedPayload(parsed: SignedSessionPayload): DbUserRow | undefined {
+  let userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(parsed.uid) as unknown as
+    | DbUserRow
+    | undefined;
+
+  const nowIso = new Date().toISOString();
+  const createdAtIso = parsed.iat ? new Date(parsed.iat * 1000).toISOString() : nowIso;
+
+  if (!userRow) {
+    const cleanEmail = (parsed.em || `${parsed.uid}@restored.liveconnect.local`).trim().toLowerCase();
+    const existingByEmail = db
+      .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
+      .get(cleanEmail) as unknown as DbUserRow | undefined;
+
+    if (existingByEmail && existingByEmail.id !== parsed.uid) {
+      return undefined;
+    }
+
+    const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(parsed.ec);
+    const assignedAdminRole = isSuperAdmin ? 'super_admin' : parsed.ar || 'none';
+    const assignedRole = isSuperAdmin ? 'admin' : parsed.rl || 'user';
+    const metaObj: Record<string, any> = {
+      full_name: parsed.dn || parsed.un || cleanEmail.split('@')[0],
+      display_name: parsed.dn || parsed.un || cleanEmail.split('@')[0],
+      ...(parsed.av ? { avatar_url: parsed.av } : {}),
+      ...(parsed.pr ? { provider: parsed.pr } : {}),
+    };
+
+    db.prepare(
+      `INSERT OR IGNORE INTO users (
+        id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, last_device_id, created_at, updated_at
+      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      parsed.uid,
+      cleanEmail,
+      parsed.ec ? 1 : 0,
+      JSON.stringify(metaObj),
+      assignedRole,
+      assignedAdminRole,
+      nowIso,
+      parsed.did || null,
+      createdAtIso,
+      nowIso
+    );
+    userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(parsed.uid) as unknown as
+      | DbUserRow
+      | undefined;
+  }
+
+  if (userRow && parsed.un) {
+    const existingProf = db
+      .prepare('SELECT id FROM profiles WHERE id = ? LIMIT 1')
+      .get(userRow.id) as { id?: string } | undefined;
+    if (!existingProf) {
+      const priv = decryptSessionPriv(parsed.pv);
+      db.prepare(
+        `INSERT OR IGNORE INTO profiles (
+          id, username, display_name, avatar_url, gender, country, email, phone_number, age,
+          is_private, find_friends_enabled, use_my_location, bubble_style, is_online, last_seen, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      ).run(
+        userRow.id,
+        parsed.un,
+        parsed.dn || parsed.un,
+        parsed.av || null,
+        parsed.gn || null,
+        parsed.cn || null,
+        userRow.email || parsed.em || null,
+        priv?.p || null,
+        priv?.a ?? null,
+        parsed.ipr ? 1 : 0,
+        priv?.ff !== undefined ? priv.ff : 1,
+        priv?.ul !== undefined ? priv.ul : 1,
+        parsed.bs && isValidBubbleId(parsed.bs) ? parsed.bs : DEFAULT_BUBBLE_ID,
+        nowIso,
+        createdAtIso,
+        nowIso
+      );
+    }
+  }
+
+  return userRow;
+}
+
+export function restoreFirebaseSessionRow(
+  token: string,
+  userId: string,
+  meta?: SessionDeviceMeta,
+  deviceId?: string | null,
+  fallbackIssuedAtMs?: number
+): { ok: boolean; token: string } {
+  if (!token || !userId) return { ok: false, token };
+
+  const existing = db
+    .prepare('SELECT token, user_id, expires_at FROM sessions WHERE token = ? LIMIT 1')
+    .get(token) as { token: string; user_id: string; expires_at: string } | undefined;
+  if (existing) {
+    if (existing.user_id !== userId || new Date(existing.expires_at).getTime() <= Date.now()) {
+      return { ok: false, token };
+    }
+    if (isSessionTokenRevoked(token, userId, fallbackIssuedAtMs)) {
+      return { ok: false, token };
+    }
+    return { ok: true, token };
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  if (token.startsWith('lcs1.')) {
+    const parsed = verifySignedSessionToken(token);
+    if (!parsed || parsed.uid !== userId) {
+      return { ok: false, token };
+    }
+    if (isSessionTokenRevoked(token, userId, parsed.iat * 1000)) {
+      return { ok: false, token };
+    }
+    const createdIso = new Date(parsed.iat * 1000).toISOString();
+    const expiresIso = new Date(parsed.exp * 1000).toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      token,
+      userId,
+      expiresIso,
+      createdIso,
+      parsed.sc || 'full',
+      deviceId || parsed.did || null,
+      meta?.deviceName ? String(meta.deviceName).slice(0, 120) : parsed.dnm || null,
+      meta?.platform ? String(meta.platform).slice(0, 32) : parsed.pl || null,
+      meta?.userAgent ? String(meta.userAgent).slice(0, 500) : null,
+      meta?.ip ? String(meta.ip).slice(0, 64) : null,
+      meta?.city ? String(meta.city).slice(0, 120) : null,
+      nowIso
+    );
+    return { ok: true, token };
+  }
+
+  // Legacy opaque token (lc_...): allow restoration after ephemeral DB wipe unless explicitly revoked
+  if (isSessionTokenRevoked(token, userId, fallbackIssuedAtMs)) {
+    return { ok: false, token };
+  }
+  const expiresIso = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const createdIso =
+    fallbackIssuedAtMs && Number.isFinite(fallbackIssuedAtMs)
+      ? new Date(fallbackIssuedAtMs).toISOString()
+      : nowIso;
+  db.prepare(
+    `INSERT OR IGNORE INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
+     VALUES (?, ?, ?, ?, 'full', ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    token,
+    userId,
+    expiresIso,
+    createdIso,
+    deviceId || null,
+    meta?.deviceName ? String(meta.deviceName).slice(0, 120) : null,
+    meta?.platform ? String(meta.platform).slice(0, 32) : null,
+    meta?.userAgent ? String(meta.userAgent).slice(0, 500) : null,
+    meta?.ip ? String(meta.ip).slice(0, 64) : null,
+    meta?.city ? String(meta.city).slice(0, 120) : null,
+    nowIso
+  );
+  return { ok: true, token };
+}
+
+export function getUserBySessionToken(token: string, deviceMetaOverride?: SessionDeviceMeta & { deviceId?: string | null }) {
   if (!token) return null;
-  const sess = db
+  let sess = db
     .prepare(
       'SELECT token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, city, last_active_at FROM sessions WHERE token = ?'
     )
@@ -1260,8 +1756,52 @@ export function getUserBySessionToken(token: string) {
         last_active_at?: string | null;
       }
     | undefined;
+
+  if (!sess && token.startsWith('lcs1.')) {
+    const parsed = verifySignedSessionToken(token);
+    if (!parsed) return null;
+    if (isSessionTokenRevoked(token, parsed.uid, parsed.iat * 1000)) {
+      return null;
+    }
+
+    const hydratedUser = hydrateWipedUserAndProfileFromSignedPayload(parsed);
+    if (!hydratedUser) return null;
+
+    const nowIso = new Date().toISOString();
+    const createdIso = new Date(parsed.iat * 1000).toISOString();
+    const expiresIso = new Date(parsed.exp * 1000).toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      token,
+      hydratedUser.id,
+      expiresIso,
+      createdIso,
+      parsed.sc || 'full',
+      deviceMetaOverride?.deviceId || parsed.did || null,
+      deviceMetaOverride?.deviceName ? String(deviceMetaOverride.deviceName).slice(0, 120) : parsed.dnm || null,
+      deviceMetaOverride?.platform ? String(deviceMetaOverride.platform).slice(0, 32) : parsed.pl || null,
+      deviceMetaOverride?.userAgent ? String(deviceMetaOverride.userAgent).slice(0, 500) : null,
+      deviceMetaOverride?.ip ? String(deviceMetaOverride.ip).slice(0, 64) : null,
+      deviceMetaOverride?.city ? String(deviceMetaOverride.city).slice(0, 120) : null,
+      nowIso
+    );
+
+    sess = db
+      .prepare(
+        'SELECT token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, city, last_active_at FROM sessions WHERE token = ?'
+      )
+      .get(token) as typeof sess;
+  }
+
   if (!sess) return null;
   if (new Date(sess.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  const issuedMs = sess.created_at ? Date.parse(sess.created_at) : verifySignedSessionToken(token)?.iat ? verifySignedSessionToken(token)!.iat * 1000 : undefined;
+  if (isSessionTokenRevoked(token, sess.user_id, issuedMs)) {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
     return null;
   }
@@ -1288,6 +1828,18 @@ export function getUserBySessionToken(token: string) {
 
 export function deleteSessionToken(token: string) {
   if (!token) return;
+  const row = db
+    .prepare('SELECT user_id, expires_at FROM sessions WHERE token = ? LIMIT 1')
+    .get(token) as { user_id?: string; expires_at?: string } | undefined;
+  const parsed = !row && token.startsWith('lcs1.') ? verifySignedSessionToken(token) : null;
+  const targetUid = row?.user_id || parsed?.uid || null;
+  if (row || token.startsWith('lc_') || token.startsWith('lcs1.')) {
+    recordRevokedTokenHash(
+      token,
+      targetUid || 'unknown',
+      row?.expires_at || (parsed?.exp ? new Date(parsed.exp * 1000).toISOString() : null)
+    );
+  }
   db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
 }
 
@@ -1667,6 +2219,7 @@ export function deleteAccountCompletely(userId: string, preserveBannedIdentifier
   db.prepare('DELETE FROM step_up_link_challenges WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM security_alerts WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM revoked_sessions WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM admin_sessions WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM user_warnings WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM support_ticket_replies WHERE sender_id = ?').run(userId);

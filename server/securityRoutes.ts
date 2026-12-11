@@ -13,6 +13,8 @@ import {
   upsertProfile,
   revokeOtherSessionsForUser,
   revokeAllSessionsForUser,
+  revokeSingleSession,
+  isSessionTokenRevoked,
   createSessionForUser,
   formatAuthUser,
   resolveEffectiveAdminRole,
@@ -97,7 +99,7 @@ export interface SecurityRouterDeps {
   issueLoginSessionPayload: (
     req: express.Request,
     userRow: DbUserRow,
-    options?: { skipTwoStep?: boolean; isNewSignup?: boolean }
+    options?: { skipTwoStep?: boolean; isNewSignup?: boolean; suppressNewDeviceAlert?: boolean }
   ) => Promise<{ status: number; body: any }>;
   checkSlidingRateLimit: (
     bucketMap: Map<string, number[]>,
@@ -1635,7 +1637,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         return res.status(404).json({ error: 'Device session not found.' });
       }
 
-      db.prepare('DELETE FROM sessions WHERE token = ? AND user_id = ?').run(target.token, userId);
+      revokeSingleSession(userId, target.token);
 
       const deviceInfo = parseDeviceInfoFromRequest(req);
       recordSecurityAlert({
@@ -2147,16 +2149,33 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         isBrandNewUser = false;
       }
 
-      // If client already sends a valid tracked SQLite x-session-token for this user, refresh device metadata cleanly
+      const interactiveLogin = Boolean(req.body?.interactiveLogin);
       const existingSessTok =
         typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+      let upgradedLegacyToken = false;
+
       if (existingSessTok) {
+        if (
+          !interactiveLogin &&
+          isSessionTokenRevoked(
+            existingSessTok,
+            userRow.id,
+            claims.authTime ? claims.authTime * 1000 : claims.iat ? claims.iat * 1000 : undefined
+          )
+        ) {
+          return res.status(401).json({
+            error: 'Your session has ended. Please sign in again.',
+            code: 'FORCE_LOGOUT',
+          });
+        }
+
         const existingRow = db
-          .prepare("SELECT token, user_id, expires_at FROM sessions WHERE token = ? AND user_id = ? AND expires_at > ? LIMIT 1")
+          .prepare('SELECT token, user_id, expires_at FROM sessions WHERE token = ? AND user_id = ? AND expires_at > ? LIMIT 1')
           .get(existingSessTok, userRow.id, new Date().toISOString()) as
           | { token: string; user_id: string; expires_at: string }
           | undefined;
-        if (existingRow) {
+
+        if (existingRow && existingSessTok.startsWith('lcs1.')) {
           return res.json({
             success: true,
             alreadyActive: true,
@@ -2167,13 +2186,21 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
             },
           });
         }
+
+        if (existingRow && !existingSessTok.startsWith('lcs1.')) {
+          // Silently replace legacy pre-update opaque lc_ session with a durable lcs1. token
+          db.prepare('DELETE FROM sessions WHERE token = ? AND user_id = ?').run(existingSessTok, userRow.id);
+          upgradedLegacyToken = true;
+        } else if (!existingRow && existingSessTok.startsWith('lc_') && !interactiveLogin) {
+          upgradedLegacyToken = true;
+        }
       }
 
-      const interactiveLogin = Boolean(req.body?.interactiveLogin);
       const issued = await deps.issueLoginSessionPayload(req, userRow, {
         // Enforce 2-step on interactive logins; skip 2-step on passive page reload or brand-new account creation
         skipTwoStep: !interactiveLogin || isBrandNewUser,
         isNewSignup: isBrandNewUser,
+        suppressNewDeviceAlert: !interactiveLogin || upgradedLegacyToken,
       });
       return res.status(issued.status).json(issued.body);
     } catch (err: any) {
