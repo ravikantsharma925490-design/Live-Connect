@@ -191,10 +191,10 @@ export const LegalModal: React.FC<LegalModalProps> = ({
             <span>
               Questions? Contact{' '}
               <a
-                href="mailto:ravikantsharma925490@gmail.com"
+                href="mailto:supportliveconnect@gmail.com"
                 className="text-sky-600 dark:text-sky-400 hover:underline font-medium"
               >
-                ravikantsharma925490@gmail.com
+                supportliveconnect@gmail.com
               </a>
             </span>
             <div className="flex items-center gap-3">

@@ -531,17 +531,17 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
                   <div className="space-y-1">
                     <p className="font-bold text-neutral-900 dark:text-neutral-100">Official Support Contact</p>
                     <a
-                      href="mailto:ravikantsharma925490@gmail.com"
+                      href="mailto:supportliveconnect@gmail.com"
                       className="inline-flex items-center gap-1.5 font-mono text-sm text-indigo-600 dark:text-indigo-400 font-bold hover:underline"
                     >
-                      <span>ravikantsharma925490@gmail.com</span>
+                      <span>supportliveconnect@gmail.com</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <a
-                      href="https://mail.google.com/mail/?view=cm&fs=1&to=ravikantsharma925490@gmail.com&su=Terms%20and%20Conditions%20Inquiry%20-%20LiveConnect"
+                      href="https://mail.google.com/mail/?view=cm&fs=1&to=supportliveconnect@gmail.com&su=Terms%20and%20Conditions%20Inquiry%20-%20LiveConnect"
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-xs transition-all active:scale-95 cursor-pointer"

@@ -394,7 +394,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                   </p>
                   <ol className="list-decimal list-inside space-y-1 text-neutral-700 dark:text-neutral-300">
                     <li>Submit an account deletion inquiry via <strong>Help Center &rarr; 7. Contact Support</strong>.</li>
-                    <li>Email the support team directly at <a href="mailto:ravikantsharma925490@gmail.com" className="font-mono text-blue-600 dark:text-blue-400 underline font-semibold">ravikantsharma925490@gmail.com</a> with the subject line <em>&quot;Account Deletion Request&quot;</em>.</li>
+                    <li>Email the support team directly at <a href="mailto:supportliveconnect@gmail.com" className="font-mono text-blue-600 dark:text-blue-400 underline font-semibold">supportliveconnect@gmail.com</a> with the subject line <em>&quot;Account Deletion Request&quot;</em>.</li>
                   </ol>
                   <p className="text-neutral-500 pt-1 text-[11px]">
                     Requests will be verified against the registered account email before deletion is executed.
@@ -584,17 +584,17 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                   <div className="space-y-1">
                     <p className="font-bold text-neutral-900 dark:text-neutral-100">Support Contact Email</p>
                     <a
-                      href="mailto:ravikantsharma925490@gmail.com"
+                      href="mailto:supportliveconnect@gmail.com"
                       className="inline-flex items-center gap-1.5 font-mono text-sm text-blue-600 dark:text-blue-400 font-bold hover:underline"
                     >
-                      <span>ravikantsharma925490@gmail.com</span>
+                      <span>supportliveconnect@gmail.com</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <a
-                      href="https://mail.google.com/mail/?view=cm&fs=1&to=ravikantsharma925490@gmail.com&su=Privacy%20Policy%20Inquiry%20-%20LiveConnect"
+                      href="https://mail.google.com/mail/?view=cm&fs=1&to=supportliveconnect@gmail.com&su=Privacy%20Policy%20Inquiry%20-%20LiveConnect"
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-xs transition-all active:scale-95 cursor-pointer"

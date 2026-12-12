@@ -108,9 +108,9 @@ export const DeleteAccountPage: React.FC<DeleteAccountPageProps> = ({ onBack }) 
               Send an email to our official privacy support address:
             </p>
             <div className="p-3 rounded-xl bg-neutral-950 border border-neutral-800 font-mono text-xs text-amber-300 flex items-center justify-between">
-              <span>ravikantsharma925490@gmail.com</span>
+              <span>supportliveconnect@gmail.com</span>
               <a
-                href="mailto:ravikantsharma925490@gmail.com?subject=LiveConnect%20Account%20Deletion%20Request"
+                href="mailto:supportliveconnect@gmail.com?subject=LiveConnect%20Account%20Deletion%20Request"
                 className="px-3 py-1 rounded-lg bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 transition-colors flex items-center gap-1 text-[11px] font-sans font-bold"
               >
                 Send Email <ExternalLink className="w-3 h-3" />

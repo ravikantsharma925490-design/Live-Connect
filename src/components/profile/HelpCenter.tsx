@@ -798,7 +798,7 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
                   </p>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <a
-                      href="https://mail.google.com/mail/?view=cm&fs=1&to=ravikantsharma925490@gmail.com&su=LiveConnect%20Support%20Request"
+                      href="https://mail.google.com/mail/?view=cm&fs=1&to=supportliveconnect@gmail.com&su=LiveConnect%20Support%20Request"
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-xs transition-all active:scale-95"
@@ -807,10 +807,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
                       <span>Open in Gmail</span>
                     </a>
                     <a
-                      href="mailto:ravikantsharma925490@gmail.com"
+                      href="mailto:supportliveconnect@gmail.com"
                       className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 font-mono text-blue-600 dark:text-blue-400 font-semibold hover:underline"
                     >
-                      <span>ravikantsharma925490@gmail.com</span>
+                      <span>supportliveconnect@gmail.com</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
