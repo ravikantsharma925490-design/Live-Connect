@@ -17,27 +17,19 @@ const DEFAULT_NATIVE_API_BASE_URL =
   'https://ais-pre-h3vwiet5wqetdprbxzglfu-452046164672.asia-southeast1.run.app';
 
 export function getNativeApiBaseUrl(): string {
-  const raw = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (raw && (raw.startsWith('https://') || raw.startsWith('http://'))) {
-    return raw;
-  }
-
-  if (typeof window !== 'undefined') {
-    const hostname = window.location.hostname;
-    if (hostname && hostname !== 'localhost' && hostname !== '127.0.0.1') {
-      return 'https://live-connect-qh01.onrender.com';
-    }
-  }
-
   try {
-    if (Capacitor.isNativePlatform()) {
-      return DEFAULT_NATIVE_API_BASE_URL;
+    if (!Capacitor.isNativePlatform()) {
+      return '';
     }
   } catch {
     return '';
   }
 
-  return '';
+  const raw = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (raw && (raw.startsWith('https://') || raw.startsWith('http://'))) {
+    return raw;
+  }
+  return DEFAULT_NATIVE_API_BASE_URL;
 }
 
 export function resolveServerUrl<T extends string | null | undefined>(url: T): T {
