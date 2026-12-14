@@ -934,44 +934,80 @@ function ensureFirebaseUserRowSynced(claims: FirebaseJwtClaims): DbUserRow | und
   const cleanEmail = (claims.email || '').trim().toLowerCase();
   const isSuperAdminEmail = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(claims.emailVerified);
 
-  const byId = findUserById(claims.uid);
-  if (byId) {
-    if (isSuperAdminEmail && (byId.admin_role !== 'super_admin' || byId.role !== 'admin')) {
-      db.prepare("UPDATE users SET role = 'admin', admin_role = 'super_admin', email_confirmed = 1, updated_at = ? WHERE id = ?").run(
-        nowIso,
-        byId.id
-      );
-      return findUserById(byId.id);
-    }
-    return byId;
+  let userRow = findUserById(claims.uid);
+  if (!userRow && cleanEmail) {
+    userRow = findUserByEmail(cleanEmail);
   }
 
-  if (!cleanEmail) return undefined;
-  const byEmail = findUserByEmail(cleanEmail);
-  if (byEmail) return byEmail;
+  if (!userRow && !cleanEmail) return undefined;
 
-  const assignedAdminRole = isSuperAdminEmail ? 'super_admin' : 'none';
-  const assignedRole = isSuperAdminEmail ? 'admin' : 'user';
-  db.prepare(`
-    INSERT OR IGNORE INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, created_at, updated_at)
-    VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    claims.uid,
-    cleanEmail,
-    claims.emailVerified ? 1 : 0,
-    JSON.stringify({
-      full_name: claims.name || cleanEmail.split('@')[0],
-      display_name: claims.name || cleanEmail.split('@')[0],
-      avatar_url: claims.picture || null,
-      provider: 'google',
-    }),
-    assignedRole,
-    assignedAdminRole,
-    nowIso,
-    nowIso,
-    nowIso
-  );
-  return findUserById(claims.uid);
+  if (!userRow) {
+    const assignedAdminRole = isSuperAdminEmail ? 'super_admin' : 'none';
+    const assignedRole = isSuperAdminEmail ? 'admin' : 'user';
+    db.prepare(`
+      INSERT OR IGNORE INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, created_at, updated_at)
+      VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      claims.uid,
+      cleanEmail,
+      claims.emailVerified ? 1 : 0,
+      JSON.stringify({
+        full_name: claims.name || cleanEmail.split('@')[0],
+        display_name: claims.name || cleanEmail.split('@')[0],
+        avatar_url: claims.picture || null,
+        provider: 'google',
+      }),
+      assignedRole,
+      assignedAdminRole,
+      nowIso,
+      nowIso,
+      nowIso
+    );
+    userRow = findUserById(claims.uid);
+  }
+
+  if (userRow) {
+    if (isSuperAdminEmail && (userRow.admin_role !== 'super_admin' || userRow.role !== 'admin')) {
+      db.prepare("UPDATE users SET role = 'admin', admin_role = 'super_admin', email_confirmed = 1, updated_at = ? WHERE id = ?").run(
+        nowIso,
+        userRow.id
+      );
+      userRow = findUserById(userRow.id) || userRow;
+    }
+
+    const existingProfile = db.prepare('SELECT id FROM profiles WHERE id = ?').get(userRow.id);
+    if (!existingProfile) {
+      const baseUsername = (cleanEmail.split('@')[0] || `user_${userRow.id.slice(0, 6)}`)
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '');
+      let safeUsername = baseUsername || `user_${userRow.id.slice(0, 6)}`;
+      let suffix = 1;
+      while (getProfileByUsername(safeUsername)) {
+        safeUsername = `${baseUsername}_${suffix++}`;
+      }
+      const displayName = claims.name || cleanEmail.split('@')[0] || safeUsername;
+      try {
+        upsertProfile({
+          id: userRow.id,
+          username: safeUsername,
+          display_name: displayName,
+          email: cleanEmail || null,
+          avatar_url: claims.picture || null,
+          bio: 'Hey there! I am using LiveConnect.',
+          gender: 'prefer_not_to_say',
+          country: 'India',
+          is_private: 0,
+          find_friends_enabled: 1,
+          use_my_location: 1,
+          bubble_style: 'bubble_classic',
+          is_online: true,
+          last_seen: nowIso,
+        });
+      } catch {}
+    }
+  }
+
+  return userRow;
 }
 
 const APPEAL_ALLOWED_API_PATHS = new Set([
