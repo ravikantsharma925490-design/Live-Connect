@@ -408,6 +408,9 @@ export async function getTwoStepStatusApi(): Promise<{
   method: TwoStepMethod | null;
   totpAvailable: boolean;
   smtpAvailable: boolean;
+  emailAvailable?: boolean;
+  emailMode?: 'otp' | 'verification_link';
+  googleAvailable?: boolean;
   hasPassword: boolean;
   unusedBackupCodesCount: number;
 }> {
@@ -447,6 +450,7 @@ export async function enableTwoStepApi(payload: {
   enabled: boolean;
   method: TwoStepMethod;
   backupCodes: string[];
+  changedMethodOnly?: boolean;
   unusedBackupCodesCount?: number;
 }> {
   const headers = await getAuthHeaders();
@@ -507,8 +511,13 @@ export async function regenerateBackupCodesApi(stepUpToken: string): Promise<{
 
 export async function resendTwoStepOtpApi(challengeToken: string): Promise<{
   success: boolean;
+  mode?: 'otp' | 'verification_link';
   alreadyActive?: boolean;
   remainingSeconds?: number;
+  linkSent?: boolean;
+  linkChallengeId?: string;
+  cooldownSeconds?: number;
+  emailHint?: string | null;
 }> {
   const res = await fetchWithTimeout('/api/auth/two-step/resend-otp', {
     method: 'POST',
@@ -517,7 +526,9 @@ export async function resendTwoStepOtpApi(challengeToken: string): Promise<{
   });
   const data = await parseJsonResponse(res);
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Could not resend verification code.');
+    const err: any = new Error(data?.error || 'Could not resend verification code.');
+    err.retryAfterSeconds = data?.retryAfterSeconds;
+    throw err;
   }
   return data;
 }
@@ -535,6 +546,69 @@ export async function verifyTwoStepChallengeApi(
   const data = await parseJsonResponse(res);
   if (!res.ok && !data?.banned) {
     throw new Error(data?.error || 'Verification failed.');
+  }
+  return data;
+}
+
+export async function verifyTwoStepGoogleApi(
+  challengeToken: string,
+  idToken: string
+): Promise<any> {
+  const res = await fetchWithTimeout('/api/auth/two-step/verify-google', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
+    body: JSON.stringify({ challengeToken, idToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok && !data?.banned) {
+    throw new Error(data?.error || 'Google 2-step verification failed.');
+  }
+  return data;
+}
+
+export async function checkTwoStepLinkStatusApi(
+  challengeToken: string,
+  challengeId: string
+): Promise<{
+  verified: boolean;
+  expired?: boolean;
+  banned?: boolean;
+  success?: boolean;
+  session?: any;
+  user?: any;
+  profile?: any;
+  error?: string;
+}> {
+  const res = await fetchWithTimeout('/api/auth/two-step/link/status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
+    body: JSON.stringify({ challengeToken, challengeId }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok && !data?.banned) {
+    throw new Error(data?.error || 'Could not check verification link status.');
+  }
+  return data;
+}
+
+export async function resendTwoStepLinkApi(challengeToken: string): Promise<{
+  success: boolean;
+  mode: 'verification_link';
+  linkSent: boolean;
+  linkChallengeId?: string;
+  cooldownSeconds?: number;
+  emailHint?: string | null;
+}> {
+  const res = await fetchWithTimeout('/api/auth/two-step/link/resend', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
+    body: JSON.stringify({ challengeToken }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    const err: any = new Error(data?.error || 'Could not resend confirmation link.');
+    err.retryAfterSeconds = data?.retryAfterSeconds;
+    throw err;
   }
   return data;
 }

@@ -92,7 +92,7 @@ interface StepUpRequest {
   purpose: string;
   title?: string;
   subtitle?: string;
-  onSuccess: (stepUpToken: string) => Promise<void> | void;
+  onSuccess: (stepUpToken: string, verifiedMethod?: 'google' | 'email') => Promise<void> | void;
 }
 
 interface AccountSecuritySubViewsProps {
@@ -138,6 +138,9 @@ type SecuritySubViewCacheEntry = {
     method: TwoStepMethod | null;
     totpAvailable: boolean;
     smtpAvailable: boolean;
+    emailAvailable?: boolean;
+    emailMode?: 'otp' | 'verification_link';
+    googleAvailable?: boolean;
     hasPassword: boolean;
     unusedBackupCodesCount: number;
   };
@@ -235,6 +238,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     method: TwoStepMethod | null;
     totpAvailable: boolean;
     smtpAvailable: boolean;
+    emailAvailable?: boolean;
+    emailMode?: 'otp' | 'verification_link';
+    googleAvailable?: boolean;
     hasPassword: boolean;
     unusedBackupCodesCount: number;
   } | null>(() => initialCache.twoStepStatus || null);
@@ -724,6 +730,126 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     }
   };
 
+  const applyTwoStepEnabledResult = async (res: {
+    enabled: boolean;
+    method: TwoStepMethod;
+    backupCodes?: string[];
+    changedMethodOnly?: boolean;
+    unusedBackupCodesCount?: number;
+  }) => {
+    const generatedCodes = res.backupCodes || [];
+    const enabledCount =
+      res.unusedBackupCodesCount ??
+      (generatedCodes.length > 0 ? generatedCodes.length : twoStepStatus?.unusedBackupCodesCount ?? 10);
+    const cache = getUserSubViewCache(currentUser.id);
+    const optimisticStatus = {
+      enabled: true,
+      method: res.method,
+      totpAvailable: twoStepStatus?.totpAvailable ?? Boolean(securityState?.totpAvailable),
+      smtpAvailable: twoStepStatus?.smtpAvailable ?? Boolean(securityState?.smtpAvailable),
+      emailAvailable: twoStepStatus?.emailAvailable ?? securityState?.emailAvailable ?? true,
+      emailMode: twoStepStatus?.emailMode ?? securityState?.emailMode,
+      googleAvailable: twoStepStatus?.googleAvailable ?? securityState?.googleAvailable ?? true,
+      hasPassword: twoStepStatus?.hasPassword ?? Boolean(securityState?.hasPassword),
+      unusedBackupCodesCount: enabledCount,
+    };
+    cache.twoStepStatus = optimisticStatus;
+    setTwoStepStatus(optimisticStatus);
+
+    if (generatedCodes.length > 0) {
+      const nextCodesState = {
+        unusedCount: enabledCount,
+        totalCount: enabledCount,
+        codes: generatedCodes,
+      };
+      cache.backupCodesCount = nextCodesState;
+      setBackupCodesCount(nextCodesState);
+      setCopiedBackupCodes(false);
+      setOneTimeBackupCodes(generatedCodes);
+    }
+
+    onPatchSecurityState?.({
+      twoStepEnabled: true,
+      twoStepMethod: res.method,
+      unusedBackupCodesCount: enabledCount,
+    });
+    setTwoStepSetup(null);
+
+    if (res.changedMethodOnly) {
+      const changedLabel =
+        res.method === 'google'
+          ? t('security.methodGoogle', 'Google account')
+          : res.method === 'totp'
+            ? t('security.methodAuthenticator', 'Authenticator app')
+            : res.method === 'password'
+              ? t('security.methodPassword', 'Account password')
+              : t('security.methodEmail', 'Email (OTP / verification link)');
+      setTwoStepMsg({
+        type: 'ok',
+        text: `${t('security.twoStepMethodUpdated', '2-step method updated to')}: ${changedLabel}`,
+      });
+    } else {
+      const enabledLabel =
+        res.method === 'google'
+          ? t('security.methodGoogle', 'Google account')
+          : res.method === 'email'
+            ? t('security.methodEmail', 'Email (OTP / verification link)')
+            : res.method === 'password'
+              ? t('security.methodPassword', 'Account password')
+              : t('security.methodAuthenticator', 'Authenticator app');
+      setTwoStepMsg({
+        type: 'ok',
+        text: `${t('security.twoStepTurnedOnWith', '2-step verification turned on using')} ${enabledLabel}.`,
+      });
+    }
+
+    try {
+      const fresh = await getTwoStepStatusApi();
+      cache.twoStepStatus = fresh;
+      setTwoStepStatus(fresh);
+      if (generatedCodes.length > 0) {
+        const syncedCodes = {
+          unusedCount: fresh.unusedBackupCodesCount,
+          totalCount: Math.max(fresh.unusedBackupCodesCount, 10),
+          codes: generatedCodes,
+        };
+        cache.backupCodesCount = syncedCodes;
+        setBackupCodesCount(syncedCodes);
+      }
+      onPatchSecurityState?.({
+        twoStepEnabled: fresh.enabled,
+        twoStepMethod: fresh.method,
+        unusedBackupCodesCount: fresh.unusedBackupCodesCount,
+      });
+    } catch {}
+    void onRefreshSecurityState();
+  };
+
+  const openTwoStepMethodChooser = (initialMethod?: TwoStepMethod) => {
+    if (!twoStepStatus) return;
+    setTwoStepMsg(null);
+    onRequestStepUp({
+      purpose: 'two_step_on',
+      title: t('security.stepUpTitle', "Confirm it's you"),
+      subtitle: t('security.confirmToChangeTwoStepMethod', 'Confirm your identity to update your 2-step method'),
+      onSuccess: (stepUpToken, verifiedMethod) => {
+        const chosen: TwoStepMethod =
+          initialMethod ||
+          twoStepStatus.method ||
+          (verifiedMethod === 'email' ? 'email' : 'google');
+        setTwoStepSetup({
+          stepUpToken,
+          selectedMethod: chosen,
+          totpData: null,
+          totpCode: '',
+        });
+        if (chosen === 'totp') {
+          void startTotpPreparation(stepUpToken);
+        }
+      },
+    });
+  };
+
   const handleToggleTwoStep = () => {
     if (!twoStepStatus) return;
     setTwoStepMsg(null);
@@ -742,6 +868,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
               method: null,
               totpAvailable: twoStepStatus.totpAvailable,
               smtpAvailable: twoStepStatus.smtpAvailable,
+              emailAvailable: twoStepStatus.emailAvailable,
+              emailMode: twoStepStatus.emailMode,
+              googleAvailable: twoStepStatus.googleAvailable,
               hasPassword: twoStepStatus.hasPassword,
               unusedBackupCodesCount: 0,
             };
@@ -749,6 +878,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             cache.backupCodesCount = { unusedCount: 0, totalCount: 0, codes: [] };
             setTwoStepStatus(optimistic);
             setBackupCodesCount({ unusedCount: 0, totalCount: 0, codes: [] });
+            setTwoStepSetup(null);
             onPatchSecurityState?.({
               twoStepEnabled: false,
               twoStepMethod: null,
@@ -780,21 +910,27 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
       onRequestStepUp({
         purpose: 'two_step_on',
         title: t('security.stepUpTitle', "Confirm it's you"),
-        subtitle: t('security.confirmToEnableTwoStep', 'Confirm your identity to turn on 2-step verification'),
-        onSuccess: (stepUpToken) => {
-          const defaultMethod: TwoStepMethod = twoStepStatus.smtpAvailable
-            ? 'email'
-            : twoStepStatus.hasPassword
-              ? 'password'
-              : 'totp';
-          setTwoStepSetup({
-            stepUpToken,
-            selectedMethod: defaultMethod,
-            totpData: null,
-            totpCode: '',
-          });
-          if (defaultMethod === 'totp') {
-            void startTotpPreparation(stepUpToken);
+        subtitle: t(
+          'security.confirmToEnableTwoStepDirect',
+          'Confirm with Google or email to turn on 2-step verification immediately'
+        ),
+        onSuccess: async (stepUpToken, verifiedMethod) => {
+          setTwoStepBusy(true);
+          setTwoStepMsg(null);
+          try {
+            const directMethod: TwoStepMethod = verifiedMethod === 'email' ? 'email' : 'google';
+            const res = await enableTwoStepApi({
+              stepUpToken,
+              method: directMethod,
+            });
+            await applyTwoStepEnabledResult(res);
+          } catch (err: any) {
+            setTwoStepMsg({
+              type: 'err',
+              text: err?.message || 'Failed to enable 2-step verification.',
+            });
+          } finally {
+            setTwoStepBusy(false);
           }
         },
       });
@@ -840,60 +976,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setupToken: twoStepSetup.totpData?.setupToken,
         totpCode: twoStepSetup.totpCode,
       });
-      const enabledCount = res.unusedBackupCodesCount ?? (res.backupCodes?.length || 10);
-      const generatedCodes = res.backupCodes || [];
-      const cache = getUserSubViewCache(currentUser.id);
-      const optimisticStatus = {
-        enabled: true,
-        method: res.method,
-        totpAvailable: twoStepStatus?.totpAvailable ?? Boolean(securityState?.totpAvailable),
-        smtpAvailable: twoStepStatus?.smtpAvailable ?? Boolean(securityState?.smtpAvailable),
-        hasPassword: twoStepStatus?.hasPassword ?? Boolean(securityState?.hasPassword),
-        unusedBackupCodesCount: enabledCount,
-      };
-      cache.twoStepStatus = optimisticStatus;
-      cache.backupCodesCount = {
-        unusedCount: enabledCount,
-        totalCount: enabledCount,
-        codes: generatedCodes,
-      };
-      setTwoStepStatus(optimisticStatus);
-      setBackupCodesCount({
-        unusedCount: enabledCount,
-        totalCount: enabledCount,
-        codes: generatedCodes,
-      });
-      onPatchSecurityState?.({
-        twoStepEnabled: true,
-        twoStepMethod: res.method,
-        unusedBackupCodesCount: enabledCount,
-      });
-      setTwoStepSetup(null);
-      setCopiedBackupCodes(false);
-      setOneTimeBackupCodes(generatedCodes);
-      try {
-        const fresh = await getTwoStepStatusApi();
-        cache.twoStepStatus = fresh;
-        cache.backupCodesCount = {
-          unusedCount: fresh.unusedBackupCodesCount,
-          totalCount: Math.max(fresh.unusedBackupCodesCount, 10),
-          codes: generatedCodes,
-        };
-        setTwoStepStatus(fresh);
-        setBackupCodesCount({
-          unusedCount: fresh.unusedBackupCodesCount,
-          totalCount: Math.max(fresh.unusedBackupCodesCount, 10),
-          codes: generatedCodes,
-        });
-        onPatchSecurityState?.({
-          twoStepEnabled: fresh.enabled,
-          twoStepMethod: fresh.method,
-          unusedBackupCodesCount: fresh.unusedBackupCodesCount,
-        });
-      } catch {}
-      void onRefreshSecurityState();
+      await applyTwoStepEnabledResult(res);
     } catch (err: any) {
-      setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to enable 2-step verification.' });
+      setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to save 2-step verification method.' });
     } finally {
       setTwoStepBusy(false);
     }
@@ -1728,12 +1813,16 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
 
   // ==================== VIEW: PART D1 2-STEP VERIFICATION ====================
   if (view === 'security_two_step') {
+    const emailMethodAvailable = twoStepStatus?.emailAvailable ?? true;
+    const googleMethodAvailable = twoStepStatus?.googleAvailable ?? true;
     const methodLabel =
-      twoStepStatus?.method === 'totp'
-        ? t('security.methodAuthenticator', 'Authenticator app')
-        : twoStepStatus?.method === 'password'
-          ? t('security.methodPassword', 'Account password')
-          : t('security.methodEmail', 'Email code');
+      twoStepStatus?.method === 'google'
+        ? t('security.methodGoogle', 'Google account')
+        : twoStepStatus?.method === 'totp'
+          ? t('security.methodAuthenticator', 'Authenticator app')
+          : twoStepStatus?.method === 'password'
+            ? t('security.methodPassword', 'Account password')
+            : t('security.methodEmail', 'Email (OTP / verification link)');
 
     return (
       <div className="space-y-4">
@@ -1793,7 +1882,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                         ? `${t('security.twoStepActiveMethod', 'Active method')}: ${methodLabel}`
                         : t(
                             'security.twoStepOffDesc',
-                            'Add a second step when logging in with your password or Google.'
+                            'Confirm with Google or email to turn on 2-step verification directly.'
                           )}
                     </p>
                   </div>
@@ -1819,6 +1908,34 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                 </button>
               </div>
 
+              {twoStepStatus.enabled && !twoStepSetup && (
+                <div className="pt-3 border-t border-neutral-100 dark:border-neutral-800 flex items-center justify-between gap-3">
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    {twoStepStatus.method === 'google'
+                      ? t(
+                          'security.googleMethodExplain',
+                          'Google logins finish directly; email/password logins ask for Google confirmation.'
+                        )
+                      : twoStepStatus.method === 'email'
+                        ? t(
+                            'security.emailMethodExplain',
+                            'Sends a 6-digit OTP to your email, or an email verification link after the daily limit.'
+                          )
+                        : twoStepStatus.method === 'password'
+                          ? t('security.methodPasswordDesc', 'Requires your account password as a second step when signing in.')
+                          : t('security.methodTotpDesc', 'Uses 6-digit codes from your authenticator app.')}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={twoStepBusy}
+                    onClick={() => openTwoStepMethodChooser()}
+                    className="px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-xs font-bold text-neutral-800 dark:text-neutral-100 shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {t('security.changeMethod', 'Change method')}
+                  </button>
+                </div>
+              )}
+
               {twoStepSetup && (
                 <form
                   onSubmit={handleConfirmEnableTwoStep}
@@ -1829,10 +1946,35 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                   </div>
 
                   <div className="space-y-2.5">
-                    {/* Option 1: Email */}
+                    {/* Option 1: Google */}
                     <button
                       type="button"
-                      disabled={!twoStepStatus.smtpAvailable}
+                      disabled={!googleMethodAvailable}
+                      onClick={() =>
+                        setTwoStepSetup((p) => (p ? { ...p, selectedMethod: 'google', totpData: null } : null))
+                      }
+                      className={cn(
+                        'w-full p-3.5 rounded-2xl border text-start transition-all cursor-pointer disabled:opacity-50',
+                        twoStepSetup.selectedMethod === 'google'
+                          ? 'bg-blue-50/70 dark:bg-blue-950/30 border-blue-500/60'
+                          : 'bg-neutral-50 dark:bg-neutral-800/40 border-neutral-200 dark:border-neutral-800'
+                      )}
+                    >
+                      <div className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                        {t('security.methodGoogle', 'Google account')}
+                      </div>
+                      <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                        {t(
+                          'security.methodGoogleDesc',
+                          'Verify with Google when signing in with password; Google sign-in verifies automatically.'
+                        )}
+                      </div>
+                    </button>
+
+                    {/* Option 2: Email (OTP + automatic verification link after daily limit) */}
+                    <button
+                      type="button"
+                      disabled={!emailMethodAvailable}
                       onClick={() =>
                         setTwoStepSetup((p) => (p ? { ...p, selectedMethod: 'email', totpData: null } : null))
                       }
@@ -1844,16 +1986,24 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                       )}
                     >
                       <div className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                        {t('security.methodEmail', 'Email code')}
+                        {t('security.methodEmail', 'Email (OTP / verification link)')}
                       </div>
                       <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                        {twoStepStatus.smtpAvailable
-                          ? t('security.methodEmailDesc', 'Send a 6-digit code to your registered email when logging in.')
-                          : t('security.methodEmailUnavailable', 'Email codes are temporarily unavailable right now.')}
+                        {emailMethodAvailable
+                          ? twoStepStatus.emailMode === 'verification_link'
+                            ? t(
+                                'security.methodEmailLinkActiveDesc',
+                                'Sends a 6-digit OTP normally, and automatically uses an email confirmation link after the daily limit.'
+                              )
+                            : t(
+                                'security.methodEmailDesc',
+                                'Send a 6-digit code to your registered email (switches to confirmation link after daily limit).'
+                              )
+                          : t('security.methodEmailUnavailable', 'Email verification is temporarily unavailable right now.')}
                       </div>
                     </button>
 
-                    {/* Option 2: Password */}
+                    {/* Option 3: Password */}
                     <button
                       type="button"
                       disabled={!twoStepStatus.hasPassword}
@@ -1877,7 +2027,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                       </div>
                     </button>
 
-                    {/* Option 3: Authenticator app (hidden cleanly when TWO_STEP_ENC_KEY missing) */}
+                    {/* Option 4: Authenticator app (hidden cleanly when TWO_STEP_ENC_KEY missing) */}
                     {twoStepStatus.totpAvailable && (
                       <button
                         type="button"
@@ -1965,7 +2115,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                       className="flex-1 h-11 rounded-2xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                       {twoStepBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      <span>{t('security.turnOnTwoStep', 'Turn on')}</span>
+                      <span>
+                        {twoStepStatus.enabled
+                          ? t('action.saveMethod', 'Save method')
+                          : t('security.turnOnTwoStep', 'Turn on')}
+                      </span>
                     </button>
                   </div>
                 </form>

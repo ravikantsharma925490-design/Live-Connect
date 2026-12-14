@@ -30,7 +30,7 @@ export type SecurityAlertType =
   | 'device_removed'
   | 'logout_all_devices';
 
-export type TwoStepMethod = 'email' | 'password' | 'totp';
+export type TwoStepMethod = 'google' | 'email' | 'password' | 'totp';
 
 const SECURITY_ALERT_EMAIL_TYPES = new Set<string>([
   'new_device_login',
@@ -277,7 +277,12 @@ export function verifyTwoStepChallengeToken(
     };
     if (parsed.typ !== 'two_step' || !parsed.uid || !parsed.method || !parsed.exp) return null;
     if (parsed.exp < Date.now()) return null;
-    if (parsed.method !== 'email' && parsed.method !== 'password' && parsed.method !== 'totp') {
+    if (
+      parsed.method !== 'google' &&
+      parsed.method !== 'email' &&
+      parsed.method !== 'password' &&
+      parsed.method !== 'totp'
+    ) {
       return null;
     }
     return { userId: parsed.uid, method: parsed.method };
@@ -890,7 +895,8 @@ export function restoreUserTwoStepFromFsRecord(
   const enabled = Boolean(fsDoc.enabled);
   const rawMethod = typeof fsDoc.method === 'string' ? fsDoc.method : null;
   const method: TwoStepMethod | null =
-    enabled && (rawMethod === 'email' || rawMethod === 'password' || rawMethod === 'totp')
+    enabled &&
+    (rawMethod === 'google' || rawMethod === 'email' || rawMethod === 'password' || rawMethod === 'totp')
       ? rawMethod
       : enabled
         ? 'email'
@@ -1010,4 +1016,291 @@ export async function restoreTwoStepFromFirestoreIfMissing(
   } catch {
     return false;
   }
+}
+
+// ---------- Shared Email Verification Link Helpers (Step-Up & Login 2-Step) ----------
+
+export function maskEmailAddress(email: string | null | undefined): string | null {
+  const clean = String(email || '').trim();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean || null;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx);
+  if (local.length <= 2) return `${local[0] || '*'}*${domain}`;
+  return `${local.slice(0, 2)}${'*'.repeat(Math.min(6, local.length - 2))}${domain}`;
+}
+
+function escapeHtmlText(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function hashStepUpLinkSecret(challengeId: string, linkSecret: string, readEnv: ReadEnvFn): string {
+  return crypto
+    .createHmac('sha256', getSecurityHmacSecret(readEnv))
+    .update(`stepup_link:${challengeId}:${linkSecret}`)
+    .digest('hex');
+}
+
+export function getCandidatePublicOrigins(req: express.Request, readEnv: ReadEnvFn): string[] {
+  const candidates: string[] = [];
+  const addOrigin = (rawOrigin: string) => {
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        if (!candidates.includes(parsed.origin)) {
+          candidates.push(parsed.origin);
+        }
+      }
+    } catch {}
+  };
+
+  const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+
+  if (forwardedHost) {
+    const cleanHostOnly = forwardedHost.split(':')[0].toLowerCase();
+    const isLoopback = cleanHostOnly === 'localhost' || cleanHostOnly === '127.0.0.1';
+    if (!isLoopback) {
+      addOrigin(`${forwardedProto === 'http' ? 'http' : 'https'}://${forwardedHost}`);
+    }
+  }
+
+  const appUrlRaw = readEnv('APP_URL').trim();
+  if (appUrlRaw) {
+    addOrigin(appUrlRaw);
+  }
+
+  if (forwardedHost) {
+    addOrigin(`${forwardedProto === 'http' ? 'http' : 'https'}://${forwardedHost}`);
+  }
+
+  return candidates;
+}
+
+export function renderEmailLinkLandingHtml(params: {
+  ok: boolean;
+  title: string;
+  message: string;
+  detail?: string;
+}): string {
+  const safeTitle = escapeHtmlText(params.title);
+  const safeMessage = escapeHtmlText(params.message);
+  const safeDetail = params.detail ? escapeHtmlText(params.detail) : '';
+  const iconBg = params.ok ? 'rgba(16, 185, 129, 0.16)' : 'rgba(239, 68, 68, 0.16)';
+  const iconColor = params.ok ? '#34d399' : '#f87171';
+  const iconSymbol = params.ok ? '&#10003;' : '!';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle} - LiveConnect</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #09090b; color: #f4f4f5; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+    .card { width: 100%; max-width: 420px; background: #18181b; border: 1px solid #27272a; border-radius: 24px; padding: 28px 24px; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,0.45); }
+    .badge { width: 64px; height: 64px; border-radius: 20px; margin: 0 auto 16px; display: flex; align-items: center; justify-content: center; font-size: 30px; font-weight: 800; background: ${iconBg}; color: ${iconColor}; }
+    h1 { margin: 0 0 10px; font-size: 20px; font-weight: 800; }
+    p { margin: 0 0 14px; font-size: 14px; line-height: 1.55; color: #a1a1aa; }
+    .sub { font-size: 12px; color: #71717a; margin-bottom: 20px; }
+    .btn { display: inline-block; width: 100%; box-sizing: border-box; padding: 12px 18px; border-radius: 14px; border: 0; background: #2563eb; color: #ffffff; font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${iconSymbol}</div>
+    <h1>${safeTitle}</h1>
+    <p>${safeMessage}</p>
+    ${safeDetail ? `<p class="sub">${safeDetail}</p>` : ''}
+    <button class="btn" onclick="try{window.close();}catch(e){}">Return to LiveConnect</button>
+  </div>
+</body>
+</html>`;
+}
+
+export async function dispatchEmailLinkChallenge(params: {
+  req: express.Request;
+  userId: string;
+  email: string;
+  purpose: string;
+  landingPath: '/api/auth/step-up/link-landing' | '/api/auth/two-step/link-landing';
+  readEnv: ReadEnvFn;
+  firebaseWebApiKey: string;
+  forceNew?: boolean;
+}): Promise<{
+  ok: boolean;
+  status?: number;
+  alreadyActive?: boolean;
+  challengeId?: string;
+  expiresInSeconds?: number;
+  retryAfterSeconds?: number;
+  cooldownSeconds?: number;
+  emailHint?: string | null;
+  reason?: string;
+  message?: string;
+}> {
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+  const cleanPurpose = String(params.purpose || '*').trim() || '*';
+  const emailHint = maskEmailAddress(cleanEmail);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+
+  db.prepare('DELETE FROM step_up_link_challenges WHERE expires_at < ?').run(nowIso);
+
+  const activeRow = db
+    .prepare(
+      `SELECT id, expires_at, created_at
+       FROM step_up_link_challenges
+       WHERE user_id = ? AND purpose = ? AND verified = 0 AND expires_at > ?
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(params.userId, cleanPurpose, nowIso) as
+    | { id: string; expires_at: string; created_at: string }
+    | undefined;
+
+  if (activeRow) {
+    const createdMs = Date.parse(activeRow.created_at);
+    const expiresMs = Date.parse(activeRow.expires_at);
+    const elapsedSec = Number.isFinite(createdMs) ? Math.floor((now - createdMs) / 1000) : 999;
+    if (elapsedSec < 60) {
+      const waitSec = Math.max(1, 60 - elapsedSec);
+      if (params.forceNew) {
+        return {
+          ok: false,
+          status: 429,
+          retryAfterSeconds: waitSec,
+          reason: 'cooldown',
+          message: `Please wait ${waitSec}s before requesting another verification link.`,
+        };
+      }
+      return {
+        ok: true,
+        alreadyActive: true,
+        challengeId: activeRow.id,
+        expiresInSeconds: Number.isFinite(expiresMs)
+          ? Math.max(1, Math.ceil((expiresMs - now) / 1000))
+          : 600,
+        cooldownSeconds: waitSec,
+        emailHint,
+      };
+    }
+  }
+
+  const fbApiKey = String(params.firebaseWebApiKey || '').trim();
+  if (!fbApiKey) {
+    return {
+      ok: false,
+      reason: 'firebase_key_missing',
+      message: 'Email verification link is unavailable right now. Please use Google or a backup code.',
+    };
+  }
+
+  const originCandidates = getCandidatePublicOrigins(params.req, params.readEnv);
+  if (originCandidates.length === 0) {
+    return {
+      ok: false,
+      reason: 'no_public_origin',
+      message: 'Server URL is unavailable for email link verification.',
+    };
+  }
+
+  const challengeId = generateId();
+  const linkSecret = crypto.randomBytes(24).toString('base64url');
+  const secretHash = hashStepUpLinkSecret(challengeId, linkSecret, params.readEnv);
+  const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
+
+  let sentOk = false;
+  let lastFbErr = '';
+  for (const origin of originCandidates) {
+    const continueUrl = `${origin}${params.landingPath}?c=${encodeURIComponent(
+      challengeId
+    )}&s=${encodeURIComponent(linkSecret)}`;
+    try {
+      const fbRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(fbApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            requestType: 'EMAIL_SIGNIN',
+            email: cleanEmail,
+            continueUrl,
+            canHandleCodeInApp: true,
+          }),
+        }
+      );
+      if (fbRes.ok) {
+        sentOk = true;
+        break;
+      }
+      const errBody = (await fbRes.json().catch(() => ({}))) as any;
+      lastFbErr = String(errBody?.error?.message || '');
+      if (/UNAUTHORIZED_DOMAIN|INVALID_CONTINUE_URI/i.test(lastFbErr)) {
+        continue;
+      }
+      break;
+    } catch (err: any) {
+      lastFbErr = String(err?.message || 'network_error');
+    }
+  }
+
+  if (!sentOk) {
+    if (/OPERATION_NOT_ALLOWED/i.test(lastFbErr)) {
+      return {
+        ok: false,
+        reason: 'email_link_disabled',
+        message:
+          'Daily OTP limit reached. Enable Email link (passwordless sign-in) in Firebase Authentication, or use a backup code.',
+      };
+    }
+    if (/UNAUTHORIZED_DOMAIN|INVALID_CONTINUE_URI/i.test(lastFbErr)) {
+      return {
+        ok: false,
+        reason: 'unauthorized_domain',
+        message:
+          'Daily OTP limit reached. Add your app domain to Firebase Authorized Domains for email links, or use a backup code.',
+      };
+    }
+    if (/TOO_MANY_ATTEMPTS/i.test(lastFbErr)) {
+      return {
+        ok: false,
+        status: 429,
+        reason: 'rate_limited',
+        message: 'Too many link requests right now. Please wait a minute.',
+      };
+    }
+    return {
+      ok: false,
+      reason: 'send_failed',
+      message: 'Could not send verification link right now. Please try again or use a backup code.',
+    };
+  }
+
+  db.prepare('DELETE FROM step_up_link_challenges WHERE user_id = ? AND purpose = ?').run(
+    params.userId,
+    cleanPurpose
+  );
+  db.prepare(
+    `INSERT INTO step_up_link_challenges
+     (id, user_id, purpose, email, secret_hash, verified, verified_at, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)`
+  ).run(challengeId, params.userId, cleanPurpose, cleanEmail, secretHash, expiresAt, nowIso);
+
+  return {
+    ok: true,
+    alreadyActive: false,
+    challengeId,
+    expiresInSeconds: 600,
+    cooldownSeconds: 60,
+    emailHint,
+  };
 }

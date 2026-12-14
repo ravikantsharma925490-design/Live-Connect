@@ -589,7 +589,7 @@ service cloud.firestore {
              data.keys().hasOnly(['userId', 'enabled', 'method', 'totpSecretEnc', 'backupCodeHashes', 'updatedAt']) &&
              data.userId == userId && isValidId(data.userId) &&
              data.enabled is bool &&
-             (!('method' in data) || data.method == null || data.method in ['email', 'password', 'totp']) &&
+             (!('method' in data) || data.method == null || data.method in ['google', 'email', 'password', 'totp']) &&
              isOptionalString(data, 'totpSecretEnc', 512) &&
              (!('backupCodeHashes' in data) || (data.backupCodeHashes is list && data.backupCodeHashes.size() <= 10)) &&
              data.updatedAt is timestamp;

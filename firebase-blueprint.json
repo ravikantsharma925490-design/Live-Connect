@@ -782,7 +782,7 @@
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "enabled": { "type": "boolean" },
-        "method": { "type": "string", "enum": ["email", "password", "totp"] },
+        "method": { "type": "string", "enum": ["google", "email", "password", "totp"] },
         "totpSecretEnc": { "type": "string", "maxLength": 512 },
         "backupCodeHashes": { "type": "array", "maxItems": 10 },
         "updatedAt": { "type": "string", "format": "date-time" }

@@ -55,6 +55,7 @@ import {
   hasUserSeenDeviceBefore,
   getUnusedBackupCodesCount,
   restoreTwoStepFromFirestoreIfMissing,
+  dispatchEmailLinkChallenge,
   TwoStepMethod,
 } from './server/securityService';
 import { createSecurityRouter } from './server/securityRoutes';
@@ -754,6 +755,7 @@ async function verifyFirebaseJwtClaimsLocally(token: string, expectedProjectId: 
       picture?: string;
       exp?: number;
       iat?: number;
+      firebase?: { sign_in_provider?: string };
     };
     const nowSec = Math.floor(Date.now() / 1000);
     if (header.alg !== 'RS256' || !header.kid) return null;
@@ -780,6 +782,10 @@ async function verifyFirebaseJwtClaimsLocally(token: string, expectedProjectId: 
       iat: typeof payload.iat === 'number' ? payload.iat : undefined,
       name: typeof payload.name === 'string' ? payload.name : undefined,
       picture: typeof payload.picture === 'string' ? payload.picture : undefined,
+      signInProvider:
+        typeof payload.firebase?.sign_in_provider === 'string'
+          ? payload.firebase.sign_in_provider
+          : undefined,
     };
   } catch {
     return null;
@@ -827,13 +833,19 @@ async function verifyFirebaseClaims(token: string): Promise<FirebaseJwtClaims | 
         if (u?.localId) {
           let authTime: number | undefined;
           let iat: number | undefined;
+          let signInProvider: string | undefined;
           try {
             const payload = JSON.parse(decodeBase64Url(token.split('.')[1]).toString('utf8')) as {
               auth_time?: number;
               iat?: number;
+              firebase?: { sign_in_provider?: string };
             };
             authTime = typeof payload.auth_time === 'number' ? payload.auth_time : undefined;
             iat = typeof payload.iat === 'number' ? payload.iat : undefined;
+            signInProvider =
+              typeof payload.firebase?.sign_in_provider === 'string'
+                ? payload.firebase.sign_in_provider
+                : undefined;
           } catch {}
           const claims: FirebaseJwtClaims = {
             uid: u.localId,
@@ -843,6 +855,7 @@ async function verifyFirebaseClaims(token: string): Promise<FirebaseJwtClaims | 
             iat,
             name: u.displayName,
             picture: u.photoUrl,
+            signInProvider,
           };
           verifiedFirebaseTokenCache.set(token, { claims, expiresAt: Date.now() + 60_000 });
           return claims;
@@ -3081,18 +3094,65 @@ async function issueLoginSessionPayload(
       );
       let otpSent = false;
       let otpUnavailableReason: string | null = null;
+      let emailMode: 'otp' | 'verification_link' | undefined;
+      let linkSent = false;
+      let linkAlreadyActive = false;
+      let linkChallengeId: string | null = null;
+      let cooldownSeconds: number | undefined;
+
       if (method === 'email' && userRow.email) {
-        const otpRes = await sendOtpCodeForPurpose(
-          userRow.email,
-          'two_step',
-          '2-Step Verification Code',
-          'Enter this 6-digit verification code to complete signing in to LiveConnect.'
-        );
-        otpSent = otpRes.ok;
-        if (!otpRes.ok) {
-          otpUnavailableReason = 'Email codes are unavailable right now. Use a backup code to sign in.';
+        let shouldFallbackToLink = !isSmtpConfigured() || isDailySmtpOtpExhausted();
+
+        if (!shouldFallbackToLink) {
+          const otpRes = await sendOtpCodeForPurpose(
+            userRow.email,
+            'two_step',
+            '2-Step Verification Code',
+            'Enter this 6-digit verification code to complete signing in to LiveConnect.'
+          );
+          if (otpRes.ok) {
+            otpSent = true;
+            emailMode = 'otp';
+          } else if (
+            otpRes.unavailableReason === 'quota_exceeded' ||
+            otpRes.unavailableReason === 'smtp_unconfigured'
+          ) {
+            shouldFallbackToLink = true;
+          } else if (otpRes.unavailableReason === 'cooldown') {
+            emailMode = 'otp';
+            otpUnavailableReason = `Please wait ${otpRes.retryAfterSeconds || 60}s before requesting another code, or use a backup code.`;
+          } else {
+            emailMode = 'otp';
+            otpUnavailableReason = 'Email codes are unavailable right now. Use a backup code to sign in.';
+          }
+        }
+
+        if (shouldFallbackToLink) {
+          emailMode = 'verification_link';
+          const linkRes = await dispatchEmailLinkChallenge({
+            req,
+            userId: userRow.id,
+            email: userRow.email,
+            purpose: 'login_two_step',
+            landingPath: '/api/auth/two-step/link-landing',
+            readEnv: readEnvSetting,
+            firebaseWebApiKey: getFirebaseWebApiKey() || '',
+          });
+          if (linkRes.ok && linkRes.challengeId) {
+            linkSent = true;
+            linkAlreadyActive = Boolean(linkRes.alreadyActive);
+            linkChallengeId = linkRes.challengeId;
+            cooldownSeconds = linkRes.cooldownSeconds || 60;
+            otpUnavailableReason = null;
+          } else {
+            linkSent = false;
+            linkChallengeId = null;
+            otpUnavailableReason =
+              linkRes.message || 'Email verification is unavailable right now. Use a backup code to sign in.';
+          }
         }
       }
+
       return {
         status: 200,
         body: {
@@ -3103,6 +3163,11 @@ async function issueLoginSessionPayload(
           emailHint: maskChallengeEmailHint(userRow.email),
           unusedBackupCodesCount: getUnusedBackupCodesCount(userRow.id),
           otpSent,
+          emailMode,
+          linkSent,
+          linkAlreadyActive,
+          linkChallengeId,
+          cooldownSeconds,
           otpUnavailableReason,
         },
       };
@@ -3537,8 +3602,15 @@ app.post('/api/auth/google', async (req, res) => {
       userRow = findUserById(userRow.id)!;
     }
 
+    const secRow = db
+      .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userRow.id) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
+    const googleSatisfiesTwoStep = Boolean(
+      secRow?.two_step_enabled && secRow.two_step_method === 'google'
+    );
+
     const issued = await issueLoginSessionPayload(req, userRow, {
-      skipTwoStep: isNewGoogleUser,
+      skipTwoStep: isNewGoogleUser || googleSatisfiesTwoStep,
       isNewSignup: isNewGoogleUser,
     });
     return res.status(issued.status).json(issued.body);

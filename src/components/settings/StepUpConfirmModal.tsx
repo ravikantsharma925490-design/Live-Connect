@@ -20,7 +20,7 @@ interface StepUpConfirmModalProps {
   title?: string;
   subtitle?: string;
   onClose: () => void;
-  onVerified: (stepUpToken: string) => void;
+  onVerified: (stepUpToken: string, method: 'google' | 'email') => void;
 }
 
 export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
@@ -118,7 +118,7 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
       try {
         const res = await stepUpCheckLinkStatusApi(linkChallengeId, purpose);
         if (res.verified && res.stepUpToken) {
-          onVerified(res.stepUpToken);
+          onVerified(res.stepUpToken, 'email');
           return true;
         }
         if (res.expired) {
@@ -188,7 +188,7 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
       const idToken = await res.user.getIdToken(true);
 
       const verified = await stepUpGoogleApi(idToken, purpose);
-      onVerified(verified.stepUpToken);
+      onVerified(verified.stepUpToken, 'google');
     } catch (err: any) {
       const code = err?.code || '';
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
@@ -306,7 +306,7 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
     setOtpVerifying(true);
     try {
       const res = await stepUpVerifyOtpApi(clean, purpose);
-      onVerified(res.stepUpToken);
+      onVerified(res.stepUpToken, 'email');
     } catch (err: any) {
       setErrorMsg(err?.message || t('security.otpInvalid', 'Invalid verification code.'));
     } finally {

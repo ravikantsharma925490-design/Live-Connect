@@ -114,6 +114,9 @@ function LiveConnectApp() {
     refreshProfile,
     twoStepChallenge,
     completeTwoStepLogin,
+    completeTwoStepGoogleLogin,
+    checkTwoStepLinkLogin,
+    resendTwoStepLink,
     resendTwoStepOtp,
     clearTwoStepChallenge,
     loginWithPasskey,
@@ -727,6 +730,9 @@ function LiveConnectApp() {
           onPasskeySignIn={loginWithPasskey}
           twoStepChallenge={twoStepChallenge}
           onVerifyTwoStep={completeTwoStepLogin}
+          onVerifyTwoStepGoogle={completeTwoStepGoogleLogin}
+          onCheckTwoStepLink={checkTwoStepLinkLogin}
+          onResendTwoStepLink={resendTwoStepLink}
           onResendTwoStepOtp={resendTwoStepOtp}
           onCancelTwoStep={clearTwoStepChallenge}
           savedLoginHint={savedLoginHint}

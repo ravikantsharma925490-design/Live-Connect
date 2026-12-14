@@ -653,7 +653,7 @@ export interface SocialMediaHandleItem {
   enabled: boolean;
 }
 
-export type TwoStepMethod = 'email' | 'password' | 'totp';
+export type TwoStepMethod = 'google' | 'email' | 'password' | 'totp';
 
 export interface AccountSecurityState {
   email: string;
@@ -667,6 +667,9 @@ export interface AccountSecurityState {
   unreadAlertsCount: number;
   unusedBackupCodesCount: number;
   smtpAvailable: boolean;
+  emailAvailable?: boolean;
+  emailMode?: 'otp' | 'verification_link';
+  googleAvailable?: boolean;
   isSuperAdmin: boolean;
 }
 
@@ -717,6 +720,11 @@ export interface TwoStepChallengePayload {
   emailHint?: string | null;
   unusedBackupCodesCount?: number;
   otpSent?: boolean;
+  emailMode?: 'otp' | 'verification_link';
+  linkSent?: boolean;
+  linkAlreadyActive?: boolean;
+  linkChallengeId?: string | null;
+  cooldownSeconds?: number;
   otpUnavailableReason?: string | null;
 }
 

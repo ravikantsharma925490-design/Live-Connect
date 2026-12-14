@@ -46,6 +46,7 @@ export interface FirebaseJwtClaims {
   iat?: number;
   name?: string;
   picture?: string;
+  signInProvider?: string;
 }
 
 export interface AdminRouterDeps {

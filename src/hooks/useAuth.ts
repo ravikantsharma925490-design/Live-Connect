@@ -66,11 +66,14 @@ import {
   saveLoginHint,
 } from '@/src/lib/saveLoginInfo';
 import {
+  checkTwoStepLinkStatusApi,
   finishPasskeyLoginApi,
   issueFirebaseSessionApi,
+  resendTwoStepLinkApi,
   resendTwoStepOtpApi,
   startPasskeyLoginApi,
   verifyTwoStepChallengeApi,
+  verifyTwoStepGoogleApi,
 } from '@/src/lib/securityApi';
 import { clearAccountSecurityCache } from '@/src/components/settings/AccountSecuritySubViews';
 
@@ -785,6 +788,11 @@ export function useAuth() {
               unusedBackupCodesCount: fbSessRes.unusedBackupCodesCount,
               otpSent: fbSessRes.otpSent,
               otpUnavailableReason: fbSessRes.otpUnavailableReason ?? null,
+              emailMode: fbSessRes.emailMode ?? undefined,
+              linkSent: fbSessRes.linkSent,
+              linkAlreadyActive: fbSessRes.linkAlreadyActive,
+              linkChallengeId: fbSessRes.linkChallengeId ?? null,
+              cooldownSeconds: fbSessRes.cooldownSeconds,
             });
             return { two_step_required: true };
           }
@@ -1435,6 +1443,11 @@ export function useAuth() {
         unusedBackupCodesCount: data.unusedBackupCodesCount,
         otpSent: data.otpSent,
         otpUnavailableReason: data.otpUnavailableReason ?? null,
+        emailMode: data.emailMode ?? undefined,
+        linkSent: data.linkSent,
+        linkAlreadyActive: data.linkAlreadyActive,
+        linkChallengeId: data.linkChallengeId ?? null,
+        cooldownSeconds: data.cooldownSeconds,
       });
       return { success: false, two_step_required: true };
     }
@@ -2042,6 +2055,11 @@ export function useAuth() {
             unusedBackupCodesCount: data.unusedBackupCodesCount,
             otpSent: data.otpSent,
             otpUnavailableReason: data.otpUnavailableReason ?? null,
+            emailMode: data.emailMode ?? undefined,
+            linkSent: data.linkSent,
+            linkAlreadyActive: data.linkAlreadyActive,
+            linkChallengeId: data.linkChallengeId ?? null,
+            cooldownSeconds: data.cooldownSeconds,
           });
           return { success: false, two_step_required: true };
         }
@@ -2078,6 +2096,11 @@ export function useAuth() {
           unusedBackupCodesCount: data.unusedBackupCodesCount,
           otpSent: data.otpSent,
           otpUnavailableReason: data.otpUnavailableReason ?? null,
+          emailMode: data.emailMode ?? undefined,
+          linkSent: data.linkSent,
+          linkAlreadyActive: data.linkAlreadyActive,
+          linkChallengeId: data.linkChallengeId ?? null,
+          cooldownSeconds: data.cooldownSeconds,
         });
         return { success: false, two_step_required: true };
       }
@@ -2139,11 +2162,91 @@ export function useAuth() {
     [applyServerAuthPayload, enterSuspensionState, loadSelfMetaAndSyncLocation, twoStepChallenge]
   );
 
+  const completeTwoStepGoogleLogin = useCallback(
+    async (idToken: string) => {
+      if (!twoStepChallenge) {
+        throw new Error('2-step verification session expired. Please log in again.');
+      }
+      const data = await verifyTwoStepGoogleApi(twoStepChallenge.challengeToken, idToken);
+      if (data?.banned) {
+        setTwoStepChallenge(null);
+        enterSuspensionState(data);
+        return { success: false, banned: true };
+      }
+      setTwoStepChallenge(null);
+      applyServerAuthPayload(data);
+      if (data?.profile && data?.user?.id && data?.session?.access_token) {
+        await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
+      }
+      return { success: true };
+    },
+    [applyServerAuthPayload, enterSuspensionState, loadSelfMetaAndSyncLocation, twoStepChallenge]
+  );
+
+  const checkTwoStepLinkLogin = useCallback(
+    async (challengeId: string): Promise<{ verified: boolean; expired?: boolean; banned?: boolean }> => {
+      if (!twoStepChallenge) {
+        return { verified: false, expired: true };
+      }
+      const data = await checkTwoStepLinkStatusApi(twoStepChallenge.challengeToken, challengeId);
+      if (data?.banned) {
+        setTwoStepChallenge(null);
+        enterSuspensionState(data);
+        return { verified: false, banned: true };
+      }
+      if (data?.verified && data?.session) {
+        setTwoStepChallenge(null);
+        applyServerAuthPayload(data);
+        if (data?.profile && data?.user?.id && data?.session?.access_token) {
+          await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
+        }
+        return { verified: true };
+      }
+      return { verified: false, expired: Boolean(data?.expired) };
+    },
+    [applyServerAuthPayload, enterSuspensionState, loadSelfMetaAndSyncLocation, twoStepChallenge]
+  );
+
+  const resendTwoStepLink = useCallback(async () => {
+    if (!twoStepChallenge) {
+      throw new Error('2-step verification session expired. Please log in again.');
+    }
+    const data = await resendTwoStepLinkApi(twoStepChallenge.challengeToken);
+    setTwoStepChallenge((prev) =>
+      prev
+        ? {
+            ...prev,
+            emailMode: 'verification_link',
+            linkSent: true,
+            linkChallengeId: data.linkChallengeId ?? prev.linkChallengeId ?? null,
+            cooldownSeconds: data.cooldownSeconds ?? 60,
+            otpSent: false,
+          }
+        : prev
+    );
+    return data;
+  }, [twoStepChallenge]);
+
   const resendTwoStepOtp = useCallback(async () => {
     if (!twoStepChallenge) {
       throw new Error('2-step verification session expired. Please log in again.');
     }
-    return await resendTwoStepOtpApi(twoStepChallenge.challengeToken);
+    const res = await resendTwoStepOtpApi(twoStepChallenge.challengeToken);
+    if (res?.mode === 'verification_link' && res.linkChallengeId) {
+      setTwoStepChallenge((prev) =>
+        prev
+          ? {
+              ...prev,
+              emailMode: 'verification_link',
+              linkSent: true,
+              linkChallengeId: res.linkChallengeId ?? null,
+              cooldownSeconds: res.cooldownSeconds ?? 60,
+              otpSent: false,
+            }
+          : prev
+      );
+    }
+    return res;
   }, [twoStepChallenge]);
 
   const clearTwoStepChallenge = useCallback(() => {
@@ -2296,6 +2399,9 @@ export function useAuth() {
     refreshProfile,
     twoStepChallenge,
     completeTwoStepLogin,
+    completeTwoStepGoogleLogin,
+    checkTwoStepLinkLogin,
+    resendTwoStepLink,
     resendTwoStepOtp,
     clearTwoStepChallenge,
     loginWithPasskey,

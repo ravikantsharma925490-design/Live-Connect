@@ -158,7 +158,7 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
     purpose: string;
     title?: string;
     subtitle?: string;
-    onSuccess: (token: string) => Promise<void> | void;
+    onSuccess: (token: string, verifiedMethod?: 'google' | 'email') => Promise<void> | void;
   } | null>(null);
 
   // Delete account state
@@ -222,7 +222,7 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
       purpose: string;
       title?: string;
       subtitle?: string;
-      onSuccess: (token: string) => Promise<void> | void;
+      onSuccess: (token: string, verifiedMethod?: 'google' | 'email') => Promise<void> | void;
     }) => {
       setStepUpModal(req);
     },
@@ -1567,11 +1567,11 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
         title={stepUpModal?.title}
         subtitle={stepUpModal?.subtitle}
         onClose={() => setStepUpModal(null)}
-        onVerified={(stepUpToken) => {
+        onVerified={(stepUpToken, verifiedMethod) => {
           const handler = stepUpModal?.onSuccess;
           setStepUpModal(null);
           if (handler) {
-            void handler(stepUpToken);
+            void handler(stepUpToken, verifiedMethod);
           }
         }}
       />

@@ -1,5 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+} from 'firebase/auth';
+import {
   AlertCircle,
   AtSign,
   Camera,
@@ -13,7 +18,9 @@ import {
   Loader2,
   Lock,
   Mail,
+  MailCheck,
   Phone,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Upload,
@@ -24,6 +31,7 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { getIsolatedStepUpAuth } from '@/src/lib/firebase/client';
 import { TermsAgreementModal } from '@/src/components/legal/TermsAgreementModal';
 import { LegalModal } from '@/src/components/legal/LegalModal';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
@@ -112,6 +120,15 @@ interface AuthPageProps {
   onPasskeySignIn?: () => Promise<any>;
   twoStepChallenge?: TwoStepChallengePayload | null;
   onVerifyTwoStep?: (code: string, isBackupCode: boolean) => Promise<any>;
+  onVerifyTwoStepGoogle?: (idToken: string) => Promise<any>;
+  onCheckTwoStepLink?: (
+    challengeId: string
+  ) => Promise<{ verified: boolean; expired?: boolean; banned?: boolean }>;
+  onResendTwoStepLink?: () => Promise<{
+    success: boolean;
+    linkChallengeId?: string;
+    cooldownSeconds?: number;
+  }>;
   onResendTwoStepOtp?: () => Promise<any>;
   onCancelTwoStep?: () => void;
   savedLoginHint?: SavedLoginHint | null;
@@ -131,6 +148,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   onPasskeySignIn,
   twoStepChallenge,
   onVerifyTwoStep,
+  onVerifyTwoStepGoogle,
+  onCheckTwoStepLink,
+  onResendTwoStepLink,
   onResendTwoStepOtp,
   onCancelTwoStep,
   savedLoginHint,
@@ -177,6 +197,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [twoStepShowPass, setTwoStepShowPass] = useState<boolean>(false);
   const [twoStepLoading, setTwoStepLoading] = useState<boolean>(false);
   const [twoStepResending, setTwoStepResending] = useState<boolean>(false);
+  const [twoStepLinkChallengeId, setTwoStepLinkChallengeId] = useState<string | null>(null);
+  const [twoStepLinkChecking, setTwoStepLinkChecking] = useState<boolean>(false);
+  const [twoStepLinkCooldown, setTwoStepLinkCooldown] = useState<number>(0);
 
   // Forgot password state
   const [resetIdentifier, setResetIdentifier] = useState('');
@@ -230,10 +253,81 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       setTwoStepCode('');
       setTwoStepUseBackup(false);
       setTwoStepShowPass(false);
+      setTwoStepLinkChallengeId(twoStepChallenge.linkChallengeId || null);
+      setTwoStepLinkCooldown(
+        twoStepChallenge.emailMode === 'verification_link' && twoStepChallenge.linkSent
+          ? Math.max(0, Number(twoStepChallenge.cooldownSeconds || 0))
+          : 0
+      );
       setLocalError(null);
       setStatusNotice(null);
+    } else {
+      setTwoStepLinkChallengeId(null);
+      setTwoStepLinkCooldown(0);
     }
   }, [twoStepChallenge]);
+
+  useEffect(() => {
+    if (twoStepLinkCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setTwoStepLinkCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [twoStepLinkCooldown]);
+
+  useEffect(() => {
+    if (
+      !twoStepChallenge ||
+      twoStepUseBackup ||
+      twoStepChallenge.method !== 'email' ||
+      twoStepChallenge.emailMode !== 'verification_link' ||
+      !twoStepLinkChallengeId ||
+      !onCheckTwoStepLink
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await onCheckTwoStepLink(twoStepLinkChallengeId);
+        if (cancelled) return;
+        if (res?.expired) {
+          setLocalError(
+            t(
+              'security.verificationLinkExpired',
+              'This verification link expired. Please send a new confirmation link.'
+            )
+          );
+          setTwoStepLinkChallengeId(null);
+        }
+      } catch {
+        // Ignore transient network failures while polling
+      }
+    };
+
+    const interval = setInterval(poll, 2500);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void poll();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [
+    onCheckTwoStepLink,
+    t,
+    twoStepChallenge,
+    twoStepLinkChallengeId,
+    twoStepUseBackup,
+  ]);
 
   // Live username availability check during Sign Up
   useEffect(() => {
@@ -344,6 +438,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       if (onGoogleSignIn) {
         const res = await onGoogleSignIn();
         if (res && res.success === false) {
+          if (res.two_step_required) {
+            return;
+          }
           if (res.popupBlocked) {
             setPopupBlocked(true);
           }
@@ -420,6 +517,88 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       setLocalError(err?.message || t('security.twoStepFailed', 'Verification failed.'));
     } finally {
       setTwoStepLoading(false);
+    }
+  };
+
+  const handleTwoStepGoogleVerify = async () => {
+    if (!onVerifyTwoStepGoogle) return;
+    clearError();
+    setLocalError(null);
+    setStatusNotice(null);
+    setTwoStepLoading(true);
+    const isolatedAuth = getIsolatedStepUpAuth();
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const cred = await signInWithPopup(isolatedAuth, provider);
+      const idToken = await cred.user.getIdToken(true);
+      await firebaseSignOut(isolatedAuth).catch(() => {});
+      await onVerifyTwoStepGoogle(idToken);
+    } catch (err: any) {
+      await firebaseSignOut(isolatedAuth).catch(() => {});
+      if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
+        setLocalError(t('security.googlePopupClosed', 'Google confirmation pop-up was closed.'));
+      } else {
+        setLocalError(err?.message || t('security.googleVerifyFailed', 'Could not verify with Google.'));
+      }
+    } finally {
+      setTwoStepLoading(false);
+    }
+  };
+
+  const handleManualTwoStepLinkCheck = async () => {
+    if (!onCheckTwoStepLink || !twoStepLinkChallengeId) return;
+    clearError();
+    setLocalError(null);
+    setStatusNotice(null);
+    setTwoStepLinkChecking(true);
+    try {
+      const res = await onCheckTwoStepLink(twoStepLinkChallengeId);
+      if (res?.expired) {
+        setLocalError(
+          t(
+            'security.verificationLinkExpired',
+            'This verification link expired. Please send a new confirmation link.'
+          )
+        );
+        setTwoStepLinkChallengeId(null);
+      } else if (!res?.verified && !res?.banned) {
+        setStatusNotice(
+          t(
+            'security.linkNotClickedYet',
+            'Not verified yet. Please click the confirmation link in your email inbox first.'
+          )
+        );
+      }
+    } catch (err: any) {
+      setLocalError(err?.message || t('security.linkCheckFailed', 'Could not check verification status.'));
+    } finally {
+      setTwoStepLinkChecking(false);
+    }
+  };
+
+  const handleResendTwoStepLinkClick = async () => {
+    if (!onResendTwoStepLink) return;
+    clearError();
+    setLocalError(null);
+    setStatusNotice(null);
+    setTwoStepResending(true);
+    try {
+      const res = await onResendTwoStepLink();
+      if (res.linkChallengeId) {
+        setTwoStepLinkChallengeId(res.linkChallengeId);
+      }
+      setTwoStepLinkCooldown(Math.max(0, Number(res.cooldownSeconds || 60)));
+      setStatusNotice(
+        t('security.verificationLinkSent', 'A confirmation link was sent to your email address.')
+      );
+    } catch (err: any) {
+      if (err?.retryAfterSeconds) {
+        setTwoStepLinkCooldown(Math.max(1, Number(err.retryAfterSeconds)));
+      }
+      setLocalError(err?.message || t('security.linkSendFailed', 'Could not send confirmation link.'));
+    } finally {
+      setTwoStepResending(false);
     }
   };
 
@@ -837,7 +1016,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
           {/* ==================== 2-STEP VERIFICATION CHALLENGE ==================== */}
           {twoStepChallenge && (
-            <form onSubmit={handleTwoStepSubmit} className="space-y-4">
+            <div className="space-y-4">
               <div className="p-3.5 rounded-2xl bg-sky-500/10 border border-sky-500/25 space-y-1">
                 <div className="flex items-center gap-2 text-xs font-bold text-sky-300">
                   <ShieldCheck className="w-4 h-4 shrink-0" />
@@ -845,69 +1024,179 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                 </div>
                 <p className="text-xs text-neutral-300 leading-relaxed">
                   {twoStepUseBackup
-                    ? t('security.enterBackupCodeDesc', 'Enter one of your single-use 8-character backup codes (example: ABCD-EFGH).')
-                    : twoStepChallenge.method === 'email'
-                      ? `${t('security.enterEmailCodeSentTo', 'Enter the 6-digit code sent to')} ${twoStepChallenge.emailHint || t('security.yourEmail', 'your email')}.`
-                      : twoStepChallenge.method === 'password'
-                        ? t('security.enterAccountPasswordSecondStep', 'Confirm your account password to finish signing in.')
-                        : t('security.enterTotpCodeDesc', 'Enter the 6-digit code from your authenticator app.')}
+                    ? t(
+                        'security.enterBackupCodeDesc',
+                        'Enter one of your single-use 8-character backup codes (example: ABCD-EFGH).'
+                      )
+                    : twoStepChallenge.method === 'google'
+                      ? `${t('security.confirmWithGoogleSecondStep', 'Confirm your identity with Google')} ${
+                          twoStepChallenge.emailHint ? `(${twoStepChallenge.emailHint})` : ''
+                        } ${t('security.toFinishSigningIn', 'to finish signing in.')}`
+                      : twoStepChallenge.method === 'email' &&
+                          twoStepChallenge.emailMode === 'verification_link'
+                        ? `${t(
+                            'security.emailOtpLimitSwitchedToLink',
+                            'Today’s 6-digit email code limit was reached. Open the confirmation link sent to'
+                          )} ${twoStepChallenge.emailHint || t('security.yourEmail', 'your email')} ${t(
+                            'security.toFinishSigningIn',
+                            'to finish signing in.'
+                          )}`
+                        : twoStepChallenge.method === 'email'
+                          ? `${t('security.enterEmailCodeSentTo', 'Enter the 6-digit code sent to')} ${
+                              twoStepChallenge.emailHint || t('security.yourEmail', 'your email')
+                            }.`
+                          : twoStepChallenge.method === 'password'
+                            ? t(
+                                'security.enterAccountPasswordSecondStep',
+                                'Confirm your account password to finish signing in.'
+                              )
+                            : t('security.enterTotpCodeDesc', 'Enter the 6-digit code from your authenticator app.')}
                 </p>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
-                  {twoStepUseBackup
-                    ? t('security.backupCodeLabel', 'Backup code')
-                    : twoStepChallenge.method === 'password'
-                      ? t('security.passwordLabel', 'Password')
-                      : t('security.verificationCodeLabel', '6-digit code')}
-                </label>
+              {!twoStepUseBackup && twoStepChallenge.method === 'google' ? (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    disabled={twoStepLoading}
+                    onClick={handleTwoStepGoogleVerify}
+                    className="w-full h-12 rounded-xl bg-white hover:bg-neutral-100 disabled:opacity-50 text-neutral-900 font-bold text-sm shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2.5"
+                  >
+                    {twoStepLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-neutral-800" />
+                    ) : (
+                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                        <path
+                          fill="#4285F4"
+                          d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                        />
+                      </svg>
+                    )}
+                    <span>{t('auth.continueWithGoogle', 'Continue with Google')}</span>
+                  </button>
+                </div>
+              ) : !twoStepUseBackup &&
+                twoStepChallenge.method === 'email' &&
+                twoStepChallenge.emailMode === 'verification_link' ? (
+                <div className="space-y-3">
+                  <div className="p-3.5 rounded-xl bg-neutral-950 border border-neutral-800 flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                      <MailCheck className="w-4 h-4 text-emerald-400" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white">
+                        {twoStepLinkChallengeId
+                          ? t('security.waitingForLinkConfirmation', 'Waiting for email link confirmation…')
+                          : t('security.sendNewConfirmationLink', 'Send a new confirmation link')}
+                      </div>
+                      <div className="text-[11px] text-neutral-400 truncate">
+                        {twoStepChallenge.emailHint || t('security.yourEmail', 'Your registered email')}
+                      </div>
+                    </div>
+                  </div>
 
-                {!twoStepUseBackup && twoStepChallenge.method === 'password' ? (
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-neutral-500 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type={twoStepShowPass ? 'text' : 'password'}
-                      required
-                      value={twoStepCode}
-                      onChange={(e) => setTwoStepCode(e.target.value)}
-                      placeholder={t('security.enterPassword', 'Enter your password')}
-                      className={`${inputBaseClass} ps-10 pe-12`}
-                    />
+                  {twoStepLinkChallengeId && (
                     <button
                       type="button"
-                      onClick={() => setTwoStepShowPass((p) => !p)}
-                      className="absolute end-0 top-0 h-11 w-11 flex items-center justify-center text-neutral-400 hover:text-white cursor-pointer"
+                      disabled={twoStepLinkChecking}
+                      onClick={handleManualTwoStepLinkCheck}
+                      className="w-full h-12 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-sky-600/20 transition-all cursor-pointer flex items-center justify-center gap-2"
                     >
-                      {twoStepShowPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {twoStepLinkChecking && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>{t('security.iveVerifiedLinkLogIn', "I've Verified the Link — Log In")}</span>
                     </button>
-                  </div>
-                ) : (
-                  <input
-                    type="text"
-                    inputMode={twoStepUseBackup ? 'text' : 'numeric'}
-                    autoComplete="one-time-code"
-                    required
-                    value={twoStepCode}
-                    onChange={(e) =>
-                      setTwoStepCode(
-                        twoStepUseBackup ? e.target.value.toUpperCase() : e.target.value.replace(/\s+/g, '')
-                      )
-                    }
-                    placeholder={twoStepUseBackup ? 'ABCD-EFGH' : '123456'}
-                    className={`${inputBaseClass} px-4 text-center font-mono text-base tracking-[0.2em] font-bold`}
-                  />
-                )}
-              </div>
+                  )}
 
-              <button
-                type="submit"
-                disabled={twoStepLoading}
-                className="w-full h-12 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-sky-600/20 transition-all cursor-pointer flex items-center justify-center gap-2"
-              >
-                {twoStepLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>{t('action.verifyAndSignIn', 'Verify & Log In')}</span>
-              </button>
+                  {onResendTwoStepLink && (
+                    <button
+                      type="button"
+                      disabled={twoStepResending || twoStepLinkCooldown > 0}
+                      onClick={handleResendTwoStepLinkClick}
+                      className="w-full h-11 rounded-xl bg-neutral-800 hover:bg-neutral-700 disabled:opacity-50 text-white font-semibold text-xs border border-neutral-700 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      {twoStepResending ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {twoStepLinkCooldown > 0
+                          ? `${t('security.resendLinkIn', 'Resend link in')} ${twoStepLinkCooldown}s`
+                          : t('security.resendConfirmationLink', 'Resend confirmation link')}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={handleTwoStepSubmit} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+                      {twoStepUseBackup
+                        ? t('security.backupCodeLabel', 'Backup code')
+                        : twoStepChallenge.method === 'password'
+                          ? t('security.passwordLabel', 'Password')
+                          : t('security.verificationCodeLabel', '6-digit code')}
+                    </label>
+
+                    {!twoStepUseBackup && twoStepChallenge.method === 'password' ? (
+                      <div className="relative">
+                        <Lock className="w-4 h-4 text-neutral-500 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type={twoStepShowPass ? 'text' : 'password'}
+                          required
+                          value={twoStepCode}
+                          onChange={(e) => setTwoStepCode(e.target.value)}
+                          placeholder={t('security.enterPassword', 'Enter your password')}
+                          className={`${inputBaseClass} ps-10 pe-12`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setTwoStepShowPass((p) => !p)}
+                          className="absolute end-0 top-0 h-11 w-11 flex items-center justify-center text-neutral-400 hover:text-white cursor-pointer"
+                        >
+                          {twoStepShowPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    ) : (
+                      <input
+                        type="text"
+                        inputMode={twoStepUseBackup ? 'text' : 'numeric'}
+                        autoComplete="one-time-code"
+                        required
+                        value={twoStepCode}
+                        onChange={(e) =>
+                          setTwoStepCode(
+                            twoStepUseBackup ? e.target.value.toUpperCase() : e.target.value.replace(/\s+/g, '')
+                          )
+                        }
+                        placeholder={twoStepUseBackup ? 'ABCD-EFGH' : '123456'}
+                        className={`${inputBaseClass} px-4 text-center font-mono text-base tracking-[0.2em] font-bold`}
+                      />
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={twoStepLoading}
+                    className="w-full h-12 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-sky-600/20 transition-all cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    {twoStepLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{t('action.verifyAndSignIn', 'Verify & Log In')}</span>
+                  </button>
+                </form>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
                 <button
@@ -916,6 +1205,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     setTwoStepUseBackup((p) => !p);
                     setTwoStepCode('');
                     setLocalError(null);
+                    setStatusNotice(null);
                   }}
                   className="font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
                 >
@@ -924,28 +1214,44 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     : t('security.useBackupCode', 'Use a backup code')}
                 </button>
 
-                {!twoStepUseBackup && twoStepChallenge.method === 'email' && onResendTwoStepOtp && (
-                  <button
-                    type="button"
-                    disabled={twoStepResending}
-                    onClick={async () => {
-                      setLocalError(null);
-                      setStatusNotice(null);
-                      setTwoStepResending(true);
-                      try {
-                        await onResendTwoStepOtp();
-                        setStatusNotice(t('security.otpResent', 'A verification code was sent to your email.'));
-                      } catch (err: any) {
-                        setLocalError(err?.message || t('security.otpSendFailed', 'Could not resend code.'));
-                      } finally {
-                        setTwoStepResending(false);
-                      }
-                    }}
-                    className="font-semibold text-neutral-300 hover:text-white cursor-pointer disabled:opacity-50"
-                  >
-                    {twoStepResending ? t('security.sending', 'Sending...') : t('security.resendCode', 'Resend code')}
-                  </button>
-                )}
+                {!twoStepUseBackup &&
+                  twoStepChallenge.method === 'email' &&
+                  twoStepChallenge.emailMode !== 'verification_link' &&
+                  onResendTwoStepOtp && (
+                    <button
+                      type="button"
+                      disabled={twoStepResending}
+                      onClick={async () => {
+                        setLocalError(null);
+                        setStatusNotice(null);
+                        setTwoStepResending(true);
+                        try {
+                          const resendRes = await onResendTwoStepOtp();
+                          if (resendRes?.mode === 'verification_link') {
+                            if (resendRes.linkChallengeId) {
+                              setTwoStepLinkChallengeId(resendRes.linkChallengeId);
+                            }
+                            setTwoStepLinkCooldown(Math.max(0, Number(resendRes.cooldownSeconds || 60)));
+                            setStatusNotice(
+                              t(
+                                'security.otpLimitSwitchedLinkSent',
+                                'Daily email code limit reached — a confirmation link was sent to your email instead.'
+                              )
+                            );
+                          } else {
+                            setStatusNotice(t('security.otpResent', 'A verification code was sent to your email.'));
+                          }
+                        } catch (err: any) {
+                          setLocalError(err?.message || t('security.otpSendFailed', 'Could not resend code.'));
+                        } finally {
+                          setTwoStepResending(false);
+                        }
+                      }}
+                      className="font-semibold text-neutral-300 hover:text-white cursor-pointer disabled:opacity-50"
+                    >
+                      {twoStepResending ? t('security.sending', 'Sending...') : t('security.resendCode', 'Resend code')}
+                    </button>
+                  )}
               </div>
 
               {onCancelTwoStep && (
@@ -958,7 +1264,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   <span>{t('auth.backToLogin', 'Back to Log In')}</span>
                 </button>
               )}
-            </form>
+            </div>
           )}
 
           {/* ==================== LOGIN MODE ==================== */}

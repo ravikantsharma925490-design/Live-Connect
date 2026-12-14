@@ -52,7 +52,10 @@ import {
   syncTwoStepToFirestoreIfPossible,
   restoreTwoStepFromFirestoreIfMissing,
   timingSafeEqualStr,
-  getSecurityHmacSecret,
+  maskEmailAddress,
+  hashStepUpLinkSecret,
+  renderEmailLinkLandingHtml,
+  dispatchEmailLinkChallenge,
 } from './securityService';
 
 export interface DailySmtpOtpStatusSummary {
@@ -74,6 +77,7 @@ export interface SecurityRouterDeps {
     iat?: number;
     name?: string;
     picture?: string;
+    signInProvider?: string;
   } | null>;
   getFirebaseWebApiKey: () => string;
   isSmtpConfigured: () => boolean;
@@ -122,113 +126,6 @@ function hashSessionTokenForUi(token: string): string {
   return crypto.createHash('sha256').update(`sess_ui:${token}`).digest('hex').slice(0, 24);
 }
 
-function maskEmailAddress(email: string | null | undefined): string | null {
-  const clean = String(email || '').trim();
-  const atIdx = clean.indexOf('@');
-  if (atIdx <= 0) return clean || null;
-  const local = clean.slice(0, atIdx);
-  const domain = clean.slice(atIdx);
-  if (local.length <= 2) return `${local[0] || '*'}*${domain}`;
-  return `${local.slice(0, 2)}${'*'.repeat(Math.min(6, local.length - 2))}${domain}`;
-}
-
-function escapeHtmlText(raw: string): string {
-  return String(raw || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function hashStepUpLinkSecret(challengeId: string, linkSecret: string, readEnv: ReadEnvFn): string {
-  return crypto
-    .createHmac('sha256', getSecurityHmacSecret(readEnv))
-    .update(`stepup_link:${challengeId}:${linkSecret}`)
-    .digest('hex');
-}
-
-function getCandidatePublicOrigins(req: express.Request, readEnv: ReadEnvFn): string[] {
-  const candidates: string[] = [];
-  const addOrigin = (rawOrigin: string) => {
-    try {
-      const parsed = new URL(rawOrigin);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        if (!candidates.includes(parsed.origin)) {
-          candidates.push(parsed.origin);
-        }
-      }
-    } catch {}
-  };
-
-  const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim();
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
-    .split(',')[0]
-    .trim();
-
-  if (forwardedHost) {
-    const cleanHostOnly = forwardedHost.split(':')[0].toLowerCase();
-    const isLoopback = cleanHostOnly === 'localhost' || cleanHostOnly === '127.0.0.1';
-    if (!isLoopback) {
-      addOrigin(`${forwardedProto === 'http' ? 'http' : 'https'}://${forwardedHost}`);
-    }
-  }
-
-  const appUrlRaw = readEnv('APP_URL').trim();
-  if (appUrlRaw) {
-    addOrigin(appUrlRaw);
-  }
-
-  if (forwardedHost) {
-    addOrigin(`${forwardedProto === 'http' ? 'http' : 'https'}://${forwardedHost}`);
-  }
-
-  return candidates;
-}
-
-function renderStepUpLinkLandingHtml(params: {
-  ok: boolean;
-  title: string;
-  message: string;
-  detail?: string;
-}): string {
-  const safeTitle = escapeHtmlText(params.title);
-  const safeMessage = escapeHtmlText(params.message);
-  const safeDetail = params.detail ? escapeHtmlText(params.detail) : '';
-  const iconBg = params.ok ? 'rgba(16, 185, 129, 0.16)' : 'rgba(239, 68, 68, 0.16)';
-  const iconColor = params.ok ? '#34d399' : '#f87171';
-  const iconSymbol = params.ok ? '&#10003;' : '!';
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${safeTitle} - LiveConnect</title>
-  <style>
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #09090b; color: #f4f4f5; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
-    .card { width: 100%; max-width: 420px; background: #18181b; border: 1px solid #27272a; border-radius: 24px; padding: 28px 24px; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,0.45); }
-    .badge { width: 64px; height: 64px; border-radius: 20px; margin: 0 auto 16px; display: flex; align-items: center; justify-content: center; font-size: 30px; font-weight: 800; background: ${iconBg}; color: ${iconColor}; }
-    h1 { margin: 0 0 10px; font-size: 20px; font-weight: 800; }
-    p { margin: 0 0 14px; font-size: 14px; line-height: 1.55; color: #a1a1aa; }
-    .sub { font-size: 12px; color: #71717a; margin-bottom: 20px; }
-    .btn { display: inline-block; width: 100%; box-sizing: border-box; padding: 12px 18px; border-radius: 14px; border: 0; background: #2563eb; color: #ffffff; font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="badge">${iconSymbol}</div>
-    <h1>${safeTitle}</h1>
-    <p>${safeMessage}</p>
-    ${safeDetail ? `<p class="sub">${safeDetail}</p>` : ''}
-    <button class="btn" onclick="try{window.close();}catch(e){}">Return to LiveConnect</button>
-  </div>
-</body>
-</html>`;
-}
-
 export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   const router = express.Router();
 
@@ -251,9 +148,15 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         return res.status(401).json({ error: 'Could not verify your Google confirmation. Please try again.' });
       }
 
-      if (claims.email.toLowerCase() !== String(userRow.email || '').trim().toLowerCase()) {
+      if (
+        claims.email.toLowerCase() !== String(userRow.email || '').trim().toLowerCase() ||
+        claims.signInProvider !== 'google.com'
+      ) {
         return res.status(403).json({
-          error: 'Please confirm using the same Google email registered to this LiveConnect account.',
+          error:
+            claims.signInProvider !== 'google.com'
+              ? 'Please confirm using Google sign-in.'
+              : 'Please confirm using the same Google email registered to this LiveConnect account.',
         });
       }
 
@@ -283,173 +186,17 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
     email: string;
     purpose: string;
     forceNew?: boolean;
-  }): Promise<{
-    ok: boolean;
-    status?: number;
-    alreadyActive?: boolean;
-    challengeId?: string;
-    expiresInSeconds?: number;
-    retryAfterSeconds?: number;
-    cooldownSeconds?: number;
-    emailHint?: string | null;
-    reason?: string;
-    message?: string;
-  }> {
-    const cleanEmail = String(params.email || '').trim().toLowerCase();
-    const cleanPurpose = String(params.purpose || '*').trim() || '*';
-    const emailHint = maskEmailAddress(cleanEmail);
-    const now = Date.now();
-    const nowIso = new Date(now).toISOString();
-
-    db.prepare('DELETE FROM step_up_link_challenges WHERE expires_at < ?').run(nowIso);
-
-    const activeRow = db
-      .prepare(
-        `SELECT id, expires_at, created_at
-         FROM step_up_link_challenges
-         WHERE user_id = ? AND purpose = ? AND verified = 0 AND expires_at > ?
-         ORDER BY created_at DESC LIMIT 1`
-      )
-      .get(params.userId, cleanPurpose, nowIso) as
-      | { id: string; expires_at: string; created_at: string }
-      | undefined;
-
-    if (activeRow) {
-      const createdMs = Date.parse(activeRow.created_at);
-      const expiresMs = Date.parse(activeRow.expires_at);
-      const elapsedSec = Number.isFinite(createdMs) ? Math.floor((now - createdMs) / 1000) : 999;
-      if (elapsedSec < 60) {
-        const waitSec = Math.max(1, 60 - elapsedSec);
-        if (params.forceNew) {
-          return {
-            ok: false,
-            status: 429,
-            retryAfterSeconds: waitSec,
-            reason: 'cooldown',
-            message: `Please wait ${waitSec}s before requesting another verification link.`,
-          };
-        }
-        return {
-          ok: true,
-          alreadyActive: true,
-          challengeId: activeRow.id,
-          expiresInSeconds: Number.isFinite(expiresMs)
-            ? Math.max(1, Math.ceil((expiresMs - now) / 1000))
-            : 600,
-          cooldownSeconds: waitSec,
-          emailHint,
-        };
-      }
-    }
-
-    const fbApiKey = deps.getFirebaseWebApiKey();
-    if (!fbApiKey) {
-      return {
-        ok: false,
-        reason: 'firebase_key_missing',
-        message: 'Email verification link is unavailable right now. Please use Continue with Google.',
-      };
-    }
-
-    const originCandidates = getCandidatePublicOrigins(params.req, deps.readEnvSetting);
-    if (originCandidates.length === 0) {
-      return {
-        ok: false,
-        reason: 'no_public_origin',
-        message: 'Server URL is unavailable for email link verification. Please use Continue with Google.',
-      };
-    }
-
-    const challengeId = generateId();
-    const linkSecret = crypto.randomBytes(24).toString('base64url');
-    const secretHash = hashStepUpLinkSecret(challengeId, linkSecret, deps.readEnvSetting);
-    const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
-
-    let sentOk = false;
-    let lastFbErr = '';
-    for (const origin of originCandidates) {
-      const continueUrl = `${origin}/api/auth/step-up/link-landing?c=${encodeURIComponent(
-        challengeId
-      )}&s=${encodeURIComponent(linkSecret)}`;
-      try {
-        const fbRes = await fetch(
-          `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(fbApiKey)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              requestType: 'EMAIL_SIGNIN',
-              email: cleanEmail,
-              continueUrl,
-              canHandleCodeInApp: true,
-            }),
-          }
-        );
-        if (fbRes.ok) {
-          sentOk = true;
-          break;
-        }
-        const errBody = (await fbRes.json().catch(() => ({}))) as any;
-        lastFbErr = String(errBody?.error?.message || '');
-        if (/UNAUTHORIZED_DOMAIN|INVALID_CONTINUE_URI/i.test(lastFbErr)) {
-          continue;
-        }
-        break;
-      } catch (err: any) {
-        lastFbErr = String(err?.message || 'network_error');
-      }
-    }
-
-    if (!sentOk) {
-      if (/OPERATION_NOT_ALLOWED/i.test(lastFbErr)) {
-        return {
-          ok: false,
-          reason: 'email_link_disabled',
-          message:
-            'Daily OTP limit reached. Enable Email link (passwordless sign-in) in Firebase Authentication, or use Continue with Google.',
-        };
-      }
-      if (/UNAUTHORIZED_DOMAIN|INVALID_CONTINUE_URI/i.test(lastFbErr)) {
-        return {
-          ok: false,
-          reason: 'unauthorized_domain',
-          message:
-            'Daily OTP limit reached. Add your app domain to Firebase Authorized Domains for email links, or use Continue with Google.',
-        };
-      }
-      if (/TOO_MANY_ATTEMPTS/i.test(lastFbErr)) {
-        return {
-          ok: false,
-          status: 429,
-          reason: 'rate_limited',
-          message: 'Too many link requests right now. Please wait a minute or use Continue with Google.',
-        };
-      }
-      return {
-        ok: false,
-        reason: 'send_failed',
-        message: 'Could not send verification link right now. Please use Continue with Google.',
-      };
-    }
-
-    db.prepare('DELETE FROM step_up_link_challenges WHERE user_id = ? AND purpose = ?').run(
-      params.userId,
-      cleanPurpose
-    );
-    db.prepare(
-      `INSERT INTO step_up_link_challenges
-       (id, user_id, purpose, email, secret_hash, verified, verified_at, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)`
-    ).run(challengeId, params.userId, cleanPurpose, cleanEmail, secretHash, expiresAt, nowIso);
-
-    return {
-      ok: true,
-      alreadyActive: false,
-      challengeId,
-      expiresInSeconds: 600,
-      cooldownSeconds: 60,
-      emailHint,
-    };
+  }) {
+    return dispatchEmailLinkChallenge({
+      req: params.req,
+      userId: params.userId,
+      email: params.email,
+      purpose: params.purpose,
+      landingPath: '/api/auth/step-up/link-landing',
+      readEnv: deps.readEnvSetting,
+      firebaseWebApiKey: deps.getFirebaseWebApiKey(),
+      forceNew: params.forceNew,
+    });
   }
 
   router.get('/auth/step-up/status', deps.requireAuth, (req, res) => {
@@ -690,7 +437,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       if (!challengeId || !linkSecret) {
         return res.status(400).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: false,
             title: 'Invalid Confirmation Link',
             message: 'This verification link is incomplete. Please request a fresh link inside LiveConnect.',
@@ -699,12 +446,12 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       }
 
       const row = db
-        .prepare('SELECT * FROM step_up_link_challenges WHERE id = ? LIMIT 1')
+        .prepare("SELECT * FROM step_up_link_challenges WHERE id = ? AND purpose != 'login_two_step' LIMIT 1")
         .get(challengeId) as any;
 
       if (!row) {
         return res.status(400).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: false,
             title: 'Link Expired or Used',
             message: 'This confirmation link is no longer active. Please request a new link in LiveConnect.',
@@ -715,7 +462,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       const expectedHash = hashStepUpLinkSecret(challengeId, linkSecret, deps.readEnvSetting);
       if (!timingSafeEqualStr(String(row.secret_hash || ''), expectedHash)) {
         return res.status(403).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: false,
             title: 'Invalid Confirmation Link',
             message: 'This verification link could not be validated.',
@@ -725,7 +472,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       if (Number(row.verified) === 1) {
         return res.status(200).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: true,
             title: 'Already Confirmed',
             message: 'Your identity is already confirmed.',
@@ -738,7 +485,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       if (!Number.isFinite(expiresMs) || expiresMs < Date.now()) {
         db.prepare('DELETE FROM step_up_link_challenges WHERE id = ?').run(row.id);
         return res.status(410).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: false,
             title: 'Link Expired',
             message: 'This verification link expired after 10 minutes. Request a new link inside LiveConnect.',
@@ -748,7 +495,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       if (!oobCode) {
         return res.status(400).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: false,
             title: 'Invalid Confirmation Link',
             message: 'Missing verification code. Please open the full link directly from your email.',
@@ -759,7 +506,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       const fbApiKey = deps.getFirebaseWebApiKey();
       if (!fbApiKey) {
         return res.status(503).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: false,
             title: 'Verification Unavailable',
             message: 'Server configuration is missing Firebase credentials. Please confirm with Google inside LiveConnect.',
@@ -785,7 +532,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         String(verifyData?.email || '').trim().toLowerCase() !== String(row.email).trim().toLowerCase()
       ) {
         return res.status(400).send(
-          renderStepUpLinkLandingHtml({
+          renderEmailLinkLandingHtml({
             ok: false,
             title: 'Link Expired or Already Used',
             message: 'This email confirmation link is invalid or already used. Please request a fresh link inside LiveConnect.',
@@ -799,7 +546,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       );
 
       return res.status(200).send(
-        renderStepUpLinkLandingHtml({
+        renderEmailLinkLandingHtml({
           ok: true,
           title: 'Identity Confirmed',
           message: 'Your email confirmation succeeded for LiveConnect.',
@@ -808,7 +555,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       );
     } catch {
       return res.status(500).send(
-        renderStepUpLinkLandingHtml({
+        renderEmailLinkLandingHtml({
           ok: false,
           title: 'Something Went Wrong',
           message: 'Could not complete verification right now. Please try again inside LiveConnect.',
@@ -863,6 +610,11 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       const passkeyAvailability = getSimpleWebAuthn();
       const adminRole = resolveEffectiveAdminRole(userRow);
 
+      const emailOtpReady = deps.isSmtpConfigured() && !deps.isDailySmtpOtpExhausted();
+      const emailAvailable =
+        Boolean(userRow.email) && (deps.isSmtpConfigured() || Boolean(deps.getFirebaseWebApiKey()));
+      const emailMode: 'otp' | 'verification_link' = emailOtpReady ? 'otp' : 'verification_link';
+
       return res.json({
         email: userRow.email || '',
         maskedPhone: prof?.phone_number ? maskPhoneNumber(prof.phone_number) : null,
@@ -874,7 +626,10 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         passkeysAvailable: passkeyAvailability.ok,
         unreadAlertsCount: getUnreadSecurityAlertsCount(userId),
         unusedBackupCodesCount: getUnusedBackupCodesCount(userId),
-        smtpAvailable: deps.isSmtpConfigured() && !deps.isDailySmtpOtpExhausted(),
+        smtpAvailable: emailOtpReady,
+        emailAvailable,
+        emailMode,
+        googleAvailable: Boolean(userRow.email),
         isSuperAdmin:
           adminRole === 'super_admin' ||
           String(userRow.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL,
@@ -1700,11 +1455,19 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
         .get(userId) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
 
+      const emailOtpReady = deps.isSmtpConfigured() && !deps.isDailySmtpOtpExhausted();
+      const emailAvailable =
+        Boolean(userRow?.email) && (deps.isSmtpConfigured() || Boolean(deps.getFirebaseWebApiKey()));
+      const emailMode: 'otp' | 'verification_link' = emailOtpReady ? 'otp' : 'verification_link';
+
       return res.json({
         enabled: Boolean(secRow?.two_step_enabled),
         method: secRow?.two_step_enabled ? ((secRow.two_step_method || 'email') as TwoStepMethod) : null,
         totpAvailable: isTotpKeyConfigured(deps.readEnvSetting),
-        smtpAvailable: deps.isSmtpConfigured() && !deps.isDailySmtpOtpExhausted(),
+        smtpAvailable: emailOtpReady,
+        emailAvailable,
+        emailMode,
+        googleAvailable: Boolean(userRow?.email),
         hasPassword: Boolean(userRow?.password_hash),
         unusedBackupCodesCount: getUnusedBackupCodesCount(userId),
       });
@@ -1762,7 +1525,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         });
       }
 
-      if (method !== 'email' && method !== 'password' && method !== 'totp') {
+      if (method !== 'google' && method !== 'email' && method !== 'password' && method !== 'totp') {
         return res.status(400).json({ error: 'Please select a valid 2-step method.' });
       }
 
@@ -1772,9 +1535,15 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         });
       }
 
-      if (method === 'email' && (!userRow.email || !deps.isSmtpConfigured())) {
+      if (method === 'google' && !userRow.email) {
         return res.status(400).json({
-          error: 'Email code verification is unavailable right now.',
+          error: 'A registered email is required to use Google 2-step verification.',
+        });
+      }
+
+      if (method === 'email' && (!userRow.email || (!deps.isSmtpConfigured() && !deps.getFirebaseWebApiKey()))) {
+        return res.status(400).json({
+          error: 'Email verification is unavailable right now.',
         });
       }
 
@@ -1795,6 +1564,11 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         storedTotpEnc = String(setupToken);
       }
 
+      const prevSecRow = db
+        .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
+        .get(userId) as { two_step_enabled?: number } | undefined;
+      const wasEnabled = Boolean(prevSecRow?.two_step_enabled);
+
       const nowIso = new Date().toISOString();
       db.prepare(
         `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
@@ -1806,17 +1580,26 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
            updated_at = excluded.updated_at`
       ).run(userId, method, storedTotpEnc, nowIso);
 
-      const backupCodes = generateBackupCodesForUser(userId, deps.readEnvSetting);
+      const existingUnusedCount = getUnusedBackupCodesCount(userId);
+      const keepExistingCodes = wasEnabled && existingUnusedCount > 0;
+      const backupCodes = keepExistingCodes ? [] : generateBackupCodesForUser(userId, deps.readEnvSetting);
+      const totalUnusedAfter = keepExistingCodes ? existingUnusedCount : backupCodes.length;
       const deviceInfo = parseDeviceInfoFromRequest(req);
       const methodLabel =
-        method === 'totp' ? 'Authenticator app' : method === 'password' ? 'Password' : 'Email OTP';
+        method === 'google'
+          ? 'Google account'
+          : method === 'totp'
+            ? 'Authenticator app'
+            : method === 'password'
+              ? 'Password'
+              : 'Email verification';
 
       recordSecurityAlert({
         userId,
         userEmail: userRow.email,
         type: 'two_step_on',
-        title: '2-step verification enabled',
-        detail: `2-step verification was turned on using ${methodLabel}.`,
+        title: wasEnabled ? '2-step verification updated' : '2-step verification enabled',
+        detail: `2-step verification is active using ${methodLabel}.`,
         deviceLabel: deviceInfo.deviceName,
         city: deviceInfo.city,
         readEnv: deps.readEnvSetting,
@@ -1829,7 +1612,8 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         enabled: true,
         method,
         backupCodes,
-        unusedBackupCodesCount: backupCodes.length,
+        changedMethodOnly: keepExistingCodes,
+        unusedBackupCodesCount: totalUnusedAfter,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to enable 2-step verification.' });
@@ -1950,32 +1734,438 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         return res.status(400).json({ error: 'Account email not found.' });
       }
 
-      const sendRes = await deps.sendOtpCodeForPurpose(
-        userRow.email,
-        'two_step',
-        '2-Step Verification Code',
-        'Enter this 6-digit security code to finish signing in to your LiveConnect account.'
-      );
+      if (deps.isSmtpConfigured() && !deps.isDailySmtpOtpExhausted()) {
+        const sendRes = await deps.sendOtpCodeForPurpose(
+          userRow.email,
+          'two_step',
+          '2-Step Verification Code',
+          'Enter this 6-digit security code to finish signing in to your LiveConnect account.'
+        );
 
-      if (!sendRes.ok) {
+        if (sendRes.ok) {
+          return res.json({
+            success: true,
+            mode: 'otp',
+            alreadyActive: Boolean(sendRes.alreadyActive),
+            remainingSeconds: sendRes.remainingSeconds || 600,
+          });
+        }
+
         if (sendRes.unavailableReason === 'cooldown') {
           return res.status(429).json({
             error: `Please wait ${sendRes.retryAfterSeconds || 60}s before requesting another code.`,
             retryAfterSeconds: sendRes.retryAfterSeconds,
           });
         }
-        return res.status(503).json({
-          error: 'Email codes are unavailable right now. You can use a backup code instead.',
+
+        if (
+          sendRes.unavailableReason !== 'quota_exceeded' &&
+          sendRes.unavailableReason !== 'smtp_unconfigured'
+        ) {
+          return res.status(503).json({
+            error: 'Email codes are unavailable right now. You can use a backup code instead.',
+          });
+        }
+      }
+
+      const linkRes = await dispatchEmailLinkChallenge({
+        req,
+        userId: userRow.id,
+        email: userRow.email,
+        purpose: 'login_two_step',
+        landingPath: '/api/auth/two-step/link-landing',
+        readEnv: deps.readEnvSetting,
+        firebaseWebApiKey: deps.getFirebaseWebApiKey(),
+      });
+
+      if (!linkRes.ok) {
+        return res.status(linkRes.status || 503).json({
+          error: linkRes.message || 'Email verification link is unavailable right now. Use a backup code instead.',
+          retryAfterSeconds: linkRes.retryAfterSeconds,
         });
       }
 
       return res.json({
         success: true,
-        alreadyActive: Boolean(sendRes.alreadyActive),
-        remainingSeconds: sendRes.remainingSeconds || 600,
+        mode: 'verification_link',
+        linkSent: true,
+        alreadyActive: Boolean(linkRes.alreadyActive),
+        linkChallengeId: linkRes.challengeId,
+        cooldownSeconds: linkRes.cooldownSeconds || 60,
+        emailHint: linkRes.emailHint,
       });
     } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Could not resend verification code.' });
+      return res.status(500).json({ error: err?.message || 'Could not resend verification.' });
+    }
+  });
+
+  router.post('/auth/two-step/verify-google', async (req, res) => {
+    try {
+      const clientIp = deps.getClientIp(req);
+      if (!deps.checkSlidingRateLimit(deps.authRateMap, `2step:${clientIp}`, 25, 15 * 60 * 1000)) {
+        return res.status(429).json({ error: 'Too many verification attempts. Please try again later.' });
+      }
+
+      const { challengeToken, idToken } = req.body || {};
+      const parsed = verifyTwoStepChallengeToken(challengeToken, deps.readEnvSetting);
+      if (!parsed || parsed.method !== 'google') {
+        return res.status(401).json({ error: 'Your 2-step verification session expired. Please log in again.' });
+      }
+
+      if (!idToken || typeof idToken !== 'string') {
+        return res.status(400).json({ error: 'Google confirmation token is required.' });
+      }
+
+      let userRow = await deps.resolveLiveUserRow(parsed.userId, deps.syncProfileCacheAfterModeration);
+      userRow = userRow || findUserById(parsed.userId);
+      if (!userRow) {
+        return res.status(404).json({ error: 'Account not found.' });
+      }
+
+      const nowMs = Date.now();
+      if (userRow.two_step_locked_until) {
+        const lockMs = Date.parse(userRow.two_step_locked_until);
+        if (Number.isFinite(lockMs) && lockMs > nowMs) {
+          const mins = Math.max(1, Math.ceil((lockMs - nowMs) / 60000));
+          return res.status(429).json({
+            error: `Too many wrong 2-step attempts. Please wait ${mins} minute${mins === 1 ? '' : 's'} before trying again.`,
+          });
+        }
+      }
+
+      const claims = await deps.verifyFirebaseClaims(idToken);
+      if (!claims || !claims.email) {
+        return res.status(401).json({ error: 'Could not verify your Google confirmation. Please try again.' });
+      }
+
+      const nowSec = Math.floor(nowMs / 1000);
+      const authTimeSec = claims.authTime || claims.iat || 0;
+      if (!authTimeSec || nowSec - authTimeSec > 300) {
+        return res.status(401).json({
+          error: 'Your Google sign-in confirmation expired. Please tap Continue with Google again.',
+        });
+      }
+
+      const emailMatches =
+        claims.email.toLowerCase() === String(userRow.email || '').trim().toLowerCase();
+      const providerMatches = claims.signInProvider === 'google.com';
+
+      if (!emailMatches || !providerMatches) {
+        const failed = Number(userRow.two_step_failed_attempts || 0) + 1;
+        if (failed >= 5) {
+          const lockUntil = new Date(nowMs + 15 * 60 * 1000).toISOString();
+          db.prepare('UPDATE users SET two_step_failed_attempts = 0, two_step_locked_until = ? WHERE id = ?').run(
+            lockUntil,
+            userRow.id
+          );
+          return res.status(429).json({
+            error: 'Too many incorrect attempts. 2-step verification is locked for 15 minutes.',
+          });
+        }
+        db.prepare('UPDATE users SET two_step_failed_attempts = ? WHERE id = ?').run(failed, userRow.id);
+        return res.status(403).json({
+          error: !emailMatches
+            ? 'Please select the same Google account registered to this LiveConnect account.'
+            : 'Please confirm using Google sign-in.',
+        });
+      }
+
+      db.prepare('UPDATE users SET two_step_failed_attempts = 0, two_step_locked_until = NULL WHERE id = ?').run(
+        userRow.id
+      );
+
+      if (userRow.status === 'suspended' || userRow.status === 'disabled') {
+        revokeAllSessionsForUser(userRow.id);
+        return res.status(403).json({
+          error:
+            userRow.status === 'disabled'
+              ? 'Your account has been permanently disabled.'
+              : 'Your account has been suspended.',
+          banned: true,
+        });
+      }
+
+      const issued = await deps.issueLoginSessionPayload(req, userRow, { skipTwoStep: true });
+      return res.status(issued.status).json(issued.body);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Google 2-step verification failed.' });
+    }
+  });
+
+  router.get('/auth/two-step/link-landing', async (req, res) => {
+    if (req.method === 'HEAD') {
+      return res.status(200).end();
+    }
+    const prefetchHeader = String(req.headers.purpose || req.headers['sec-purpose'] || '').toLowerCase();
+    if (prefetchHeader.includes('prefetch')) {
+      return res.status(200).end();
+    }
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+
+    try {
+      const challengeId = String(req.query?.c || '').trim();
+      const linkSecret = String(req.query?.s || '').trim();
+      const oobCode = String(req.query?.oobCode || '').trim();
+
+      if (!challengeId || !linkSecret) {
+        return res.status(400).send(
+          renderEmailLinkLandingHtml({
+            ok: false,
+            title: 'Invalid Sign-In Link',
+            message: 'This verification link is incomplete. Please request a fresh link inside LiveConnect.',
+          })
+        );
+      }
+
+      const row = db
+        .prepare("SELECT * FROM step_up_link_challenges WHERE id = ? AND purpose = 'login_two_step' LIMIT 1")
+        .get(challengeId) as any;
+
+      if (!row) {
+        return res.status(400).send(
+          renderEmailLinkLandingHtml({
+            ok: false,
+            title: 'Link Expired or Used',
+            message: 'This login link is no longer active. Please request a new link on the sign-in screen.',
+          })
+        );
+      }
+
+      const expectedHash = hashStepUpLinkSecret(challengeId, linkSecret, deps.readEnvSetting);
+      if (!timingSafeEqualStr(String(row.secret_hash || ''), expectedHash)) {
+        return res.status(403).send(
+          renderEmailLinkLandingHtml({
+            ok: false,
+            title: 'Invalid Sign-In Link',
+            message: 'This verification link could not be validated.',
+          })
+        );
+      }
+
+      if (Number(row.verified) === 1) {
+        return res.status(200).send(
+          renderEmailLinkLandingHtml({
+            ok: true,
+            title: 'Already Confirmed',
+            message: 'Your sign-in has already been verified.',
+            detail: 'Switch back to LiveConnect to finish logging in.',
+          })
+        );
+      }
+
+      const expiresMs = Date.parse(row.expires_at);
+      if (!Number.isFinite(expiresMs) || expiresMs < Date.now()) {
+        db.prepare('DELETE FROM step_up_link_challenges WHERE id = ?').run(row.id);
+        return res.status(410).send(
+          renderEmailLinkLandingHtml({
+            ok: false,
+            title: 'Link Expired',
+            message: 'This login verification link expired after 10 minutes. Request a new one in LiveConnect.',
+          })
+        );
+      }
+
+      if (!oobCode) {
+        return res.status(400).send(
+          renderEmailLinkLandingHtml({
+            ok: false,
+            title: 'Invalid Sign-In Link',
+            message: 'Missing verification code. Please open the full link directly from your email.',
+          })
+        );
+      }
+
+      const fbApiKey = deps.getFirebaseWebApiKey();
+      if (!fbApiKey) {
+        return res.status(503).send(
+          renderEmailLinkLandingHtml({
+            ok: false,
+            title: 'Verification Unavailable',
+            message: 'Email link verification is temporarily unavailable. Use a backup code inside LiveConnect.',
+          })
+        );
+      }
+
+      const verifyRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithEmailLink?key=${encodeURIComponent(fbApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: row.email,
+            oobCode,
+          }),
+        }
+      );
+      const verifyData = (await verifyRes.json().catch(() => ({}))) as any;
+
+      if (
+        !verifyRes.ok ||
+        String(verifyData?.email || '').trim().toLowerCase() !== String(row.email).trim().toLowerCase()
+      ) {
+        return res.status(400).send(
+          renderEmailLinkLandingHtml({
+            ok: false,
+            title: 'Link Expired or Already Used',
+            message: 'This email sign-in link is invalid or already used. Please request a fresh link inside LiveConnect.',
+          })
+        );
+      }
+
+      db.prepare('UPDATE step_up_link_challenges SET verified = 1, verified_at = ? WHERE id = ? AND verified = 0').run(
+        new Date().toISOString(),
+        row.id
+      );
+
+      return res.status(200).send(
+        renderEmailLinkLandingHtml({
+          ok: true,
+          title: 'Login Confirmed',
+          message: 'Your email verification succeeded for LiveConnect.',
+          detail: 'You can return to the LiveConnect app or tab — your account will log in automatically.',
+        })
+      );
+    } catch {
+      return res.status(500).send(
+        renderEmailLinkLandingHtml({
+          ok: false,
+          title: 'Something Went Wrong',
+          message: 'Could not complete verification right now. Please try again inside LiveConnect.',
+        })
+      );
+    }
+  });
+
+  router.post('/auth/two-step/link/resend', async (req, res) => {
+    try {
+      const clientIp = deps.getClientIp(req);
+      if (!deps.checkSlidingRateLimit(deps.authRateMap, `2step-link-resend:${clientIp}`, 15, 15 * 60 * 1000)) {
+        return res.status(429).json({ error: 'Too many link requests. Please wait a minute and try again.' });
+      }
+
+      const { challengeToken } = req.body || {};
+      const parsed = verifyTwoStepChallengeToken(challengeToken, deps.readEnvSetting);
+      if (!parsed || parsed.method !== 'email') {
+        return res.status(401).json({ error: 'Your 2-step verification session expired. Please log in again.' });
+      }
+
+      const userRow = findUserById(parsed.userId);
+      if (!userRow?.email) {
+        return res.status(400).json({ error: 'Account email not found.' });
+      }
+
+      if (userRow.two_step_locked_until) {
+        const lockMs = Date.parse(userRow.two_step_locked_until);
+        if (Number.isFinite(lockMs) && lockMs > Date.now()) {
+          const mins = Math.max(1, Math.ceil((lockMs - Date.now()) / 60000));
+          return res.status(429).json({
+            error: `Too many wrong 2-step attempts. Please wait ${mins} minute${mins === 1 ? '' : 's'} before trying again.`,
+          });
+        }
+      }
+
+      const linkRes = await dispatchEmailLinkChallenge({
+        req,
+        userId: userRow.id,
+        email: userRow.email,
+        purpose: 'login_two_step',
+        landingPath: '/api/auth/two-step/link-landing',
+        readEnv: deps.readEnvSetting,
+        firebaseWebApiKey: deps.getFirebaseWebApiKey(),
+        forceNew: true,
+      });
+
+      if (!linkRes.ok) {
+        return res.status(linkRes.status || 400).json({
+          success: false,
+          error: linkRes.message || 'Could not resend verification link.',
+          retryAfterSeconds: linkRes.retryAfterSeconds,
+        });
+      }
+
+      return res.json({
+        success: true,
+        mode: 'verification_link',
+        linkSent: true,
+        linkChallengeId: linkRes.challengeId,
+        cooldownSeconds: linkRes.cooldownSeconds || 60,
+        emailHint: linkRes.emailHint,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to resend verification link.' });
+    }
+  });
+
+  router.post('/auth/two-step/link/status', async (req, res) => {
+    try {
+      const clientIp = deps.getClientIp(req);
+      if (!deps.checkSlidingRateLimit(deps.authRateMap, `2step-link-poll:${clientIp}`, 300, 15 * 60 * 1000)) {
+        return res.status(429).json({ error: 'Too many status checks. Please wait a moment and try again.' });
+      }
+
+      const { challengeToken, challengeId } = req.body || {};
+      const parsed = verifyTwoStepChallengeToken(challengeToken, deps.readEnvSetting);
+      if (!parsed || parsed.method !== 'email') {
+        return res.status(401).json({ error: 'Your 2-step verification session expired. Please log in again.' });
+      }
+
+      const cleanChallengeId = String(challengeId || '').trim();
+      if (!cleanChallengeId) {
+        return res.status(400).json({ error: 'challengeId is required.' });
+      }
+
+      const row = db
+        .prepare("SELECT * FROM step_up_link_challenges WHERE id = ? AND user_id = ? AND purpose = 'login_two_step' LIMIT 1")
+        .get(cleanChallengeId, parsed.userId) as any;
+
+      if (!row) {
+        return res.json({ verified: false, expired: true });
+      }
+
+      const expiresMs = Date.parse(row.expires_at);
+      if (!Number.isFinite(expiresMs) || expiresMs < Date.now()) {
+        db.prepare('DELETE FROM step_up_link_challenges WHERE id = ?').run(row.id);
+        return res.json({ verified: false, expired: true });
+      }
+
+      if (Number(row.verified) !== 1) {
+        return res.json({ verified: false, expired: false });
+      }
+
+      const delInfo = db
+        .prepare('DELETE FROM step_up_link_challenges WHERE id = ? AND verified = 1')
+        .run(row.id);
+      if (Number(delInfo?.changes || 0) !== 1) {
+        return res.json({ verified: false, expired: true });
+      }
+
+      let userRow = await deps.resolveLiveUserRow(parsed.userId, deps.syncProfileCacheAfterModeration);
+      userRow = userRow || findUserById(parsed.userId);
+      if (!userRow) {
+        return res.status(404).json({ error: 'Account not found.' });
+      }
+
+      db.prepare('UPDATE users SET two_step_failed_attempts = 0, two_step_locked_until = NULL WHERE id = ?').run(
+        userRow.id
+      );
+
+      if (userRow.status === 'suspended' || userRow.status === 'disabled') {
+        revokeAllSessionsForUser(userRow.id);
+        return res.status(403).json({
+          error:
+            userRow.status === 'disabled'
+              ? 'Your account has been permanently disabled.'
+              : 'Your account has been suspended.',
+          banned: true,
+        });
+      }
+
+      const issued = await deps.issueLoginSessionPayload(req, userRow, { skipTwoStep: true });
+      return res.status(issued.status).json({ verified: true, ...issued.body });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to check verification link status.' });
     }
   });
 
@@ -2066,6 +2256,10 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         }
         verified = verifyTotpCode(secret, submitted, 1);
         if (!verified) errMsg = 'Incorrect 6-digit authenticator code.';
+      } else if (parsed.method === 'google') {
+        return res.status(400).json({
+          error: 'Please confirm using Continue with Google or enter a backup code.',
+        });
       }
 
       if (!verified) {
@@ -2196,9 +2390,21 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         }
       }
 
+      const secRow = db
+        .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
+        .get(userRow.id) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const authTimeSec = claims.authTime || claims.iat || 0;
+      const isFreshGoogleAuth =
+        claims.signInProvider === 'google.com' && authTimeSec > 0 && nowSec - authTimeSec <= 300;
+      const googleSatisfiesTwoStep = Boolean(
+        secRow?.two_step_enabled && secRow.two_step_method === 'google' && isFreshGoogleAuth
+      );
+
       const issued = await deps.issueLoginSessionPayload(req, userRow, {
-        // Enforce 2-step on interactive logins; skip 2-step on passive page reload or brand-new account creation
-        skipTwoStep: !interactiveLogin || isBrandNewUser,
+        // Enforce 2-step on interactive logins; skip on passive reload, new signup, or fresh Google auth when Google is the configured 2-step method
+        skipTwoStep: !interactiveLogin || isBrandNewUser || googleSatisfiesTwoStep,
         isNewSignup: isBrandNewUser,
         suppressNewDeviceAlert: !interactiveLogin || upgradedLegacyToken,
       });
