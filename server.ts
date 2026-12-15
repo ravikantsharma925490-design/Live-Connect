@@ -7734,7 +7734,9 @@ app.post('/api/users/search', async (req, res) => {
 app.get('/api/users/profile/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    if (!userId || !/^[A-Za-z0-9_-]{3,128}$/.test(userId)) {
+      return res.status(400).json({ error: 'userId is required' });
+    }
 
     const viewerId = (await getOptionalAuthUserId(req)) || String(req.query.viewerId || '');
     const viewerRow = viewerId ? findUserById(viewerId) : null;
@@ -7751,6 +7753,56 @@ app.get('/api/users/profile/:userId', async (req, res) => {
       | DbProfileRow
       | undefined;
     if (!rawRow) {
+      const fbToken = (req as any).firebaseAuthToken as string | undefined;
+      if (fbToken) {
+        if (viewerId && viewerId !== userId) {
+          const [b1, b2] = await Promise.all([
+            fsRestGetDoc(fbToken, `blocks/${viewerId}_${userId}`).catch(() => null),
+            fsRestGetDoc(fbToken, `blocks/${userId}_${viewerId}`).catch(() => null),
+          ]);
+          if (b1 || b2) {
+            return res.status(404).json({ error: 'User not found' });
+          }
+        }
+        const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${userId}`).catch(() => null);
+        if (fsPub && (viewerId === userId || viewerIsMod || fsPub.isPublic !== false)) {
+          const isPrivate = Boolean(fsPub.isPrivate ?? fsPub.is_private);
+          let fsFollows = false;
+          if (isPrivate && viewerId && viewerId !== userId) {
+            const fDoc = await fsRestGetDoc(fbToken, `follows/${viewerId}_${userId}`).catch(() => null);
+            fsFollows = Boolean(fDoc);
+          }
+          const viewerCanSeeFull =
+            viewerId === userId ||
+            viewerIsMod ||
+            !isPrivate ||
+            fsFollows ||
+            (viewerId ? isFollowing(viewerId, userId) : false);
+          const nowIso = new Date().toISOString();
+          const safeProfile = {
+            id: userId,
+            username: String(fsPub.username || 'user'),
+            display_name: String(fsPub.displayName || fsPub.display_name || fsPub.username || 'User'),
+            avatar_url: fsPub.avatarUrl ?? fsPub.avatar_url ?? null,
+            bio: viewerCanSeeFull ? (fsPub.bio ?? 'Hey there! I am using LiveConnect.') : null,
+            gender: viewerCanSeeFull ? (fsPub.gender || null) : null,
+            country: viewerCanSeeFull ? (fsPub.country || null) : null,
+            is_verified: Boolean(fsPub.isVerified ?? fsPub.is_verified),
+            is_private: isPrivate,
+            is_online: Boolean(fsPub.isOnline),
+            bubble_style: fsPub.bubbleStyle ?? fsPub.bubble_style ?? 'default',
+            last_seen: fsPub.lastSeen || nowIso,
+            created_at: fsPub.createdAt || nowIso,
+            updated_at: fsPub.updatedAt || nowIso,
+          };
+          let isRequested = false;
+          if (viewerId && viewerId !== userId) {
+            const reqDoc = await fsRestGetDoc(fbToken, `follow_requests/${viewerId}_${userId}`).catch(() => null);
+            isRequested = Boolean(reqDoc && reqDoc.status === 'pending');
+          }
+          return res.json({ profile: safeProfile, isRequested, isPrivateRestricted: !viewerCanSeeFull });
+        }
+      }
       return res.status(404).json({ error: 'User not found' });
     }
 

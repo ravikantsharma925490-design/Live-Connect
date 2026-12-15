@@ -14,6 +14,7 @@ import {
   UserCheck,
   Lock,
   Sparkles,
+  QrCode,
 } from 'lucide-react';
 import {
   ContactMatchUser,
@@ -54,6 +55,7 @@ interface AddFriendsScreenProps {
   onCancelRequest: (target: Profile | string) => Promise<boolean | void>;
   onSelectUser: (profile: Profile) => void;
   initialShowRequests?: boolean;
+  onOpenQrScanner?: () => void;
 }
 
 function toProfileStub(u: {
@@ -96,6 +98,7 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
   onCancelRequest,
   onSelectUser,
   initialShowRequests = false,
+  onOpenQrScanner,
 }) => {
   const [activeTab, setActiveTab] = useState<FriendsTab>('find');
   const [showRequestsView, setShowRequestsView] = useState(initialShowRequests);
@@ -342,8 +345,19 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
           </h1>
         </div>
 
-        {/* Top-Right 3-dot Menu */}
-        <div className="relative">
+        {/* Top-Right Scan QR + 3-dot Menu */}
+        <div className="flex items-center gap-1.5 relative">
+          {onOpenQrScanner && (
+            <button
+              type="button"
+              onClick={onOpenQrScanner}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <QrCode className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>Scan QR</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setMenuOpen((v) => !v)}

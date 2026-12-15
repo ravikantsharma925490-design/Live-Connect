@@ -279,6 +279,7 @@ export async function fetchPublicProfileFs(userId: string, viewerId?: string): P
     }
     const res = await getDocDataWithRestFallback(path, 'public_profiles', userId);
     if (!res.exists || !res.data) return null;
+    if (res.data.isPublic === false && viewerId !== userId) return null;
     const prof = publicProfileDocToProfile(res.data, userId);
 
     if (prof.is_private && viewerId && viewerId !== userId && isValidFirestoreId(viewerId)) {

@@ -9,6 +9,7 @@ import {
   User,
   ShieldAlert,
   Flag,
+  QrCode,
 } from 'lucide-react';
 import { Profile, CallType, UserRelationStatus } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
@@ -31,6 +32,7 @@ interface SearchTabProps {
   onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
   onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
   onReportUser?: (profile: Profile) => void;
+  onOpenQrScanner?: () => void;
 }
 
 export const SearchTab: React.FC<SearchTabProps> = ({
@@ -46,6 +48,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   onUnfollow,
   onCancelRequest,
   onReportUser,
+  onOpenQrScanner,
 }) => {
   const { t } = useLanguage();
   const [query, setQuery] = useState('');
@@ -112,18 +115,31 @@ export const SearchTab: React.FC<SearchTabProps> = ({
       {/* Container */}
       <div className="p-4 md:p-6 max-w-4xl w-full mx-auto space-y-4">
         {/* Title */}
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="p-2.5 rounded-2xl bg-blue-600 text-white shadow-md shadow-blue-500/20">
-              <Search className="w-5 h-5" />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <div className="p-2.5 rounded-2xl bg-blue-600 text-white shadow-md shadow-blue-500/20">
+                <Search className="w-5 h-5" />
+              </div>
+              <h2 className="text-xl md:text-2xl font-extrabold tracking-tight text-neutral-900 dark:text-neutral-100">
+                {t('title.searchUser', 'Search Users')}
+              </h2>
             </div>
-            <h2 className="text-xl md:text-2xl font-extrabold tracking-tight text-neutral-900 dark:text-neutral-100">
-              {t('title.searchUser', 'Search Users')}
-            </h2>
+            <p className="text-xs md:text-sm text-neutral-500 dark:text-neutral-400 mt-1">
+              {t('desc.searchPlaceholder', 'Type User ID or @username...')}
+            </p>
           </div>
-          <p className="text-xs md:text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-            {t('desc.searchPlaceholder', 'Type User ID or @username...')}
-          </p>
+
+          {onOpenQrScanner && (
+            <button
+              type="button"
+              onClick={onOpenQrScanner}
+              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 font-semibold text-xs transition-all active:scale-95 cursor-pointer shrink-0"
+            >
+              <QrCode className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>Scan QR</span>
+            </button>
+          )}
         </div>
 
         {/* Search Input */}

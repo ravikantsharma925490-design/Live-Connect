@@ -24,7 +24,11 @@ import {
   Trash2,
   Flag,
   Lock,
+  MoreVertical,
+  QrCode,
+  Share2,
 } from 'lucide-react';
+import { ShareProfileModal } from './ShareProfileModal';
 import { Profile, SelfProfileMeta, UserRelationStatus } from '@/src/types';
 import { cn, formatJoinedYear } from '@/src/lib/utils';
 import { checkUsernameAvailability } from '@/src/hooks/useAuth';
@@ -71,6 +75,7 @@ interface ProfileModalProps {
   onStartVideoCall?: (user: Profile) => void;
   onReportUser?: (user: Profile) => void;
   isUserOnline?: (profile?: Profile | null) => boolean;
+  onOpenQrScanner?: () => void;
 }
 
 export const COUNTRIES = WORLD_COUNTRIES;
@@ -109,6 +114,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   onStartVideoCall,
   onReportUser,
   isUserOnline,
+  onOpenQrScanner,
 }) => {
   const { t } = useLanguage();
   const targetUser = viewingProfile || currentUser;
@@ -134,6 +140,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showBlockConfirm, setShowBlockConfirm] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
 
   // Follows List Modal state
   const [showFollowsModal, setShowFollowsModal] = useState(false);
@@ -332,6 +340,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setAge(selfMeta?.age ? String(selfMeta.age) : '');
       setErrorMessage(null);
     }
+    if (!isOpen) {
+      setMenuOpen(false);
+      setShowShareModal(false);
+    }
     prevOpenRef.current = isOpen;
   }, [currentUser?.id, isEditingSelf, isOpen, selfMeta?.phoneNumber, selfMeta?.age]);
 
@@ -482,7 +494,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       )}
       <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 w-full max-w-lg rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
         {/* Header */}
-        <div className="flex items-center justify-between p-4 px-6 border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-800/40">
+        <div className="flex items-center justify-between p-4 px-6 border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-800/40 relative">
           <h3 className="font-bold text-base text-neutral-900 dark:text-neutral-100 flex items-center gap-2">
             <User className="w-5 h-5 text-blue-600 dark:text-blue-400" />
             <span>
@@ -491,13 +503,102 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 : t('title.userProfile', 'User Profile')}
             </span>
           </h3>
-          <button
-            onClick={onClose}
-            aria-label={t('action.close', 'Close')}
-            className="p-1.5 rounded-xl hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200 transition-colors"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {isEditingSelf ? (
+              <button
+                type="button"
+                onClick={() => setShowShareModal(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 text-xs font-semibold transition-colors cursor-pointer"
+                title="Share Profile"
+              >
+                <QrCode className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>Share Profile</span>
+              </button>
+            ) : (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((prev) => !prev)}
+                  aria-label="Profile options"
+                  className="p-1.5 rounded-xl hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-500 hover:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200 transition-colors cursor-pointer"
+                >
+                  <MoreVertical className="w-5 h-5" />
+                </button>
+
+                {menuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-30"
+                      onClick={() => setMenuOpen(false)}
+                    />
+                    <div className="absolute end-0 mt-1.5 w-48 rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xl py-1.5 z-40">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setShowShareModal(true);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Share2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                        <span>Share Profile</span>
+                      </button>
+
+                      {onReportUser && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onClose();
+                            onReportUser(targetUser);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <Flag className="w-4 h-4" />
+                          <span>{t('action.reportUser', 'Report User')}</span>
+                        </button>
+                      )}
+
+                      {(onBlock || onUnblock) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            if (relationStatus?.isBlockedByMe) {
+                              void handleBlockToggle();
+                            } else {
+                              setShowBlockConfirm(true);
+                            }
+                          }}
+                          className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          {relationStatus?.isBlockedByMe ? (
+                            <>
+                              <ShieldCheck className="w-4 h-4" />
+                              <span>{t('action.unblock', 'Unblock')}</span>
+                            </>
+                          ) : (
+                            <>
+                              <ShieldAlert className="w-4 h-4" />
+                              <span>{t('action.block', 'Block')}</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            <button
+              onClick={onClose}
+              aria-label={t('action.close', 'Close')}
+              className="p-1.5 rounded-xl hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Content */}
@@ -1303,6 +1404,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           followingCount={typeof followingCount === 'number' ? followingCount : relationStatus?.followingCount}
         />
       )}
+      {/* Reusable Share Profile + QR Modal (uses Screen A when viewing own profile) */}
+      <ShareProfileModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        userId={targetUser.id}
+        username={targetUser.username}
+        displayName={targetUser.display_name}
+        avatarUrl={targetUser.avatar_url}
+        isVerified={Boolean(targetUser.is_verified)}
+        currentUserId={currentUser?.id}
+        isOwnProfile={isEditingSelf}
+        onScanQr={onOpenQrScanner}
+      />
     </div>
   );
 };

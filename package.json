@@ -36,6 +36,7 @@
     "express": "^4.21.2",
     "firebase": "^13.4.0",
     "geoip-lite": "^2.0.3",
+    "jsqr": "^1.4.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "nodemailer": "^10.0.7",

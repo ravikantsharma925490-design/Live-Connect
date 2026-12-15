@@ -25,6 +25,7 @@ import { IncomingCallModal } from '@/src/components/calls/IncomingCallModal';
 import { AudioCallScreen } from '@/src/components/calls/AudioCallScreen';
 import { VideoCallScreen } from '@/src/components/calls/VideoCallScreen';
 import { ProfileModal } from '@/src/components/profile/ProfileModal';
+import { QrScannerModal } from '@/src/components/profile/QrScannerModal';
 import { RequestVerificationModal } from '@/src/components/profile/RequestVerificationModal';
 import { SettingsModal } from '@/src/components/settings/SettingsModal';
 import { BlockedUsersModal } from '@/src/components/settings/BlockedUsersModal';
@@ -57,6 +58,10 @@ import { initAppTheme, applyAppTheme } from '@/src/lib/theme';
 import { BubbleStylePickerModal } from '@/src/components/chat/BubbleStylePickerModal';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { getSecurityAlertsApi } from '@/src/lib/securityApi';
+import {
+  PENDING_PROFILE_LINK_STORAGE_KEY,
+  fetchResolvedProfileForLink,
+} from '@/src/lib/profileShare';
 import { Profile, UserReportSource } from '@/src/types';
 
 // Ensures the cinematic launch animation plays strictly once on cold app launch
@@ -298,6 +303,29 @@ function LiveConnectApp() {
     return params.get('joinFamily')?.trim() || null;
   });
 
+  // Detect ?profile=<userId> deep-link parameter (persist temporarily in sessionStorage while logged out)
+  const [pendingProfileUserId, setPendingProfileUserId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get('profile')?.trim();
+      if (fromUrl) {
+        sessionStorage.setItem(PENDING_PROFILE_LINK_STORAGE_KEY, fromUrl);
+        return fromUrl;
+      }
+      if (params.has('profile') && window.history?.replaceState) {
+        params.delete('profile');
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('profile');
+        window.history.replaceState({}, '', nextUrl.toString());
+      }
+      const fromSession = sessionStorage.getItem(PENDING_PROFILE_LINK_STORAGE_KEY)?.trim();
+      return fromSession || null;
+    } catch {
+      return null;
+    }
+  });
+
   // Active Tab: 1. Messages, 2. Search ID, 3. Calls, 4. Family, 5. Profile
   const [activeTab, setActiveTab] = useState<TabType>('messages');
 
@@ -363,6 +391,8 @@ function LiveConnectApp() {
   const [isRequestVerificationOpen, setIsRequestVerificationOpen] = useState(false);
   const [isBubblePickerOpen, setIsBubblePickerOpen] = useState(false);
   const [bubbleToast, setBubbleToast] = useState<string | null>(null);
+  const [profileLinkToast, setProfileLinkToast] = useState<string | null>(null);
+  const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
   const [showAddFriends, setShowAddFriends] = useState(false);
 
   useEffect(() => {
@@ -370,6 +400,13 @@ function LiveConnectApp() {
     const timer = setTimeout(() => setBubbleToast(null), 2600);
     return () => clearTimeout(timer);
   }, [bubbleToast]);
+
+  useEffect(() => {
+    if (!profileLinkToast) return;
+    const timer = setTimeout(() => setProfileLinkToast(null), 3200);
+    return () => clearTimeout(timer);
+  }, [profileLinkToast]);
+
   const [addFriendsInitialRequests, setAddFriendsInitialRequests] = useState(false);
   const [showLocationPrompt, setShowLocationPrompt] = useState(false);
   const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
@@ -429,6 +466,74 @@ function LiveConnectApp() {
     },
     [startCall, socialRelations.isBlocked]
   );
+
+  const stripProfileParamFromUrl = useCallback(() => {
+    if (typeof window === 'undefined' || !window.history?.replaceState) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('profile')) {
+      url.searchParams.delete('profile');
+      window.history.replaceState({}, '', url.toString());
+    }
+  }, []);
+
+  const openProfileByUserId = useCallback(
+    async (rawTargetId: string) => {
+      const targetId = String(rawTargetId || '').trim();
+      stripProfileParamFromUrl();
+      if (!targetId || !readyProfile) {
+        setProfileLinkToast('Profile not available');
+        return;
+      }
+
+      if (targetId === readyProfile.id) {
+        setIsSearchOpen(false);
+        setShowAddFriends(false);
+        setIsNotificationOpen(false);
+        setViewingProfile(null);
+        setIsProfileOpen(true);
+        return;
+      }
+
+      const resolved = await fetchResolvedProfileForLink(targetId, readyProfile, {
+        isBlocked: socialRelations.isBlocked,
+      });
+
+      if (!resolved.available || !resolved.profile) {
+        setProfileLinkToast('Profile not available');
+        return;
+      }
+
+      setIsSearchOpen(false);
+      setShowAddFriends(false);
+      setIsNotificationOpen(false);
+      setViewingProfile(resolved.profile);
+      setIsProfileOpen(true);
+    },
+    [readyProfile, socialRelations.isBlocked, stripProfileParamFromUrl]
+  );
+
+  useEffect(() => {
+    if (!readyProfile || needsCompleteProfile) return;
+    let storedId: string | null = null;
+    try {
+      storedId = sessionStorage.getItem(PENDING_PROFILE_LINK_STORAGE_KEY)?.trim() || null;
+    } catch {}
+    const targetId = pendingProfileUserId || storedId;
+    if (!targetId) return;
+
+    setPendingProfileUserId(null);
+    try {
+      sessionStorage.removeItem(PENDING_PROFILE_LINK_STORAGE_KEY);
+    } catch {}
+    stripProfileParamFromUrl();
+    void openProfileByUserId(targetId);
+  }, [
+    readyProfile,
+    needsCompleteProfile,
+    pendingProfileUserId,
+    openProfileByUserId,
+    stripProfileParamFromUrl,
+  ]);
 
   // Calculate total unread messages count (active open chat messages are only excluded if currently viewing messages tab)
   const totalUnreadCount = useMemo(() => {
@@ -900,6 +1005,7 @@ function LiveConnectApp() {
             onReportUser={(peer) => {
               setReportingTarget({ user: peer, source: 'search' });
             }}
+            onOpenQrScanner={() => setIsQrScannerOpen(true)}
           />
         )}
 
@@ -991,6 +1097,7 @@ function LiveConnectApp() {
             unreadSecurityAlertsCount={unreadSecurityAlertsCount}
             onSecurityAlertsCountChange={setUnreadSecurityAlertsCount}
             onSaveLoginInfoToggleChanged={refreshSavedLoginHint}
+            onOpenQrScanner={() => setIsQrScannerOpen(true)}
           />
         )}
       </main>
@@ -1194,6 +1301,7 @@ function LiveConnectApp() {
         onReportUser={(peer) => {
           setReportingTarget({ user: peer, source: 'profile' });
         }}
+        onOpenQrScanner={() => setIsQrScannerOpen(true)}
       />
 
       <ReportUserModal
@@ -1266,6 +1374,7 @@ function LiveConnectApp() {
           setIsProfileOpen(true);
         }}
         initialShowRequests={addFriendsInitialRequests}
+        onOpenQrScanner={() => setIsQrScannerOpen(true)}
       />
 
       <LocationPermissionPromptModal
@@ -1324,11 +1433,27 @@ function LiveConnectApp() {
         }}
       />
 
+      <QrScannerModal
+        isOpen={isQrScannerOpen}
+        onClose={() => setIsQrScannerOpen(false)}
+        onDetectedUserId={(detectedId) => {
+          void openProfileByUserId(detectedId);
+        }}
+      />
+
       {bubbleToast && (
         <Toast
           type="success"
           message={bubbleToast}
           onClose={() => setBubbleToast(null)}
+        />
+      )}
+
+      {profileLinkToast && (
+        <Toast
+          type="error"
+          message={profileLinkToast}
+          onClose={() => setProfileLinkToast(null)}
         />
       )}
 

@@ -18,8 +18,10 @@ import {
   Lock,
   MapPin,
   Menu,
+  QrCode,
 } from 'lucide-react';
 import { Profile } from '@/src/types';
+import { ShareProfileModal } from '../profile/ShareProfileModal';
 import { cn, formatJoinedYear } from '@/src/lib/utils';
 import { UserAvatar } from '../ui/UserAvatar';
 import { VerifiedBadge } from '../ui/VerifiedBadge';
@@ -70,6 +72,7 @@ interface ProfileTabProps {
   unreadSecurityAlertsCount?: number;
   onSecurityAlertsCountChange?: (count: number) => void;
   onSaveLoginInfoToggleChanged?: () => void;
+  onOpenQrScanner?: () => void;
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({
@@ -99,6 +102,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   unreadSecurityAlertsCount = 0,
   onSecurityAlertsCountChange,
   onSaveLoginInfoToggleChanged,
+  onOpenQrScanner,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
@@ -114,6 +118,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   const [showSettingsPrivacy, setShowSettingsPrivacy] = useState(false);
   const [showFollowsModal, setShowFollowsModal] = useState(false);
   const [followsListInitialTab, setFollowsListInitialTab] = useState<'followers' | 'following'>('followers');
+  const [showShareProfile, setShowShareProfile] = useState(false);
 
   const [showSignOutConfirm, setShowSignOutConfirm] = useState<boolean>(false);
   const [showHelpCenter, setShowHelpCenter] = useState<boolean>(() => {
@@ -303,8 +308,8 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
       ) : (
         <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden">
           {/* Header */}
-          <header className="p-4 md:p-6 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between shadow-xs">
-            <div>
+          <header className="p-4 md:p-6 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+            <div className="min-w-0">
               <h2 className="text-xl md:text-2xl font-extrabold text-neutral-900 dark:text-neutral-100 tracking-tight flex items-center gap-2.5">
                 <User className="w-6 h-6 text-blue-600 dark:text-blue-400" />
                 <span>{t('title.myProfile', 'My Profile')}</span>
@@ -317,10 +322,19 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 onClick={onEditProfile}
-                className="flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs shadow-md shadow-blue-500/20 transition-all hover:scale-105 active:scale-95 cursor-pointer"
+                className="flex items-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs shadow-md shadow-blue-500/20 transition-all hover:scale-105 active:scale-95 cursor-pointer"
               >
                 <Edit3 className="w-4 h-4" />
                 <span>{t('action.editProfile', 'Edit Profile')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowShareProfile(true)}
+                className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 rounded-2xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 font-semibold text-xs transition-all active:scale-95 cursor-pointer"
+              >
+                <QrCode className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>Share Profile</span>
               </button>
 
               <button
@@ -889,6 +903,19 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           followingCount={followingCount}
         />
       )}
+      {/* Share Own Profile & QR Modal */}
+      <ShareProfileModal
+        isOpen={showShareProfile}
+        onClose={() => setShowShareProfile(false)}
+        userId={currentUser.id}
+        username={currentUser.username}
+        displayName={currentUser.display_name}
+        avatarUrl={currentUser.avatar_url}
+        isVerified={Boolean(currentUser.is_verified)}
+        currentUserId={currentUser.id}
+        isOwnProfile={true}
+        onScanQr={onOpenQrScanner}
+      />
     </>
   );
 };
