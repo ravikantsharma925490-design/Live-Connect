@@ -4,7 +4,7 @@ import { createRequire } from 'module';
 import type express from 'express';
 import nodemailer from 'nodemailer';
 import dns from 'dns';
-import { db, generateId, getAppSetting, setAppSetting } from './db';
+import { db, generateId, getAppSetting, setAppSetting, getDeterministicProjectSecret } from './db';
 import { getClientIpFromRequest, lookupIpGeo } from './friendsHelpers';
 import { fsRestGetDoc, fsRestSetOrPatchDoc } from './firestoreRest';
 
@@ -89,11 +89,6 @@ export function getSecurityHmacSecret(readEnv?: ReadEnvFn): string {
     cachedSecurityHmacSecret = fromEnv;
     return cachedSecurityHmacSecret;
   }
-  const existing = getAppSetting('otp_hmac_secret', '');
-  if (existing && existing.length >= 32) {
-    cachedSecurityHmacSecret = existing;
-    return cachedSecurityHmacSecret;
-  }
   const encKey = (
     (readEnv ? readEnv('TWO_STEP_ENC_KEY') : '') ||
     process.env.TWO_STEP_ENC_KEY ||
@@ -106,9 +101,7 @@ export function getSecurityHmacSecret(readEnv?: ReadEnvFn): string {
       .digest('hex');
     return cachedSecurityHmacSecret;
   }
-  const generated = crypto.randomBytes(32).toString('hex');
-  setAppSetting('otp_hmac_secret', generated, 'system');
-  cachedSecurityHmacSecret = generated;
+  cachedSecurityHmacSecret = getDeterministicProjectSecret('liveconnect-security-hmac-v1');
   return cachedSecurityHmacSecret;
 }
 

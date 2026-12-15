@@ -1,4 +1,4 @@
-import { getAuthHeaders } from '@/src/lib/authHeader';
+import { getAuthHeaders, syncRefreshedSessionToken } from '@/src/lib/authHeader';
 import { getClientDeviceId } from '@/src/lib/deviceId';
 import { getCachedDeviceLabel, getClientPlatform } from '@/src/lib/passkeyClient';
 import {
@@ -39,6 +39,7 @@ async function fetchWithTimeout(
 
 async function parseJsonResponse(res: Response): Promise<any> {
   const data = await res.json().catch(() => ({}));
+  syncRefreshedSessionToken(res, data?.sessionToken);
   if (res.status === 401 && data?.code === 'FORCE_LOGOUT' && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('liveconnect_force_logout'));
   }

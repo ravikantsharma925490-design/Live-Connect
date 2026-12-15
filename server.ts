@@ -24,6 +24,10 @@ import {
   deleteSessionToken,
   restoreFirebaseSessionRow,
   getSessionSigningSecret,
+  getDeterministicProjectSecret,
+  verifySignedSessionToken,
+  isSessionTokenRevoked,
+  hydrateWipedUserAndProfileFromSignedPayload,
   findPermanentBanByIdentifier,
   findUserByEmail,
   findUserById,
@@ -31,6 +35,7 @@ import {
   getProfileByUsername,
   getProfileBubbleStyle,
   updateProfileBubbleStyle,
+  refreshSessionTokenForUserProfile,
   refreshSessionTokenForBubbleStyle,
   findOtherUserByPhone,
   upsertProfile,
@@ -78,7 +83,7 @@ import {
 } from './server/cloudinaryService';
 import { createFamilyRouter } from './server/familyRoutes';
 import { createAdminRouter, FirebaseJwtClaims } from './server/adminRoutes';
-import { fsRestSetOrPatchDoc } from './server/firestoreRest';
+import { fsRestGetDoc, fsRestSetOrPatchDoc } from './server/firestoreRest';
 import {
   normalizePhoneToE164,
   computePhoneHash,
@@ -371,11 +376,6 @@ function getOtpHmacSecret(): string {
     cachedOtpHmacSecret = fromEnv;
     return cachedOtpHmacSecret;
   }
-  const existing = getAppSetting('otp_hmac_secret', '');
-  if (existing && existing.length >= 32) {
-    cachedOtpHmacSecret = existing;
-    return cachedOtpHmacSecret;
-  }
   const encKey = (readEnvSetting('TWO_STEP_ENC_KEY') || process.env.TWO_STEP_ENC_KEY || '').trim();
   if (encKey.length >= 16) {
     cachedOtpHmacSecret = crypto
@@ -384,9 +384,7 @@ function getOtpHmacSecret(): string {
       .digest('hex');
     return cachedOtpHmacSecret;
   }
-  const generated = crypto.randomBytes(32).toString('hex');
-  setAppSetting('otp_hmac_secret', generated, 'system');
-  cachedOtpHmacSecret = generated;
+  cachedOtpHmacSecret = getDeterministicProjectSecret('liveconnect-otp-hmac-v1');
   return cachedOtpHmacSecret;
 }
 
@@ -974,40 +972,209 @@ function ensureFirebaseUserRowSynced(claims: FirebaseJwtClaims): DbUserRow | und
       );
       userRow = findUserById(userRow.id) || userRow;
     }
-
-    const existingProfile = db.prepare('SELECT id FROM profiles WHERE id = ?').get(userRow.id);
-    if (!existingProfile) {
-      const baseUsername = (cleanEmail.split('@')[0] || `user_${userRow.id.slice(0, 6)}`)
-        .toLowerCase()
-        .replace(/[^a-z0-9_]/g, '');
-      let safeUsername = baseUsername || `user_${userRow.id.slice(0, 6)}`;
-      let suffix = 1;
-      while (getProfileByUsername(safeUsername)) {
-        safeUsername = `${baseUsername}_${suffix++}`;
-      }
-      const displayName = claims.name || cleanEmail.split('@')[0] || safeUsername;
-      try {
-        upsertProfile({
-          id: userRow.id,
-          username: safeUsername,
-          display_name: displayName,
-          email: cleanEmail || null,
-          avatar_url: claims.picture || null,
-          bio: 'Hey there! I am using LiveConnect.',
-          gender: 'prefer_not_to_say',
-          country: 'India',
-          is_private: 0,
-          find_friends_enabled: 1,
-          use_my_location: 1,
-          bubble_style: 'bubble_classic',
-          is_online: true,
-          last_seen: nowIso,
-        });
-      } catch {}
-    }
   }
 
   return userRow;
+}
+
+const firestoreHydrationInFlight = new Map<string, Promise<DbProfileRow | null>>();
+const missingFirestoreProfileCache = new Map<string, number>();
+
+async function hydrateFirebaseProfileFromFirestore(
+  firebaseIdToken: string | null | undefined,
+  userId: string,
+  firestoreUid?: string | null,
+  headerSessionToken?: string | null
+): Promise<DbProfileRow | null> {
+  if (!userId) return null;
+
+  const existingProf = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+    | DbProfileRow
+    | undefined;
+  if (existingProf && existingProf.username && existingProf.phone_number && Number(existingProf.age) >= 18) {
+    missingFirestoreProfileCache.delete(userId);
+    return existingProf;
+  }
+
+  if (!existingProf && headerSessionToken && headerSessionToken.startsWith('lcs1.')) {
+    const parsed = verifySignedSessionToken(headerSessionToken);
+    if (parsed && parsed.uid === userId && !isSessionTokenRevoked(headerSessionToken, userId, parsed.iat * 1000)) {
+      hydrateWipedUserAndProfileFromSignedPayload(parsed, userId);
+      const afterTokenHydrate = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+        | DbProfileRow
+        | undefined;
+      if (
+        afterTokenHydrate &&
+        afterTokenHydrate.username &&
+        afterTokenHydrate.phone_number &&
+        Number(afterTokenHydrate.age) >= 18
+      ) {
+        missingFirestoreProfileCache.delete(userId);
+        serverProfilesStore.set(userId, afterTokenHydrate);
+        if (afterTokenHydrate.username) registeredUsernames.set(afterTokenHydrate.username.toLowerCase(), userId);
+        return afterTokenHydrate;
+      }
+    }
+  }
+
+  if (!firebaseIdToken || firebaseIdToken.split('.').length !== 3) {
+    return existingProf || null;
+  }
+
+  const missedAt = missingFirestoreProfileCache.get(userId) || 0;
+  if (missedAt && Date.now() - missedAt < 15_000) {
+    return existingProf || null;
+  }
+
+  const cacheKey = `${userId}:${firestoreUid || userId}`;
+  const inFlight = firestoreHydrationInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const job = (async (): Promise<DbProfileRow | null> => {
+    try {
+      const targetFsUid = firestoreUid || userId;
+      const [pubDoc, privDoc] = await Promise.all([
+        fsRestGetDoc(firebaseIdToken, `public_profiles/${targetFsUid}`).catch(() => null),
+        fsRestGetDoc(firebaseIdToken, `users/${targetFsUid}/private/info`).catch(() => null),
+      ]);
+
+      const currentUser = findUserById(userId);
+      const nowIso = new Date().toISOString();
+
+      if (currentUser && privDoc) {
+        const cleanEmail = String(privDoc.email || currentUser.email || '').trim().toLowerCase();
+        const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL;
+        const nextRole = isSuperAdmin
+          ? 'admin'
+          : typeof privDoc.role === 'string' && ['user', 'moderator', 'admin'].includes(privDoc.role)
+            ? privDoc.role
+            : currentUser.role || 'user';
+        const nextAdminRole = isSuperAdmin
+          ? 'super_admin'
+          : typeof privDoc.adminRole === 'string' &&
+              ['none', 'moderator', 'admin', 'super_admin'].includes(privDoc.adminRole)
+            ? privDoc.adminRole
+            : currentUser.admin_role || 'none';
+        const nextVerified = privDoc.isVerified || pubDoc?.isVerified || currentUser.is_verified ? 1 : 0;
+        const nextForceLogoutAfter =
+          typeof privDoc.forceLogoutAfter === 'string' && privDoc.forceLogoutAfter
+            ? privDoc.forceLogoutAfter
+            : currentUser.force_logout_after || null;
+
+        db.prepare(
+          `UPDATE users SET
+             role = ?,
+             admin_role = ?,
+             is_verified = ?,
+             force_logout_after = COALESCE(?, force_logout_after),
+             updated_at = ?
+           WHERE id = ?`
+        ).run(nextRole, nextAdminRole, nextVerified, nextForceLogoutAfter, nowIso, userId);
+      }
+
+      const rawUsername = String(pubDoc?.username || existingProf?.username || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '');
+
+      if (!rawUsername && !existingProf) {
+        missingFirestoreProfileCache.set(userId, Date.now());
+        return null;
+      }
+
+      let safeUsername = rawUsername || existingProf?.username || `user_${userId.slice(0, 8)}`;
+      const usernameOwner = getProfileByUsername(safeUsername);
+      if (usernameOwner && usernameOwner.id !== userId) {
+        safeUsername = `${safeUsername}_${userId.slice(0, 4)}`.slice(0, 32);
+      }
+
+      const rawPhoneStr = privDoc?.phoneNumber ? String(privDoc.phoneNumber).trim() : '';
+      const normalizedPhone = rawPhoneStr
+        ? normalizePhoneToE164(rawPhoneStr, '') || (rawPhoneStr.startsWith('+') ? rawPhoneStr : null)
+        : existingProf?.phone_number || null;
+      const phoneHash = normalizedPhone ? computePhoneHash(normalizedPhone) : existingProf?.phone_hash || null;
+      const rawAge = privDoc?.age !== undefined && privDoc?.age !== null ? Number(privDoc.age) : existingProf?.age ?? null;
+      const validAge = rawAge !== null && Number.isFinite(rawAge) && rawAge >= 18 ? Math.floor(rawAge) : existingProf?.age ?? null;
+
+      const bubbleCandidate =
+        typeof pubDoc?.bubbleStyle === 'string' && isValidBubbleId(pubDoc.bubbleStyle)
+          ? pubDoc.bubbleStyle
+          : existingProf?.bubble_style;
+
+      let upsertedFormatted: ReturnType<typeof upsertProfile>;
+      try {
+        upsertedFormatted = upsertProfile({
+          id: userId,
+          username: safeUsername,
+          display_name:
+            (pubDoc?.displayName ? String(pubDoc.displayName).trim() : null) ||
+            existingProf?.display_name ||
+            safeUsername,
+          avatar_url:
+            pubDoc?.avatarUrl !== undefined ? pubDoc.avatarUrl || null : existingProf?.avatar_url ?? null,
+          bio:
+            pubDoc?.bio !== undefined && pubDoc.bio !== null
+              ? String(pubDoc.bio)
+              : existingProf?.bio ?? 'Hey there! I am using LiveConnect.',
+          gender: pubDoc?.gender !== undefined ? pubDoc.gender || null : existingProf?.gender ?? null,
+          country: pubDoc?.country !== undefined ? pubDoc.country || null : existingProf?.country ?? null,
+          email: (privDoc?.email ? String(privDoc.email).trim().toLowerCase() : null) || existingProf?.email || currentUser?.email || null,
+          phone_number: normalizedPhone,
+          phone_hash: phoneHash,
+          age: validAge,
+          is_private: pubDoc?.isPrivate !== undefined ? Boolean(pubDoc.isPrivate) : existingProf?.is_private,
+          bubble_style: bubbleCandidate,
+          is_verified: Boolean(pubDoc?.isVerified || privDoc?.isVerified || existingProf?.is_verified || currentUser?.is_verified),
+          cloudinary_public_id:
+            pubDoc?.cloudinaryPublicId !== undefined ? pubDoc.cloudinaryPublicId || null : existingProf?.cloudinary_public_id ?? null,
+          b2_file_id: pubDoc?.b2FileId !== undefined ? pubDoc.b2FileId || null : existingProf?.b2_file_id ?? null,
+          b2_file_name: pubDoc?.b2FileName !== undefined ? pubDoc.b2FileName || null : existingProf?.b2_file_name ?? null,
+        });
+      } catch (dbErr: any) {
+        if (String(dbErr?.message || '').toUpperCase().includes('UNIQUE')) {
+          upsertedFormatted = upsertProfile({
+            id: userId,
+            username: safeUsername,
+            display_name:
+              (pubDoc?.displayName ? String(pubDoc.displayName).trim() : null) ||
+              existingProf?.display_name ||
+              safeUsername,
+            avatar_url:
+              pubDoc?.avatarUrl !== undefined ? pubDoc.avatarUrl || null : existingProf?.avatar_url ?? null,
+            bio:
+              pubDoc?.bio !== undefined && pubDoc.bio !== null
+                ? String(pubDoc.bio)
+                : existingProf?.bio ?? 'Hey there! I am using LiveConnect.',
+            gender: pubDoc?.gender !== undefined ? pubDoc.gender || null : existingProf?.gender ?? null,
+            country: pubDoc?.country !== undefined ? pubDoc.country || null : existingProf?.country ?? null,
+            email: (privDoc?.email ? String(privDoc.email).trim().toLowerCase() : null) || existingProf?.email || currentUser?.email || null,
+            age: validAge,
+            is_private: pubDoc?.isPrivate !== undefined ? Boolean(pubDoc.isPrivate) : existingProf?.is_private,
+            bubble_style: bubbleCandidate,
+            is_verified: Boolean(pubDoc?.isVerified || privDoc?.isVerified || existingProf?.is_verified || currentUser?.is_verified),
+          });
+        } else {
+          throw dbErr;
+        }
+      }
+
+      if (upsertedFormatted) {
+        serverProfilesStore.set(userId, upsertedFormatted);
+        if (upsertedFormatted.username) registeredUsernames.set(upsertedFormatted.username.toLowerCase(), userId);
+      }
+      const savedRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+        | DbProfileRow
+        | undefined;
+      return savedRow || existingProf || null;
+    } catch {
+      return existingProf || null;
+    } finally {
+      firestoreHydrationInFlight.delete(cacheKey);
+    }
+  })();
+
+  firestoreHydrationInFlight.set(cacheKey, job);
+  return job;
 }
 
 const APPEAL_ALLOWED_API_PATHS = new Set([
@@ -1071,6 +1238,7 @@ app.use('/api', async (req, res, next) => {
     if (!isMediaServe) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Access-Control-Expose-Headers', 'X-Refreshed-Session-Token');
     }
     const isMaintenanceBypass = MAINTENANCE_BYPASS_PATHS.has(reqPath) || isMediaServe;
 
@@ -1144,30 +1312,50 @@ app.use('/api', async (req, res, next) => {
       reqPath !== '/auth/firebase-session' &&
       reqPath !== '/health'
     ) {
-      const fbIssuedMs = fbClaims.authTime
-        ? fbClaims.authTime * 1000
-        : fbClaims.iat
-          ? fbClaims.iat * 1000
-          : undefined;
+      const fbAuthTimeMs = fbClaims.authTime ? fbClaims.authTime * 1000 : undefined;
+      const fbIssuedMs = fbAuthTimeMs || (fbClaims.iat ? fbClaims.iat * 1000 : undefined);
       const restored = restoreFirebaseSessionRow(
         headerSessionToken,
         uid,
         parseDeviceInfoFromRequest(req),
         getRequestDeviceId(req),
-        fbIssuedMs
+        fbIssuedMs,
+        fbAuthTimeMs
       );
-      if (!restored.ok) {
+      if (!restored.ok && restored.revoked) {
         return res.status(401).json({
           error: 'Your session has ended. Please sign in again.',
           code: 'FORCE_LOGOUT',
         });
       }
-      restoredHeaderSessionToken = restored.token;
+      if (restored.ok) {
+        restoredHeaderSessionToken = restored.token;
+        if (restored.replaced && restored.token) {
+          res.setHeader('X-Refreshed-Session-Token', restored.token);
+        }
+      }
     }
 
     if (fbClaims?.emailVerified && !liveRow.email_confirmed) {
       markUserEmailLinkConfirmed(liveRow.id);
       liveRow = findUserById(liveRow.id) || liveRow;
+    }
+
+    // Lazily hydrate wiped SQLite profile from Firestore on any Firebase API request if not already complete
+    if (fbClaims && reqPath !== '/auth/logout' && reqPath !== '/auth/firebase-session' && reqPath !== '/health') {
+      try {
+        const profCheck = db
+          .prepare('SELECT id, phone_number, age FROM profiles WHERE id = ? LIMIT 1')
+          .get(uid) as { id?: string; phone_number?: string | null; age?: number | null } | undefined;
+        if (!profCheck || !profCheck.phone_number || !profCheck.age || Number(profCheck.age) < 18) {
+          await hydrateFirebaseProfileFromFirestore(
+            token,
+            uid,
+            fbClaims.uid,
+            restoredHeaderSessionToken || headerSessionToken || null
+          ).catch(() => null);
+        }
+      } catch {}
     }
 
     // Enforce server-side Force Logout timestamp (invalidates both SQLite sessions & older Firebase JWTs)
@@ -2894,6 +3082,13 @@ app.post('/api/auth/signup/complete', async (req, res) => {
     registeredUsernames.set(cleanUsername, claims.uid);
     db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(cleanEmail, 'signup');
 
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    const refreshedSessionToken = refreshSessionTokenForUserProfile(
+      (req as any).currentSessionToken || headerSessTok || null,
+      claims.uid
+    );
+
     return res.json({
       success: true,
       profile,
@@ -2901,6 +3096,7 @@ app.post('/api/auth/signup/complete', async (req, res) => {
       phoneNumber: e164Phone,
       phoneHash: phoneClaimKey,
       age: parsedAge,
+      ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to complete signup.' });
@@ -3290,17 +3486,64 @@ app.post('/api/auth/login-with-username', async (req, res) => {
       }
     }
 
-    if (!userRow) {
-      return res.status(401).json({ error: 'Invalid email/username or password.' });
-    }
-
     const firebaseApiKey = getFirebaseWebApiKey();
     let verifiedViaFirebase = false;
     let firebaseUserNotFound = false;
     let fbLoginIdToken: string | null = null;
     let fbLoginUid: string | null = null;
 
-    if (firebaseApiKey) {
+    if (!userRow && isEmail && firebaseApiKey) {
+      try {
+        const cleanEmailLogin = rawIdentifier.trim().toLowerCase();
+        const fbRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(firebaseApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: cleanEmailLogin,
+              password,
+              returnSecureToken: true,
+            }),
+          }
+        );
+        if (fbRes.ok) {
+          const fbJson = (await fbRes.json().catch(() => null)) as { idToken?: string; localId?: string } | null;
+          if (fbJson?.idToken && fbJson?.localId) {
+            const claims = await verifyFirebaseClaims(fbJson.idToken);
+            if (claims) {
+              userRow = ensureFirebaseUserRowSynced(claims);
+              if (userRow) {
+                verifiedViaFirebase = true;
+                fbLoginIdToken = fbJson.idToken;
+                fbLoginUid = fbJson.localId;
+                db.prepare('UPDATE users SET password_hash = ?, email_confirmed = 1, updated_at = ? WHERE id = ?').run(
+                  hashPassword(password),
+                  new Date().toISOString(),
+                  userRow.id
+                );
+                await hydrateFirebaseProfileFromFirestore(fbJson.idToken, userRow.id, fbJson.localId).catch(() => null);
+              }
+            }
+          }
+        } else {
+          const errJson = (await fbRes.json().catch(() => null)) as { error?: { message?: string } } | null;
+          const fbMsg = errJson?.error?.message || '';
+          if (fbMsg.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+            return res.status(429).json({ error: 'Too many failed login attempts. Please try again later or reset your password.' });
+          }
+          if (fbMsg.includes('USER_DISABLED')) {
+            return res.status(403).json({ error: 'This account has been disabled.' });
+          }
+        }
+      } catch {}
+    }
+
+    if (!userRow) {
+      return res.status(401).json({ error: 'Invalid email/username or password.' });
+    }
+
+    if (!verifiedViaFirebase && firebaseApiKey) {
       try {
         const fbRes = await fetch(
           `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(firebaseApiKey)}`,
@@ -3326,6 +3569,9 @@ app.post('/api/auth/login-with-username', async (req, res) => {
             new Date().toISOString(),
             userRow.id
           );
+          if (fbLoginIdToken && fbLoginUid) {
+            await hydrateFirebaseProfileFromFirestore(fbLoginIdToken, userRow.id, fbLoginUid).catch(() => null);
+          }
         } else {
           const errJson = (await fbRes.json().catch(() => null)) as { error?: { message?: string } } | null;
           const fbMsg = errJson?.error?.message || '';
@@ -3347,7 +3593,7 @@ app.post('/api/auth/login-with-username', async (req, res) => {
       } catch {
         firebaseUserNotFound = true;
       }
-    } else {
+    } else if (!verifiedViaFirebase) {
       firebaseUserNotFound = true;
     }
 
@@ -3898,12 +4144,25 @@ app.post('/api/auth/complete-onboarding', async (req, res) => {
     serverProfilesStore.set(targetUserId, profile);
     registeredUsernames.set(cleanUsername, targetUserId);
 
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    const candidateTok =
+      (req as any).currentSessionToken ||
+      headerSessTok ||
+      (token && token.startsWith('lcs1.') ? token : null);
+    const refreshedSessionToken = refreshSessionTokenForUserProfile(candidateTok, targetUserId, {
+      createIfMissing: Boolean(!candidateTok || !candidateTok.startsWith('lcs1.')),
+      deviceId: getRequestDeviceId(req),
+      meta: parseDeviceInfoFromRequest(req),
+    });
+
     return res.json({
       success: true,
       profile,
       phoneNumber: e164Phone,
       phoneHash: phoneClaimKey,
       age: parsedAge,
+      ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to save onboarding profile' });
@@ -3977,19 +4236,47 @@ app.post('/api/auth/update-profile', async (req, res) => {
     serverProfilesStore.set(targetUserId, profile);
     registeredUsernames.set(profile.username.toLowerCase(), targetUserId);
 
-    return res.json({ success: true, profile });
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    const candidateTok =
+      (req as any).currentSessionToken ||
+      headerSessTok ||
+      (token && token.startsWith('lcs1.') ? token : null);
+    const refreshedSessionToken = refreshSessionTokenForUserProfile(candidateTok, targetUserId, {
+      deviceId: getRequestDeviceId(req),
+      meta: parseDeviceInfoFromRequest(req),
+    });
+
+    return res.json({
+      success: true,
+      profile,
+      ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to update profile' });
   }
 });
 
 // 10b. Self Profile Meta, Required Profile Gate & Privacy/Location Settings
-app.get('/api/profile/self', requireAuth, (req, res) => {
+app.get('/api/profile/self', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
-    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    let raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
       | DbProfileRow
       | undefined;
+
+    if (!raw || !raw.phone_number || !raw.age || Number(raw.age) < 18) {
+      const fbToken = (req as any).firebaseAuthToken as string | null;
+      const fbUid = (req as any).firebaseUid as string | null;
+      await hydrateFirebaseProfileFromFirestore(fbToken, userId, fbUid || userId, headerSessTok || null).catch(
+        () => null
+      );
+      raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+        | DbProfileRow
+        | undefined;
+    }
 
     const hasPhoneNumber = Boolean(raw?.phone_number && String(raw.phone_number).trim().length >= 7);
     const hasValidAge = Boolean(raw?.age !== null && raw?.age !== undefined && Number(raw.age) >= 18);
@@ -4128,10 +4415,10 @@ app.post('/api/profile/complete-required', requireAuth, (req, res) => {
       updated = upsertProfile({
         id: userId,
         username: safeUsername,
-        display_name: raw?.display_name || displayName || safeUsername,
-        avatar_url: raw?.avatar_url !== undefined ? raw.avatar_url : avatarUrl ?? null,
-        gender: raw?.gender ?? gender ?? null,
-        country: raw?.country || country || ipGeo?.country || 'India',
+        display_name: (displayName ? String(displayName).trim() : null) || raw?.display_name || safeUsername,
+        avatar_url: avatarUrl !== undefined ? avatarUrl : raw?.avatar_url ?? null,
+        gender: gender !== undefined ? gender : raw?.gender ?? null,
+        country: (country ? String(country).trim() : null) || raw?.country || ipGeo?.country || 'India',
         email: raw?.email ?? userRow?.email ?? null,
         phone_number: e164Phone,
         phone_hash: phoneHash,
@@ -4155,12 +4442,20 @@ app.post('/api/profile/complete-required', requireAuth, (req, res) => {
     serverProfilesStore.set(userId, updated);
     if (updated.username) registeredUsernames.set(updated.username.toLowerCase(), userId);
 
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    const refreshedSessionToken = refreshSessionTokenForUserProfile(
+      (req as any).currentSessionToken || headerSessTok || null,
+      userId
+    );
+
     return res.json({
       success: true,
       profile: updated,
       phoneNumber: e164Phone,
       phoneHash: phoneClaimKey,
       previousPhoneHash,
+      ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
       selfMeta: {
         hasProfileRow: true,
         profileCompleted: true,
@@ -4258,12 +4553,20 @@ app.post('/api/profile/update-private', requireAuth, (req, res) => {
 
     serverProfilesStore.set(userId, updated);
 
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    const refreshedSessionToken = refreshSessionTokenForUserProfile(
+      (req as any).currentSessionToken || headerSessTok || null,
+      userId
+    );
+
     return res.json({
       success: true,
       profile: updated,
       phoneNumber: e164Phone,
       phoneHash: phoneClaimKey,
       previousPhoneHash,
+      ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
       selfMeta: {
         hasProfileRow: true,
         profileCompleted: true,
@@ -4395,6 +4698,13 @@ app.post('/api/profile/settings', requireAuth, (req, res) => {
       );
     }
 
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    const refreshedSessionToken = refreshSessionTokenForUserProfile(
+      (req as any).currentSessionToken || headerSessTok || null,
+      userId
+    );
+
     return res.json({
       success: true,
       profile: updatedProfile,
@@ -4402,6 +4712,7 @@ app.post('/api/profile/settings', requireAuth, (req, res) => {
       findFriendsEnabled: nextFindFriends,
       useMyLocation: nextUseLocation,
       acceptedRequesters,
+      ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to update profile settings' });
@@ -4797,6 +5108,18 @@ app.get('/api/auth/check-ban-status', async (req, res) => {
 
     const uid = (req as any).authUserId || (await verifyAuthToken(token));
     if (!uid) return res.status(401).json({ error: 'Not authenticated' });
+
+    const fbToken = (req as any).firebaseAuthToken as string | null;
+    if (fbToken) {
+      const headerSessTok =
+        typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+      await hydrateFirebaseProfileFromFirestore(
+        fbToken,
+        uid,
+        (req as any).firebaseUid || uid,
+        headerSessTok || null
+      ).catch(() => null);
+    }
 
     const liveRow = await resolveLiveUserRow(uid, syncProfileCacheAfterModeration);
     if (!liveRow) return res.status(401).json({ error: 'Not authenticated' });
@@ -10241,6 +10564,7 @@ app.use(
     syncProfileCacheAfterModeration,
     formatRuleLabel,
     ensureFirebaseUserRowSynced,
+    hydrateFirebaseProfileFromFirestore,
   })
 );
 

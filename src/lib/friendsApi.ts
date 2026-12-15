@@ -1,4 +1,4 @@
-import { getAuthHeaders } from './authHeader';
+import { getAuthHeaders, syncRefreshedSessionToken } from './authHeader';
 import type {
   ContactMatchResponse,
   FollowRequestItem,
@@ -9,8 +9,11 @@ import type {
 
 async function parseJsonSafe(res: Response) {
   try {
-    return await res.json();
+    const data = await res.json();
+    syncRefreshedSessionToken(res, data?.sessionToken);
+    return data;
   } catch {
+    syncRefreshedSessionToken(res, null);
     return {};
   }
 }

@@ -54,3 +54,24 @@ export async function getAuthHeaders(forceRefresh = false): Promise<Record<strin
 
   return deviceHeaders;
 }
+
+export function syncRefreshedSessionToken(
+  res?: Response | null,
+  bodySessionToken?: string | null
+): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const fromHeader = res?.headers?.get?.('x-refreshed-session-token')?.trim() || '';
+    const nextToken = (bodySessionToken && String(bodySessionToken).trim()) || fromHeader;
+    if (!nextToken) return null;
+    localStorage.setItem(SESSION_STORAGE_KEY, nextToken);
+    window.dispatchEvent(
+      new CustomEvent('liveconnect_session_token_refreshed', {
+        detail: { token: nextToken },
+      })
+    );
+    return nextToken;
+  } catch {
+    return null;
+  }
+}

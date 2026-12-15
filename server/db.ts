@@ -1195,10 +1195,12 @@ interface SignedSessionPayload {
   ec?: number;
   rl?: string;
   ar?: string;
+  iv?: number;
   pr?: string;
   un?: string;
   dn?: string;
   av?: string;
+  bi?: string;
   gn?: string;
   cn?: string;
   ipr?: number;
@@ -1210,7 +1212,7 @@ interface SignedSessionPayload {
 }
 
 let cachedSessionSecret: string | null = null;
-let warnedEphemeralSessionSecret = false;
+let cachedProjectConfigFingerprint: string | null = null;
 
 function readRawEnvOrDotEnv(key: string): string {
   const fromProc = (process.env[key] || '').trim();
@@ -1236,6 +1238,63 @@ function readRawEnvOrDotEnv(key: string): string {
   return '';
 }
 
+function getProjectConfigFingerprint(): string {
+  if (cachedProjectConfigFingerprint) return cachedProjectConfigFingerprint;
+  const parts: string[] = [];
+  const cfgCandidates = [
+    path.join(process.cwd(), 'firebase-applet-config.json'),
+    ...(typeof __dirname !== 'undefined'
+      ? [
+          path.resolve(__dirname, 'firebase-applet-config.json'),
+          path.resolve(__dirname, '..', 'firebase-applet-config.json'),
+        ]
+      : []),
+  ];
+  for (const cfgPath of cfgCandidates) {
+    try {
+      if (!fs.existsSync(cfgPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        projectId?: string;
+        appId?: string;
+        firestoreDatabaseId?: string;
+      };
+      if (parsed?.projectId || parsed?.appId) {
+        parts.push(
+          String(parsed.projectId || ''),
+          String(parsed.appId || ''),
+          String(parsed.firestoreDatabaseId || '(default)')
+        );
+        break;
+      }
+    } catch {}
+  }
+  if (parts.length === 0) {
+    const envProj =
+      readRawEnvOrDotEnv('FIREBASE_PROJECT_ID') ||
+      readRawEnvOrDotEnv('GOOGLE_CLOUD_PROJECT') ||
+      readRawEnvOrDotEnv('VITE_FIREBASE_PROJECT_ID') ||
+      readRawEnvOrDotEnv('APP_URL');
+    if (envProj) parts.push(envProj);
+  }
+  cachedProjectConfigFingerprint =
+    parts.filter(Boolean).join('|') || 'liveconnect-stable-default-project-key-v1';
+  return cachedProjectConfigFingerprint;
+}
+
+export function getDeterministicProjectSecret(domain = 'liveconnect-default-v1'): string {
+  const dedicatedKeys = ['SESSION_SECRET', 'TWO_STEP_ENC_KEY', 'OTP_HMAC_SECRET', 'PHONE_HASH_SECRET'];
+  for (const k of dedicatedKeys) {
+    const val = readRawEnvOrDotEnv(k);
+    if (val.length >= 16) {
+      return crypto.createHmac('sha256', val).update(domain).digest('hex');
+    }
+  }
+  return crypto
+    .createHmac('sha256', `lc_proj_v1:${getProjectConfigFingerprint()}`)
+    .update(domain)
+    .digest('hex');
+}
+
 export function getSessionSigningSecret(): string {
   if (cachedSessionSecret) return cachedSessionSecret;
 
@@ -1251,40 +1310,7 @@ export function getSessionSigningSecret(): string {
     }
   }
 
-  const secondarySecrets = [
-    readRawEnvOrDotEnv('SMTP_PASS'),
-    readRawEnvOrDotEnv('CLOUDINARY_API_SECRET'),
-    readRawEnvOrDotEnv('GEMINI_API_KEY'),
-  ].filter((v) => v.length >= 8);
-
-  if (secondarySecrets.length > 0) {
-    cachedSessionSecret = crypto
-      .createHmac('sha256', secondarySecrets.join('|'))
-      .update('liveconnect-session-signing-fallback-v1')
-      .digest('hex');
-    return cachedSessionSecret;
-  }
-
-  const row = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'session_signing_secret' LIMIT 1")
-    .get() as { value?: string } | undefined;
-  if (row?.value && row.value.length >= 32) {
-    cachedSessionSecret = row.value;
-    return cachedSessionSecret;
-  }
-
-  const generated = crypto.randomBytes(32).toString('hex');
-  db.prepare(
-    'INSERT OR REPLACE INTO app_settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)'
-  ).run('session_signing_secret', generated, 'system', new Date().toISOString());
-  cachedSessionSecret = generated;
-
-  if (!warnedEphemeralSessionSecret) {
-    warnedEphemeralSessionSecret = true;
-    console.warn(
-      '[LiveConnect Security] No SESSION_SECRET, TWO_STEP_ENC_KEY, OTP_HMAC_SECRET, or PHONE_HASH_SECRET found — generated an ephemeral SQLite session key. Set SESSION_SECRET or TWO_STEP_ENC_KEY so non-Firebase logins survive container wipes.'
-    );
-  }
+  cachedSessionSecret = getDeterministicProjectSecret('liveconnect-session-signing-v1');
   return cachedSessionSecret;
 }
 
@@ -1357,14 +1383,21 @@ export function verifySignedSessionToken(token: string): SignedSessionPayload | 
 export function isSessionTokenRevoked(
   token: string,
   userId?: string | null,
-  issuedAtMs?: number | null
+  issuedAtMs?: number | null,
+  firebaseAuthTimeMs?: number | null
 ): boolean {
   if (!token) return true;
   const tokHash = hashSessionTokenKey(token);
   const revRow = db
-    .prepare('SELECT 1 FROM revoked_sessions WHERE token_hash = ? LIMIT 1')
-    .get(tokHash) as { 1?: number } | undefined;
-  if (revRow) return true;
+    .prepare('SELECT revoked_at FROM revoked_sessions WHERE token_hash = ? LIMIT 1')
+    .get(tokHash) as { revoked_at?: string } | undefined;
+  if (revRow) {
+    const revokedMs = revRow.revoked_at ? Date.parse(revRow.revoked_at) : 0;
+    if (!firebaseAuthTimeMs || !Number.isFinite(revokedMs) || firebaseAuthTimeMs <= revokedMs + 2000) {
+      return true;
+    }
+    return false;
+  }
 
   const targetUid = userId || verifySignedSessionToken(token)?.uid;
   if (!targetUid) return false;
@@ -1380,16 +1413,21 @@ export function isSessionTokenRevoked(
     | undefined;
   if (!userRow) return false;
 
+  const effectiveIssuedMs =
+    issuedAtMs && firebaseAuthTimeMs
+      ? Math.max(issuedAtMs, firebaseAuthTimeMs)
+      : issuedAtMs || firebaseAuthTimeMs || 0;
+
   if (userRow.force_logout_after) {
     const cutoffMs = Date.parse(userRow.force_logout_after);
-    if (Number.isFinite(cutoffMs) && (!issuedAtMs || issuedAtMs < cutoffMs - 2000)) {
+    if (Number.isFinite(cutoffMs) && (!effectiveIssuedMs || effectiveIssuedMs < cutoffMs - 2000)) {
       return true;
     }
   }
 
   if (userRow.sessions_invalidated_before && tokHash !== userRow.sessions_exempt_hash) {
     const invMs = Date.parse(userRow.sessions_invalidated_before);
-    if (Number.isFinite(invMs) && (!issuedAtMs || issuedAtMs < invMs)) {
+    if (Number.isFinite(invMs) && (!effectiveIssuedMs || effectiveIssuedMs < invMs)) {
       return true;
     }
   }
@@ -1444,6 +1482,7 @@ export function createSessionForUser(
   if (userRow?.email_confirmed) payload.ec = 1;
   if (userRow?.role && userRow.role !== 'user') payload.rl = userRow.role;
   if (userRow?.admin_role && userRow.admin_role !== 'none') payload.ar = userRow.admin_role;
+  if (userRow?.is_verified || profileRow?.is_verified) payload.iv = 1;
   try {
     const md = userRow?.user_metadata ? JSON.parse(userRow.user_metadata) : null;
     if (md?.provider) payload.pr = String(md.provider).slice(0, 32);
@@ -1453,6 +1492,7 @@ export function createSessionForUser(
     payload.un = profileRow.username;
     payload.dn = (profileRow.display_name || profileRow.username).slice(0, 80);
     if (profileRow.avatar_url) payload.av = String(profileRow.avatar_url).slice(0, 512);
+    if (profileRow.bio) payload.bi = String(profileRow.bio).slice(0, 300);
     if (profileRow.gender) payload.gn = String(profileRow.gender).slice(0, 32);
     if (profileRow.country) payload.cn = String(profileRow.country).slice(0, 64);
     if (profileRow.is_private) payload.ipr = 1;
@@ -1510,34 +1550,101 @@ export function createSessionForUser(
   };
 }
 
-export function refreshSessionTokenForBubbleStyle(
+export function refreshSessionTokenForUserProfile(
   currentToken: string | null | undefined,
-  userId: string
+  userId: string,
+  options?: { createIfMissing?: boolean; deviceId?: string | null; meta?: SessionDeviceMeta }
 ): string | null {
-  if (!currentToken || !userId || !currentToken.startsWith('lcs1.')) {
+  if (!userId) return null;
+
+  if (!currentToken || !currentToken.startsWith('lcs1.')) {
+    if (options?.createIfMissing) {
+      return createSessionForUser(userId, 30, 'full', options.deviceId, options.meta).access_token;
+    }
     return null;
   }
+
   const parsed = verifySignedSessionToken(currentToken);
   if (!parsed || parsed.uid !== userId) {
+    if (options?.createIfMissing) {
+      return createSessionForUser(userId, 30, 'full', options.deviceId, options.meta).access_token;
+    }
     return null;
   }
   if (isSessionTokenRevoked(currentToken, userId, parsed.iat * 1000)) {
     return null;
   }
 
+  const userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(userId) as unknown as
+    | DbUserRow
+    | undefined;
   const profileRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
     | DbProfileRow
     | undefined;
-  const updatedPayload: SignedSessionPayload = { ...parsed };
-  const styleId =
-    profileRow?.bubble_style && isValidBubbleId(profileRow.bubble_style)
-      ? profileRow.bubble_style
-      : DEFAULT_BUBBLE_ID;
-  if (styleId && styleId !== DEFAULT_BUBBLE_ID) {
-    updatedPayload.bs = styleId;
-  } else {
-    delete updatedPayload.bs;
+
+  const updatedPayload: SignedSessionPayload = {
+    v: 1,
+    tid: parsed.tid || crypto.randomBytes(12).toString('hex'),
+    uid: userId,
+    sc: parsed.sc || 'full',
+    iat: parsed.iat,
+    exp: parsed.exp,
+  };
+
+  if (userRow?.email || parsed.em) updatedPayload.em = userRow?.email || parsed.em;
+  if (userRow?.email_confirmed || parsed.ec) updatedPayload.ec = 1;
+  if (userRow?.role && userRow.role !== 'user') updatedPayload.rl = userRow.role;
+  else if (!userRow && parsed.rl) updatedPayload.rl = parsed.rl;
+  if (userRow?.admin_role && userRow.admin_role !== 'none') updatedPayload.ar = userRow.admin_role;
+  else if (!userRow && parsed.ar) updatedPayload.ar = parsed.ar;
+  if (userRow?.is_verified || profileRow?.is_verified) updatedPayload.iv = 1;
+  try {
+    const md = userRow?.user_metadata ? JSON.parse(userRow.user_metadata) : null;
+    if (md?.provider) updatedPayload.pr = String(md.provider).slice(0, 32);
+    else if (parsed.pr) updatedPayload.pr = parsed.pr;
+  } catch {
+    if (parsed.pr) updatedPayload.pr = parsed.pr;
   }
+
+  if (profileRow?.username) {
+    updatedPayload.un = profileRow.username;
+    updatedPayload.dn = (profileRow.display_name || profileRow.username).slice(0, 80);
+    if (profileRow.avatar_url) updatedPayload.av = String(profileRow.avatar_url).slice(0, 512);
+    if (profileRow.bio) updatedPayload.bi = String(profileRow.bio).slice(0, 300);
+    if (profileRow.gender) updatedPayload.gn = String(profileRow.gender).slice(0, 32);
+    if (profileRow.country) updatedPayload.cn = String(profileRow.country).slice(0, 64);
+    if (profileRow.is_private) updatedPayload.ipr = 1;
+    const styleId =
+      profileRow.bubble_style && isValidBubbleId(profileRow.bubble_style)
+        ? profileRow.bubble_style
+        : DEFAULT_BUBBLE_ID;
+    if (styleId && styleId !== DEFAULT_BUBBLE_ID) {
+      updatedPayload.bs = styleId;
+    }
+    if (profileRow.phone_number && profileRow.age && Number(profileRow.age) >= 18) {
+      const encPriv = encryptSessionPriv({
+        p: String(profileRow.phone_number),
+        a: Number(profileRow.age),
+        ff: profileRow.find_friends_enabled !== 0 ? 1 : 0,
+        ul: profileRow.use_my_location !== 0 ? 1 : 0,
+      });
+      if (encPriv) updatedPayload.pv = encPriv;
+    }
+  } else {
+    if (parsed.un) updatedPayload.un = parsed.un;
+    if (parsed.dn) updatedPayload.dn = parsed.dn;
+    if (parsed.av) updatedPayload.av = parsed.av;
+    if (parsed.bi) updatedPayload.bi = parsed.bi;
+    if (parsed.gn) updatedPayload.gn = parsed.gn;
+    if (parsed.cn) updatedPayload.cn = parsed.cn;
+    if (parsed.ipr) updatedPayload.ipr = parsed.ipr;
+    if (parsed.bs) updatedPayload.bs = parsed.bs;
+    if (parsed.pv) updatedPayload.pv = parsed.pv;
+  }
+
+  if (parsed.did) updatedPayload.did = parsed.did;
+  if (parsed.dnm) updatedPayload.dnm = parsed.dnm;
+  if (parsed.pl) updatedPayload.pl = parsed.pl;
 
   const payloadB64 = Buffer.from(JSON.stringify(updatedPayload), 'utf8').toString('base64url');
   const sig = crypto
@@ -1550,16 +1657,45 @@ export function refreshSessionTokenForBubbleStyle(
   }
 
   try {
-    db.prepare('UPDATE sessions SET token = ? WHERE token = ? AND user_id = ?').run(
+    const info = db.prepare('UPDATE sessions SET token = ? WHERE token = ? AND user_id = ?').run(
       nextToken,
       currentToken,
       userId
     );
+    if (!info?.changes) {
+      const nowIso = new Date().toISOString();
+      const createdIso = new Date(parsed.iat * 1000).toISOString();
+      const expiresIso = new Date(parsed.exp * 1000).toISOString();
+      db.prepare(
+        `INSERT OR IGNORE INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        nextToken,
+        userId,
+        expiresIso,
+        createdIso,
+        parsed.sc || 'full',
+        options?.deviceId || parsed.did || null,
+        parsed.dnm || null,
+        parsed.pl || null,
+        options?.meta?.userAgent ? String(options.meta.userAgent).slice(0, 500) : null,
+        options?.meta?.ip ? String(options.meta.ip).slice(0, 64) : null,
+        options?.meta?.city ? String(options.meta.city).slice(0, 120) : null,
+        nowIso
+      );
+    }
   } catch {
     return null;
   }
 
   return nextToken;
+}
+
+export function refreshSessionTokenForBubbleStyle(
+  currentToken: string | null | undefined,
+  userId: string
+): string | null {
+  return refreshSessionTokenForUserProfile(currentToken, userId);
 }
 
 export function revokeAllSessionsForUser(userId: string) {
@@ -1621,8 +1757,12 @@ export function updateSessionLastActive(token: string, nowIso?: string) {
   } catch {}
 }
 
-function hydrateWipedUserAndProfileFromSignedPayload(parsed: SignedSessionPayload): DbUserRow | undefined {
-  let userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(parsed.uid) as unknown as
+export function hydrateWipedUserAndProfileFromSignedPayload(
+  parsed: SignedSessionPayload,
+  targetUserIdOverride?: string
+): DbUserRow | undefined {
+  const effectiveLookupUid = targetUserIdOverride || parsed.uid;
+  let userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(effectiveLookupUid) as unknown as
     | DbUserRow
     | undefined;
 
@@ -1635,39 +1775,40 @@ function hydrateWipedUserAndProfileFromSignedPayload(parsed: SignedSessionPayloa
       .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
       .get(cleanEmail) as unknown as DbUserRow | undefined;
 
-    if (existingByEmail && existingByEmail.id !== parsed.uid) {
-      return undefined;
+    if (existingByEmail) {
+      userRow = existingByEmail;
+    } else {
+      const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(parsed.ec);
+      const assignedAdminRole = isSuperAdmin ? 'super_admin' : parsed.ar || 'none';
+      const assignedRole = isSuperAdmin ? 'admin' : parsed.rl || 'user';
+      const metaObj: Record<string, any> = {
+        full_name: parsed.dn || parsed.un || cleanEmail.split('@')[0],
+        display_name: parsed.dn || parsed.un || cleanEmail.split('@')[0],
+        ...(parsed.av ? { avatar_url: parsed.av } : {}),
+        ...(parsed.pr ? { provider: parsed.pr } : {}),
+      };
+
+      db.prepare(
+        `INSERT OR IGNORE INTO users (
+          id, email, password_hash, email_confirmed, user_metadata, role, admin_role, is_verified, last_active_at, last_device_id, created_at, updated_at
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        effectiveLookupUid,
+        cleanEmail,
+        parsed.ec ? 1 : 0,
+        JSON.stringify(metaObj),
+        assignedRole,
+        assignedAdminRole,
+        parsed.iv ? 1 : 0,
+        nowIso,
+        parsed.did || null,
+        createdAtIso,
+        nowIso
+      );
+      userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(effectiveLookupUid) as unknown as
+        | DbUserRow
+        | undefined;
     }
-
-    const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(parsed.ec);
-    const assignedAdminRole = isSuperAdmin ? 'super_admin' : parsed.ar || 'none';
-    const assignedRole = isSuperAdmin ? 'admin' : parsed.rl || 'user';
-    const metaObj: Record<string, any> = {
-      full_name: parsed.dn || parsed.un || cleanEmail.split('@')[0],
-      display_name: parsed.dn || parsed.un || cleanEmail.split('@')[0],
-      ...(parsed.av ? { avatar_url: parsed.av } : {}),
-      ...(parsed.pr ? { provider: parsed.pr } : {}),
-    };
-
-    db.prepare(
-      `INSERT OR IGNORE INTO users (
-        id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, last_device_id, created_at, updated_at
-      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      parsed.uid,
-      cleanEmail,
-      parsed.ec ? 1 : 0,
-      JSON.stringify(metaObj),
-      assignedRole,
-      assignedAdminRole,
-      nowIso,
-      parsed.did || null,
-      createdAtIso,
-      nowIso
-    );
-    userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(parsed.uid) as unknown as
-      | DbUserRow
-      | undefined;
   }
 
   if (userRow && parsed.un) {
@@ -1676,29 +1817,40 @@ function hydrateWipedUserAndProfileFromSignedPayload(parsed: SignedSessionPayloa
       .get(userRow.id) as { id?: string } | undefined;
     if (!existingProf) {
       const priv = decryptSessionPriv(parsed.pv);
-      db.prepare(
-        `INSERT OR IGNORE INTO profiles (
-          id, username, display_name, avatar_url, gender, country, email, phone_number, age,
-          is_private, find_friends_enabled, use_my_location, bubble_style, is_online, last_seen, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
-      ).run(
-        userRow.id,
-        parsed.un,
-        parsed.dn || parsed.un,
-        parsed.av || null,
-        parsed.gn || null,
-        parsed.cn || null,
-        userRow.email || parsed.em || null,
-        priv?.p || null,
-        priv?.a ?? null,
-        parsed.ipr ? 1 : 0,
-        priv?.ff !== undefined ? priv.ff : 1,
-        priv?.ul !== undefined ? priv.ul : 1,
-        parsed.bs && isValidBubbleId(parsed.bs) ? parsed.bs : DEFAULT_BUBBLE_ID,
-        nowIso,
-        createdAtIso,
-        nowIso
-      );
+      let safeUsername = parsed.un;
+      const taken = db
+        .prepare('SELECT id FROM profiles WHERE LOWER(username) = LOWER(?) LIMIT 1')
+        .get(safeUsername) as { id?: string } | undefined;
+      if (taken && taken.id !== userRow.id) {
+        safeUsername = `${parsed.un}_${userRow.id.slice(0, 4)}`.slice(0, 32);
+      }
+      try {
+        db.prepare(
+          `INSERT OR IGNORE INTO profiles (
+            id, username, display_name, avatar_url, bio, gender, country, email, phone_number, age,
+            is_private, find_friends_enabled, use_my_location, bubble_style, is_verified, is_online, last_seen, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+        ).run(
+          userRow.id,
+          safeUsername,
+          parsed.dn || parsed.un,
+          parsed.av || null,
+          parsed.bi || 'Hey there! I am using LiveConnect.',
+          parsed.gn || null,
+          parsed.cn || null,
+          userRow.email || parsed.em || null,
+          priv?.p || null,
+          priv?.a ?? null,
+          parsed.ipr ? 1 : 0,
+          priv?.ff !== undefined ? priv.ff : 1,
+          priv?.ul !== undefined ? priv.ul : 1,
+          parsed.bs && isValidBubbleId(parsed.bs) ? parsed.bs : DEFAULT_BUBBLE_ID,
+          parsed.iv || userRow.is_verified ? 1 : 0,
+          nowIso,
+          createdAtIso,
+          nowIso
+        );
+      } catch {}
     }
   }
 
@@ -1710,34 +1862,41 @@ export function restoreFirebaseSessionRow(
   userId: string,
   meta?: SessionDeviceMeta,
   deviceId?: string | null,
-  fallbackIssuedAtMs?: number
-): { ok: boolean; token: string } {
-  if (!token || !userId) return { ok: false, token };
+  fallbackIssuedAtMs?: number,
+  firebaseAuthTimeMs?: number
+): { ok: boolean; revoked?: boolean; replaced?: boolean; token: string } {
+  if (!userId) return { ok: false, revoked: false, token };
+
+  if (!token) {
+    const fresh = createSessionForUser(userId, 30, 'full', deviceId, meta);
+    return { ok: true, revoked: false, replaced: true, token: fresh.access_token };
+  }
 
   const existing = db
     .prepare('SELECT token, user_id, expires_at FROM sessions WHERE token = ? LIMIT 1')
     .get(token) as { token: string; user_id: string; expires_at: string } | undefined;
   if (existing) {
+    if (isSessionTokenRevoked(token, userId, fallbackIssuedAtMs, firebaseAuthTimeMs)) {
+      return { ok: false, revoked: true, token };
+    }
     if (existing.user_id !== userId || new Date(existing.expires_at).getTime() <= Date.now()) {
-      return { ok: false, token };
+      const fresh = createSessionForUser(userId, 30, 'full', deviceId, meta);
+      return { ok: true, revoked: false, replaced: true, token: fresh.access_token };
     }
-    if (isSessionTokenRevoked(token, userId, fallbackIssuedAtMs)) {
-      return { ok: false, token };
-    }
-    return { ok: true, token };
+    return { ok: true, revoked: false, replaced: false, token };
   }
 
   const now = new Date();
   const nowIso = now.toISOString();
+  const parsed = token.startsWith('lcs1.') ? verifySignedSessionToken(token) : null;
+  const tokIssuedMs = parsed?.iat ? parsed.iat * 1000 : fallbackIssuedAtMs;
 
-  if (token.startsWith('lcs1.')) {
-    const parsed = verifySignedSessionToken(token);
-    if (!parsed || parsed.uid !== userId) {
-      return { ok: false, token };
-    }
-    if (isSessionTokenRevoked(token, userId, parsed.iat * 1000)) {
-      return { ok: false, token };
-    }
+  if (isSessionTokenRevoked(token, userId, tokIssuedMs, firebaseAuthTimeMs)) {
+    return { ok: false, revoked: true, token };
+  }
+
+  if (parsed && parsed.uid === userId) {
+    hydrateWipedUserAndProfileFromSignedPayload(parsed, userId);
     const createdIso = new Date(parsed.iat * 1000).toISOString();
     const expiresIso = new Date(parsed.exp * 1000).toISOString();
     db.prepare(
@@ -1757,35 +1916,13 @@ export function restoreFirebaseSessionRow(
       meta?.city ? String(meta.city).slice(0, 120) : null,
       nowIso
     );
-    return { ok: true, token };
+    return { ok: true, revoked: false, replaced: false, token };
   }
 
-  // Legacy opaque token (lc_...): allow restoration after ephemeral DB wipe unless explicitly revoked
-  if (isSessionTokenRevoked(token, userId, fallbackIssuedAtMs)) {
-    return { ok: false, token };
-  }
-  const expiresIso = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
-  const createdIso =
-    fallbackIssuedAtMs && Number.isFinite(fallbackIssuedAtMs)
-      ? new Date(fallbackIssuedAtMs).toISOString()
-      : nowIso;
-  db.prepare(
-    `INSERT OR IGNORE INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
-     VALUES (?, ?, ?, ?, 'full', ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    token,
-    userId,
-    expiresIso,
-    createdIso,
-    deviceId || null,
-    meta?.deviceName ? String(meta.deviceName).slice(0, 120) : null,
-    meta?.platform ? String(meta.platform).slice(0, 32) : null,
-    meta?.userAgent ? String(meta.userAgent).slice(0, 500) : null,
-    meta?.ip ? String(meta.ip).slice(0, 64) : null,
-    meta?.city ? String(meta.city).slice(0, 120) : null,
-    nowIso
-  );
-  return { ok: true, token };
+  // Token was signed with an older ephemeral pre-deploy secret, expired >30d, legacy lc_, or previous UID:
+  // Firebase Auth is actively verified and token is NOT revoked, so silently issue a fresh durable lcs1. token.
+  const fresh = createSessionForUser(userId, 30, 'full', deviceId, meta);
+  return { ok: true, revoked: false, replaced: true, token: fresh.access_token };
 }
 
 export function getUserBySessionToken(token: string, deviceMetaOverride?: SessionDeviceMeta & { deviceId?: string | null }) {
@@ -2024,6 +2161,7 @@ export function upsertProfile(data: {
   b2_file_id?: string | null;
   b2_file_name?: string | null;
   is_online?: boolean;
+  is_verified?: boolean | number;
   bubble_style?: string | null;
   last_seen?: string;
 }) {
@@ -2069,6 +2207,7 @@ export function upsertProfile(data: {
         b2_file_id = ?,
         b2_file_name = ?,
         is_online = ?,
+        is_verified = ?,
         bubble_style = ?,
         last_seen = ?,
         updated_at = ?
@@ -2096,6 +2235,7 @@ export function upsertProfile(data: {
       data.b2_file_id !== undefined ? data.b2_file_id : existing.b2_file_id,
       data.b2_file_name !== undefined ? data.b2_file_name : existing.b2_file_name,
       data.is_online !== undefined ? (data.is_online ? 1 : 0) : existing.is_online,
+      toBit(data.is_verified, existing.is_verified ?? 0),
       resolvedBubbleStyle,
       data.last_seen || nowIso,
       nowIso,
@@ -2108,8 +2248,8 @@ export function upsertProfile(data: {
         email, phone_number, phone_hash, age, is_private, find_friends_enabled,
         city, region, location_source, use_my_location,
         cloudinary_public_id, b2_file_id, b2_file_name,
-        is_online, bubble_style, last_seen, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_online, is_verified, bubble_style, last_seen, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       data.id,
       cleanUsername,
@@ -2132,6 +2272,7 @@ export function upsertProfile(data: {
       data.b2_file_id ?? null,
       data.b2_file_name ?? null,
       data.is_online ? 1 : 0,
+      toBit(data.is_verified, 0),
       resolvedBubbleStyle,
       data.last_seen || nowIso,
       nowIso,

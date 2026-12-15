@@ -4,26 +4,18 @@ import path from 'path';
 import type express from 'express';
 import geoip from 'geoip-lite';
 import { createRequire } from 'module';
-import { db, DbProfileRow } from './db';
+import { db, DbProfileRow, getDeterministicProjectSecret } from './db';
 
-// Cached ephemeral fallback secret if PHONE_HASH_SECRET is omitted in dev
-let ephemeralHashSecret: string | null = null;
-let warnedMissingSecret = false;
+let cachedDeterministicHashSecret: string | null = null;
 let cachedClaimSecret: string | null = null;
 
 export function getPhoneHashSecret(): string {
   const configured = (process.env.PHONE_HASH_SECRET || '').trim();
   if (configured) return configured;
-  if (!ephemeralHashSecret) {
-    ephemeralHashSecret = crypto.randomBytes(32).toString('hex');
+  if (!cachedDeterministicHashSecret) {
+    cachedDeterministicHashSecret = getDeterministicProjectSecret('liveconnect-phone-hash-v1');
   }
-  if (!warnedMissingSecret) {
-    warnedMissingSecret = true;
-    console.warn(
-      '[LiveConnect Security] PHONE_HASH_SECRET is not configured. Using ephemeral per-process secret for phone hashing.'
-    );
-  }
-  return ephemeralHashSecret;
+  return cachedDeterministicHashSecret;
 }
 
 function getPhoneClaimSecret(): string {

@@ -16,6 +16,7 @@ import {
   revokeSingleSession,
   isSessionTokenRevoked,
   createSessionForUser,
+  refreshSessionTokenForUserProfile,
   formatAuthUser,
   resolveEffectiveAdminRole,
   DbUserRow,
@@ -120,6 +121,12 @@ export interface SecurityRouterDeps {
   syncProfileCacheAfterModeration: (userId: string, status: any) => void;
   formatRuleLabel: (rule?: string | null) => string;
   ensureFirebaseUserRowSynced: (claims: any) => DbUserRow | undefined;
+  hydrateFirebaseProfileFromFirestore: (
+    firebaseIdToken: string,
+    userId: string,
+    firestoreUid?: string | null,
+    headerSessionToken?: string | null
+  ) => Promise<DbProfileRow | null>;
 }
 
 function hashSessionTokenForUi(token: string): string {
@@ -711,12 +718,20 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       deps.serverProfilesStore.set(userId, updated);
 
+      const headerSessionToken =
+        typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+      const refreshedSessionToken = refreshSessionTokenForUserProfile(
+        (req as any).currentSessionToken || headerSessionToken || null,
+        userId
+      );
+
       return res.json({
         success: true,
         maskedPhone: maskPhoneNumber(e164Phone),
         phoneHash: phoneClaimKey,
         previousPhoneHash,
         e164PhoneForSync: e164Phone,
+        ...(refreshedSessionToken ? { sessionToken: refreshedSessionToken } : {}),
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to update phone number.' });
@@ -2346,7 +2361,17 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       const interactiveLogin = Boolean(req.body?.interactiveLogin);
       const existingSessTok =
         typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+
+      const hydratedProfile = await deps
+        .hydrateFirebaseProfileFromFirestore(bearer, userRow.id, claims.uid, existingSessTok || null)
+        .catch(() => null);
+      if (hydratedProfile) {
+        isBrandNewUser = false;
+      }
+
       let upgradedLegacyToken = false;
+      const fbAuthTimeMs = claims.authTime ? claims.authTime * 1000 : undefined;
+      const fbIssuedMs = fbAuthTimeMs || (claims.iat ? claims.iat * 1000 : undefined);
 
       if (existingSessTok) {
         if (
@@ -2354,7 +2379,8 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
           isSessionTokenRevoked(
             existingSessTok,
             userRow.id,
-            claims.authTime ? claims.authTime * 1000 : claims.iat ? claims.iat * 1000 : undefined
+            fbIssuedMs,
+            fbAuthTimeMs
           )
         ) {
           return res.status(401).json({
@@ -2370,11 +2396,15 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
           | undefined;
 
         if (existingRow && existingSessTok.startsWith('lcs1.')) {
+          const refreshedToken =
+            refreshSessionTokenForUserProfile(existingRow.token, userRow.id, {
+              deviceId: deps.getRequestDeviceId(req),
+            }) || existingRow.token;
           return res.json({
             success: true,
-            alreadyActive: true,
+            alreadyActive: refreshedToken === existingRow.token,
             session: {
-              access_token: existingRow.token,
+              access_token: refreshedToken,
               expires_at: existingRow.expires_at,
               user_id: userRow.id,
             },
@@ -2385,7 +2415,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
           // Silently replace legacy pre-update opaque lc_ session with a durable lcs1. token
           db.prepare('DELETE FROM sessions WHERE token = ? AND user_id = ?').run(existingSessTok, userRow.id);
           upgradedLegacyToken = true;
-        } else if (!existingRow && existingSessTok.startsWith('lc_') && !interactiveLogin) {
+        } else if (!existingRow && !interactiveLogin) {
           upgradedLegacyToken = true;
         }
       }

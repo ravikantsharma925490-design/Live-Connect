@@ -63,8 +63,11 @@ import {
   clearSavedLoginHint,
   getSavedLoginHint,
   isSaveLoginInfoEnabled,
+  lookupKnownEmailForUsername,
+  recordKnownAccountEmail,
   saveLoginHint,
 } from '@/src/lib/saveLoginInfo';
+import { syncRefreshedSessionToken } from '@/src/lib/authHeader';
 import {
   checkTwoStepLinkStatusApi,
   finishPasskeyLoginApi,
@@ -133,8 +136,12 @@ function setStoredAppealToken(token: string | null) {
   } catch {}
 }
 
-function buildAuthHeaders(token?: string | null, extra?: Record<string, string>): Record<string, string> {
-  const storedSessionTok = getStoredToken();
+function buildAuthHeaders(
+  token?: string | null,
+  extra?: Record<string, string>,
+  omitSessionToken = false
+): Record<string, string> {
+  const storedSessionTok = omitSessionToken ? '' : getStoredToken();
   return {
     'x-device-id': getClientDeviceId(),
     'x-device-name': getCachedDeviceLabel(),
@@ -439,6 +446,7 @@ export function useAuth() {
         avatarUrl: p?.avatar_url || u.user_metadata?.avatar_url || u.user_metadata?.picture || null,
         provider,
       });
+      recordKnownAccountEmail(p?.username || u.user_metadata?.username, u.email || p?.email);
       setSavedLoginHint(getSavedLoginHint());
     },
     []
@@ -468,6 +476,41 @@ export function useAuth() {
             ? await fetchPrivateUserInfoFs(userId).catch(() => null)
             : null;
         const activePub = publicProfOverride || profileRef.current;
+
+        if (
+          activePub &&
+          res &&
+          (!res.profile ||
+            (activePub.username && res.profile.username !== activePub.username) ||
+            (activePub.display_name && res.profile.display_name !== activePub.display_name) ||
+            ((activePub.bio || '') !== (res.profile.bio || '')) ||
+            ((activePub.avatar_url || '') !== (res.profile.avatar_url || '')))
+        ) {
+          void fetch('/api/auth/update-profile', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...headers,
+            },
+            body: JSON.stringify({
+              userId,
+              updates: {
+                username: activePub.username,
+                display_name: activePub.display_name,
+                avatar_url: activePub.avatar_url,
+                bio: activePub.bio,
+                gender: activePub.gender,
+                country: activePub.country,
+                is_private: activePub.is_private,
+              },
+            }),
+          })
+            .then(async (upRes) => {
+              const upData = await upRes.json().catch(() => null);
+              syncRefreshedSessionToken(upRes, upData?.sessionToken);
+            })
+            .catch(() => {});
+        }
 
         let effectiveMeta: SelfProfileMeta | null = res?.selfMeta || null;
 
@@ -692,10 +735,11 @@ export function useAuth() {
           const banRes = await fetchWithTimeout(
             '/api/auth/check-ban-status',
             {
-              headers: buildAuthHeaders(token),
+              headers: buildAuthHeaders(token, undefined, Boolean(options?.interactive)),
             },
             8000
           );
+          syncRefreshedSessionToken(banRes);
           if (banRes.status === 401) {
             const errBody = await banRes.json().catch(() => null);
             if (errBody?.code === 'FORCE_LOGOUT') {
@@ -797,7 +841,7 @@ export function useAuth() {
             return { two_step_required: true };
           }
           if (fbSessRes?.session?.access_token) {
-            setStoredToken(fbSessRes.session.access_token);
+            syncRefreshedSessionToken(null, fbSessRes.session.access_token);
           }
         } catch {}
 
@@ -860,19 +904,92 @@ export function useAuth() {
             setAuthError('Could not connect to LiveConnect servers. Please check your internet connection and try again.');
           }
         } else {
-          // Verify via REST before dropping an already-loaded profile to onboarding on transient cache misses
-          let confirmedMissing = true;
-          if (hasSameUserProfile && profileRef.current) {
-            const restCheck = await restGetDocument(`public_profiles/${fbUser.uid}`).catch(() => null);
-            if (!restCheck || restCheck.exists) {
-              confirmedMissing = false;
-              updateProfileState(profileRef.current);
+          // Verify both Firestore REST and backend SQLite before EVER assuming onboarding is needed
+          const [restCheck, selfRes] = await Promise.all([
+            restGetDocument(`public_profiles/${fbUser.uid}`).catch(() => null),
+            fetchSelfProfileMeta(buildAuthHeaders(token)).catch(() => null),
+          ]);
+
+          const hasGoogleProv = Boolean(
+            fbUser.providerData?.some((p) => p.providerId === 'google.com')
+          );
+          const providerType = options?.provider || (hasGoogleProv ? 'google' : 'password');
+
+          if (restCheck?.exists && restCheck.data?.username) {
+            const rd = restCheck.data;
+            const recoveredProf: Profile = {
+              id: fbUser.uid,
+              username: String(rd.username),
+              display_name: String(rd.displayName || rd.username),
+              avatar_url: rd.avatarUrl ?? null,
+              bio: rd.bio ?? 'Hey there! I am using LiveConnect.',
+              gender: rd.gender ?? null,
+              country: rd.country ?? null,
+              email: privInfo?.email ?? fbUser.email ?? null,
+              phone_number: privInfo?.phoneNumber ?? fbUser.phoneNumber ?? null,
+              admin_role: privInfo?.adminRole || 'none',
+              is_verified: Boolean(rd.isVerified || privInfo?.isVerified),
+              is_private: Boolean(rd.isPrivate),
+              is_online: true,
+              bubble_style: rd.bubbleStyle || DEFAULT_BUBBLE_ID,
+              cloudinary_public_id: rd.cloudinaryPublicId ?? undefined,
+              b2_file_id: rd.b2FileId ?? undefined,
+              b2_file_name: rd.b2FileName ?? undefined,
+              last_seen: new Date().toISOString(),
+              created_at: rd.createdAt || new Date().toISOString(),
+              updated_at: rd.updatedAt || new Date().toISOString(),
+            };
+            updateProfileState(recoveredProf);
+            setCachedBubbleStyle(fbUser.uid, recoveredProf.bubble_style || DEFAULT_BUBBLE_ID);
+            setNeedsOnboarding(false);
+            setOnboardingUser(null);
+            setAuthError(null);
+            persistLoginHintIfAllowed(mappedUser, recoveredProf, providerType);
+            await loadSelfMetaAndSyncLocation(fbUser.uid, token, privInfo, recoveredProf);
+          } else if (selfRes?.profile && selfRes.profile.username) {
+            const recoveredProf: Profile = {
+              ...selfRes.profile,
+              email: privInfo?.email ?? fbUser.email ?? selfRes.profile.email ?? null,
+              phone_number:
+                selfRes.selfMeta?.phoneNumber ?? privInfo?.phoneNumber ?? fbUser.phoneNumber ?? null,
+              admin_role: privInfo?.adminRole || selfRes.profile.admin_role || 'none',
+              is_verified: Boolean(selfRes.profile.is_verified || privInfo?.isVerified),
+            };
+            updateProfileState(recoveredProf);
+            setCachedBubbleStyle(fbUser.uid, recoveredProf.bubble_style || DEFAULT_BUBBLE_ID);
+            if (selfRes.selfMeta) setSelfMeta(selfRes.selfMeta);
+            setNeedsOnboarding(false);
+            setOnboardingUser(null);
+            setAuthError(null);
+            persistLoginHintIfAllowed(mappedUser, recoveredProf, providerType);
+            if (restCheck?.exists === false) {
+              void createOnboardingUserDocsFs(fbUser.uid, fbUser.email || privInfo?.email, {
+                username: recoveredProf.username,
+                displayName: recoveredProf.display_name,
+                country: recoveredProf.country || undefined,
+                bio: recoveredProf.bio || undefined,
+                gender: recoveredProf.gender || undefined,
+                avatarUrl: recoveredProf.avatar_url || undefined,
+                phoneNumber: selfRes.selfMeta?.phoneNumber || privInfo?.phoneNumber || undefined,
+                phoneHash: selfRes.selfMeta?.phoneHash || privInfo?.phoneHash || null,
+                age: selfRes.selfMeta?.age || privInfo?.age || undefined,
+              }).catch(() => {});
+            }
+            await loadSelfMetaAndSyncLocation(fbUser.uid, token, privInfo, recoveredProf);
+          } else if (restCheck === null) {
+            const cachedProf = loadCachedProfile();
+            if (cachedProf && cachedProf.id === fbUser.uid) {
+              updateProfileState(cachedProf);
               setNeedsOnboarding(false);
               setOnboardingUser(null);
               setAuthError(null);
+            } else {
+              updateProfileState(null);
+              setNeedsOnboarding(false);
+              setOnboardingUser(null);
+              setAuthError('Could not verify your profile right now. Please check your connection and retry.');
             }
-          }
-          if (confirmedMissing) {
+          } else {
             updateProfileState(null);
             setNeedsOnboarding(true);
             setOnboardingUser(mappedUser);
@@ -1011,6 +1128,7 @@ export function useAuth() {
           const rawBanRes = await fetch('/api/auth/check-ban-status', {
             headers: buildAuthHeaders(idToken),
           });
+          syncRefreshedSessionToken(rawBanRes);
           if (rawBanRes.status === 401) {
             const errBody = await rawBanRes.json().catch(() => null);
             if (errBody?.code === 'FORCE_LOGOUT') {
@@ -1059,6 +1177,7 @@ export function useAuth() {
         const res = await fetch('/api/auth/check-ban-status', {
           headers: buildAuthHeaders(currentToken),
         });
+        syncRefreshedSessionToken(res);
         if (res.status === 401) {
           // Session was revoked across all devices (e.g., suspended/banned)
           await refreshProfile();
@@ -1157,7 +1276,9 @@ export function useAuth() {
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to save profile');
     }
+    syncRefreshedSessionToken(res, data.sessionToken);
 
+    let savedFinalProfile: Profile | null = null;
     if (isFirebaseSessionActive(targetUser.id)) {
       const savedProfile = await createOnboardingUserDocsFs(targetUser.id, targetUser.email, {
         username: cleanUsername,
@@ -1170,7 +1291,7 @@ export function useAuth() {
         phoneHash: data.phoneHash || null,
         age: details.age,
       });
-      const fullProf: Profile = {
+      savedFinalProfile = {
         ...savedProfile,
         email: targetUser.email || null,
         phone_number: data.phoneNumber || null,
@@ -1178,12 +1299,13 @@ export function useAuth() {
         find_friends_enabled: true,
         use_my_location: true,
       };
-      updateProfileState(fullProf);
+      updateProfileState(savedFinalProfile);
     } else if (data.profile) {
-      updateProfileState({
+      savedFinalProfile = {
         ...data.profile,
         phone_number: data.phoneNumber || null,
-      });
+      };
+      updateProfileState(savedFinalProfile);
     }
 
     setSelfMeta({
@@ -1200,6 +1322,11 @@ export function useAuth() {
     });
     ipSyncedUserRef.current = targetUser.id;
     updateUserState(targetUser);
+    persistLoginHintIfAllowed(
+      targetUser,
+      savedFinalProfile,
+      String(targetUser?.auth_provider || '').includes('google') ? 'google' : 'password'
+    );
     setNeedsOnboarding(false);
     setOnboardingUser(null);
   };
@@ -1556,16 +1683,23 @@ export function useAuth() {
           admin_role: profile?.admin_role ?? user.admin_role,
         };
         updateProfileState(mergedProfile);
+        persistLoginHintIfAllowed(
+          user,
+          mergedProfile,
+          String(user?.auth_provider || '').includes('google') ? 'google' : 'password'
+        );
         if (auth.currentUser) {
           void auth.currentUser
             .getIdToken()
-            .then((idTok) =>
-              fetch('/api/auth/update-profile', {
+            .then(async (idTok) => {
+              const upRes = await fetch('/api/auth/update-profile', {
                 method: 'POST',
                 headers: buildAuthHeaders(idTok, { 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ userId: user.id, updates }),
-              })
-            )
+              });
+              const upData = await upRes.json().catch(() => null);
+              syncRefreshedSessionToken(upRes, upData?.sessionToken);
+            })
             .catch(() => {});
         }
         return mergedProfile;
@@ -1585,6 +1719,7 @@ export function useAuth() {
       });
 
       const data = await res.json();
+      syncRefreshedSessionToken(res, data?.sessionToken);
       if (!res.ok || !data.success) {
         if (data.code === 'ACCOUNT_SUSPENDED') {
           enterSuspensionState(data);
@@ -1594,6 +1729,11 @@ export function useAuth() {
 
       if (data.profile) {
         updateProfileState(data.profile);
+        persistLoginHintIfAllowed(
+          user,
+          data.profile,
+          String(user?.auth_provider || '').includes('google') ? 'google' : 'password'
+        );
         return data.profile as Profile;
       }
 
@@ -2105,6 +2245,31 @@ export function useAuth() {
         return { success: false, two_step_required: true };
       }
       if (!res.ok || !data?.success) {
+        const knownEmail = lookupKnownEmailForUsername(cleanId);
+        if (knownEmail) {
+          interactiveLoginRef.current = true;
+          try {
+            const cred = await signInWithEmailAndPassword(auth, knownEmail, password);
+            const resolved = await resolveFirebaseUser(cred.user, {
+              interactive: true,
+              provider: 'password',
+            });
+            if (resolved?.two_step_required) {
+              return { success: false, two_step_required: true };
+            }
+            return { success: true };
+          } catch (fbErr: any) {
+            const code = fbErr?.code || '';
+            if (code === 'auth/too-many-requests') {
+              throw new Error('Too many failed attempts. Please wait a moment or reset your password.');
+            }
+            if (code === 'auth/user-disabled') {
+              throw new Error('This account has been disabled.');
+            }
+          } finally {
+            interactiveLoginRef.current = false;
+          }
+        }
         throw new Error(data?.error || 'Invalid username or password.');
       }
 
@@ -2300,13 +2465,18 @@ export function useAuth() {
       };
     }
 
+    const knownEmail = lookupKnownEmailForUsername(cleanId);
+    if (knownEmail) {
+      await sendPasswordResetEmail(auth, knownEmail).catch(() => {});
+    }
+
     const res = await fetch('/api/auth/forgot-password', {
       method: 'POST',
       headers: buildAuthHeaders(null, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ identifier: cleanId }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
+    if (!res.ok && !knownEmail) {
       throw new Error(data?.error || 'Could not send password reset link.');
     }
     return {
