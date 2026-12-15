@@ -37,6 +37,7 @@ import {
   checkPhoneClaimAvailabilityFs,
   claimAndSavePrivatePhoneAgeFs,
   fetchPrivateUserInfoFs,
+  saveTwoStepConfigFs,
 } from '@/src/lib/firebase/services';
 import { PHONE_COUNTRIES } from '@/src/lib/phoneCountries';
 import {
@@ -861,7 +862,10 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         onSuccess: async (stepUpToken) => {
           setTwoStepBusy(true);
           try {
-            await disableTwoStepApi(stepUpToken);
+            const disableRes = await disableTwoStepApi(stepUpToken);
+            if (!disableRes.firestoreSynced && disableRes.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
+              void saveTwoStepConfigFs(currentUser.id, disableRes.firestorePayload).catch(() => {});
+            }
             const cache = getUserSubViewCache(currentUser.id);
             const optimistic = {
               enabled: false,
@@ -923,6 +927,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
               stepUpToken,
               method: directMethod,
             });
+            if (!res.firestoreSynced && res.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
+              void saveTwoStepConfigFs(currentUser.id, res.firestorePayload).catch(() => {});
+            }
             await applyTwoStepEnabledResult(res);
           } catch (err: any) {
             setTwoStepMsg({
@@ -976,6 +983,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setupToken: twoStepSetup.totpData?.setupToken,
         totpCode: twoStepSetup.totpCode,
       });
+      if (!res.firestoreSynced && res.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
+        void saveTwoStepConfigFs(currentUser.id, res.firestorePayload).catch(() => {});
+      }
       await applyTwoStepEnabledResult(res);
     } catch (err: any) {
       setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to save 2-step verification method.' });
@@ -994,6 +1004,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setBackupCodesBusy(true);
         try {
           const res = await regenerateBackupCodesApi(stepUpToken);
+          if (!res.firestoreSynced && res.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
+            void saveTwoStepConfigFs(currentUser.id, res.firestorePayload).catch(() => {});
+          }
           const generatedCodes = res.backupCodes || [];
           const count = generatedCodes.length || 10;
           const cache = getUserSubViewCache(currentUser.id);

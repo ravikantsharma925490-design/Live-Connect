@@ -25,6 +25,7 @@ export const FAMILY_RELATION_PRESETS = [
   'Beti',
   'Pati',
   'Patni',
+  'Other',
 ] as const;
 
 export const FAMILY_QUICK_REACTIONS = ['❤️', '👍', '😂', '🙏', '🔥', '🎉', '😮', '😢'];
@@ -128,4 +129,31 @@ export function extractFamilyInviteCode(rawInput: string): string {
   const match = trimmed.match(/joinFamily=([A-Za-z0-9_-]+)/);
   if (match && match[1]) return match[1];
   return trimmed.replace(/[^A-Za-z0-9_-]/g, '');
+}
+
+export function getFriendlyFamilyError(err: unknown, fallback = 'Something went wrong. Please try again.'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (!raw) return fallback;
+  if (raw.startsWith('{') && raw.includes('"operationType"')) {
+    try {
+      const parsed = JSON.parse(raw);
+      const inner = String(parsed?.error || '').trim();
+      if (!inner) return fallback;
+      const lower = inner.toLowerCase();
+      if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+        return 'You do not have permission to perform this Family action.';
+      }
+      if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('network')) {
+        return 'Network issue while connecting to Family. Please check your connection.';
+      }
+      return inner;
+    } catch {
+      return fallback;
+    }
+  }
+  const lower = raw.toLowerCase();
+  if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied')) {
+    return 'You do not have permission to perform this Family action.';
+  }
+  return raw;
 }

@@ -52,6 +52,7 @@ import {
   getUnreadSecurityAlertsCount,
   syncTwoStepToFirestoreIfPossible,
   restoreTwoStepFromFirestoreIfMissing,
+  buildTwoStepFirestorePayload,
   timingSafeEqualStr,
   maskEmailAddress,
   hashStepUpLinkSecret,
@@ -133,8 +134,71 @@ function hashSessionTokenForUi(token: string): string {
   return crypto.createHash('sha256').update(`sess_ui:${token}`).digest('hex').slice(0, 24);
 }
 
+const recentGoogleStepUpTokens = new Map<string, { idToken: string; uid: string; expMs: number }>();
+
+function cacheGoogleStepUpToken(userId: string, idToken: string, uid: string): void {
+  const now = Date.now();
+  if (recentGoogleStepUpTokens.size > 400) {
+    for (const [k, v] of recentGoogleStepUpTokens.entries()) {
+      if (v.expMs <= now) recentGoogleStepUpTokens.delete(k);
+    }
+  }
+  recentGoogleStepUpTokens.set(userId, {
+    idToken,
+    uid,
+    expMs: now + 5 * 60 * 1000,
+  });
+}
+
+function getCachedGoogleStepUpToken(userId: string): { idToken: string; uid: string } | null {
+  const entry = recentGoogleStepUpTokens.get(userId);
+  if (!entry) return null;
+  if (entry.expMs <= Date.now()) {
+    recentGoogleStepUpTokens.delete(userId);
+    return null;
+  }
+  return { idToken: entry.idToken, uid: entry.uid };
+}
+
 export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   const router = express.Router();
+
+  function resolveRequestFirebaseCredentials(
+    req: express.Request,
+    userId: string
+  ): { token: string | null; uid: string | null } {
+    const reqToken = (req as any).firebaseAuthToken as string | undefined;
+    const reqUid = (req as any).firebaseUid as string | undefined;
+    if (reqToken && reqUid) {
+      return { token: reqToken, uid: reqUid };
+    }
+    const cached = getCachedGoogleStepUpToken(userId);
+    if (cached) {
+      return { token: cached.idToken, uid: cached.uid };
+    }
+    return { token: null, uid: null };
+  }
+
+  function refreshAndAttachSessionSnapshot(
+    req: express.Request,
+    res: express.Response,
+    userId: string,
+    createIfMissing = true
+  ): string | null {
+    const candidateTok =
+      ((req as any).currentSessionToken as string | undefined) ||
+      (typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '');
+    const deviceInfo = parseDeviceInfoFromRequest(req);
+    const refreshed = refreshSessionTokenForUserProfile(candidateTok || null, userId, {
+      createIfMissing,
+      deviceId: deps.getRequestDeviceId(req),
+      meta: deviceInfo,
+    });
+    if (refreshed && refreshed !== candidateTok) {
+      res.setHeader('X-Refreshed-Session-Token', refreshed);
+    }
+    return refreshed || candidateTok || null;
+  }
 
   // ====================================================================
   // PART A3: STEP-UP CONFIRMATION (GOOGLE OR EMAIL OTP)
@@ -174,6 +238,8 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
           error: 'Your Google sign-in confirmation is older than 5 minutes. Please tap Continue with Google again.',
         });
       }
+
+      cacheGoogleStepUpToken(userId, idToken, claims.uid);
 
       const stepUpToken = signStepUpToken(
         userId,
@@ -604,7 +670,17 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
       if (!userRow) return res.status(404).json({ error: 'Account not found.' });
 
-      await restoreTwoStepFromFirestoreIfMissing(req, userId);
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const restored = await restoreTwoStepFromFirestoreIfMissing(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      if (restored) {
+        refreshAndAttachSessionSnapshot(req, res, userId, false);
+      }
 
       const prof = db
         .prepare('SELECT phone_number FROM profiles WHERE id = ? LIMIT 1')
@@ -1465,7 +1541,17 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
     try {
       const userId = (req as any).authUserId as string;
       const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
-      await restoreTwoStepFromFirestoreIfMissing(req, userId);
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const restored = await restoreTwoStepFromFirestoreIfMissing(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      if (restored) {
+        refreshAndAttachSessionSnapshot(req, res, userId, false);
+      }
       const secRow = db
         .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
         .get(userId) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
@@ -1620,7 +1706,18 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
-      await syncTwoStepToFirestoreIfPossible(req, userId);
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const firestoreSynced = await syncTwoStepToFirestoreIfPossible(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const firestorePayload = !firestoreSynced
+        ? buildTwoStepFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting)
+        : undefined;
 
       return res.json({
         success: true,
@@ -1629,6 +1726,9 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         backupCodes,
         changedMethodOnly: keepExistingCodes,
         unusedBackupCodesCount: totalUnusedAfter,
+        sessionToken: refreshedToken || undefined,
+        firestoreSynced,
+        firestorePayload,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to enable 2-step verification.' });
@@ -1673,9 +1773,26 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
-      await syncTwoStepToFirestoreIfPossible(req, userId);
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const firestoreSynced = await syncTwoStepToFirestoreIfPossible(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const firestorePayload = !firestoreSynced
+        ? buildTwoStepFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting)
+        : undefined;
 
-      return res.json({ success: true, enabled: false });
+      return res.json({
+        success: true,
+        enabled: false,
+        sessionToken: refreshedToken || undefined,
+        firestoreSynced,
+        firestorePayload,
+      });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to disable 2-step verification.' });
     }
@@ -1684,7 +1801,17 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   router.get('/security/backup-codes', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
-      await restoreTwoStepFromFirestoreIfMissing(req, userId);
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const restored = await restoreTwoStepFromFirestoreIfMissing(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      if (restored) {
+        refreshAndAttachSessionSnapshot(req, res, userId, false);
+      }
       const totalRow = db
         .prepare('SELECT COUNT(*) AS cnt FROM backup_codes WHERE user_id = ?')
         .get(userId) as { cnt?: number } | undefined;
@@ -1726,9 +1853,26 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
-      await syncTwoStepToFirestoreIfPossible(req, userId);
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const firestoreSynced = await syncTwoStepToFirestoreIfPossible(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const firestorePayload = !firestoreSynced
+        ? buildTwoStepFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting)
+        : undefined;
 
-      return res.json({ success: true, backupCodes });
+      return res.json({
+        success: true,
+        backupCodes,
+        sessionToken: refreshedToken || undefined,
+        firestoreSynced,
+        firestorePayload,
+      });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to regenerate backup codes.' });
     }
@@ -2352,7 +2496,8 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         req,
         userRow.id,
         bearer,
-        claims.uid
+        claims.uid,
+        deps.readEnvSetting
       );
       if (restoredTwoStep) {
         isBrandNewUser = false;
@@ -2395,7 +2540,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
           | { token: string; user_id: string; expires_at: string }
           | undefined;
 
-        if (existingRow && existingSessTok.startsWith('lcs1.')) {
+        if (!interactiveLogin && existingRow && existingSessTok.startsWith('lcs1.')) {
           const refreshedToken =
             refreshSessionTokenForUserProfile(existingRow.token, userRow.id, {
               deviceId: deps.getRequestDeviceId(req),

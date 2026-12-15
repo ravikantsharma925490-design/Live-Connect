@@ -2,7 +2,7 @@ import React, { useRef, useState } from 'react';
 import { X, Users, Camera, Loader2, ShieldCheck, Check } from 'lucide-react';
 import { Profile } from '@/src/types';
 import { uploadMediaToServer } from '@/src/lib/mediaUpload';
-import { FAMILY_RELATION_PRESETS } from '@/src/lib/family/constants';
+import { FAMILY_RELATION_PRESETS, getFriendlyFamilyError } from '@/src/lib/family/constants';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { cn } from '@/src/lib/utils';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
@@ -67,7 +67,7 @@ export const CreateFamilyModal: React.FC<CreateFamilyModalProps> = ({
         setPhotoUrl(uploaded);
       }
     } catch (err: any) {
-      setError(err?.message || 'Failed to upload photo.');
+      setError(getFriendlyFamilyError(err, 'Failed to upload photo.'));
     } finally {
       setUploadingPhoto(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -109,7 +109,7 @@ export const CreateFamilyModal: React.FC<CreateFamilyModalProps> = ({
       setCustomTag('');
       onClose();
     } catch (err: any) {
-      setError(err?.message || 'Could not create Family.');
+      setError(getFriendlyFamilyError(err, 'Could not create Family.'));
     } finally {
       setSubmitting(false);
     }

@@ -586,12 +586,13 @@ service cloud.firestore {
 
     function isValidUserSecurityConfig(data, userId) {
       return data.keys().hasAll(['userId', 'enabled', 'updatedAt']) &&
-             data.keys().hasOnly(['userId', 'enabled', 'method', 'totpSecretEnc', 'backupCodeHashes', 'updatedAt']) &&
+             data.keys().hasOnly(['userId', 'enabled', 'method', 'totpSecretEnc', 'backupCodeHashes', 'backupCodesEnc', 'updatedAt']) &&
              data.userId == userId && isValidId(data.userId) &&
              data.enabled is bool &&
              (!('method' in data) || data.method == null || data.method in ['google', 'email', 'password', 'totp']) &&
              isOptionalString(data, 'totpSecretEnc', 512) &&
              (!('backupCodeHashes' in data) || (data.backupCodeHashes is list && data.backupCodeHashes.size() <= 10)) &&
+             isOptionalString(data, 'backupCodesEnc', 2048) &&
              data.updatedAt is timestamp;
     }
 
@@ -1197,7 +1198,8 @@ service cloud.firestore {
                          incoming().id == existing().id &&
                          incoming().maxMembers == existing().maxMembers &&
                          incoming().memberCount is int && incoming().memberCount >= 0 && incoming().memberCount <= 5000 &&
-                         incoming().pinnedMessages is list && incoming().pinnedMessages.size() <= 3 && (
+                         incoming().pinnedMessages is list && incoming().pinnedMessages.size() <= 3 &&
+                         !incoming().diff(existing()).affectedKeys().hasAny(['isSuspended', 'suspendedReason']) && (
                            // Owner full settings / transfer
                            isFamilyOwner(familyId) ||
                            // Admin settings, pins, memberCount, lastMessage (cannot change ownerId)
@@ -1262,7 +1264,12 @@ service cloud.firestore {
                              (existing().role != 'owner' && incoming().role == 'member' && incoming().status in ['active', 'pending', 'left'] && existing().status != 'removed')
                            ))
                          );
-        allow delete: if isSignedIn() && isValidId(familyId) && isValidId(memberId) && (isFamilyOwner(familyId) || isSuperAdmin());
+        allow delete: if isSignedIn() && isValidId(familyId) && isValidId(memberId) && (
+                          isFamilyOwner(familyId) ||
+                          isSuperAdmin() ||
+                          (isFamilyAdminOrOwner(familyId) && existing().status == 'pending' && existing().role == 'member') ||
+                          (isOwner(memberId) && existing().status in ['pending', 'left'] && existing().role == 'member')
+                        );
       }
 
       // Shared messages subcollection (1 write per message regardless of member count)
@@ -1271,8 +1278,8 @@ service cloud.firestore {
         allow list: if isSignedIn() && isValidId(familyId) && (isFamilyMember(familyId) || isAdmin());
         allow create: if isEmailVerified() && isValidId(familyId) && isValidId(messageId) &&
                          incoming().id == messageId && incoming().familyId == familyId &&
-                         (!('isSuspended' in get(/databases/$(database)/documents/families/$(familyId)).data) ||
-                          get(/databases/$(database)/documents/families/$(familyId)).data.isSuspended != true) && (
+                         (!('isSuspended' in getAfter(/databases/$(database)/documents/families/$(familyId)).data) ||
+                          getAfter(/databases/$(database)/documents/families/$(familyId)).data.isSuspended != true) && (
                            // Active member sending message (enforcing onlyAdminsCanSend!)
                            (isFamilyMember(familyId) &&
                             incoming().senderId == request.auth.uid &&

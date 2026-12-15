@@ -578,7 +578,7 @@ app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, x-device-id, x-session-token, x-device-name, x-device-platform, x-admin-session, X-Requested-With, Accept, Origin'
+      'Content-Type, Authorization, x-device-id, x-session-token, x-firebase-token, x-device-name, x-device-platform, x-admin-session, X-Requested-With, Accept, Origin'
     );
     res.setHeader('Access-Control-Max-Age', '86400');
   }
@@ -1245,6 +1245,8 @@ app.use('/api', async (req, res, next) => {
     const token = extractBearerToken(req);
     const headerSessionToken =
       typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    const headerFirebaseToken =
+      typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
 
     if (!token) {
       if (maintenanceOn && !isMaintenanceBypass) {
@@ -1341,6 +1343,19 @@ app.use('/api', async (req, res, next) => {
       liveRow = findUserById(liveRow.id) || liveRow;
     }
 
+    let resolvedFbToken: string | null = fbClaims ? token : null;
+    let resolvedFbUid: string | null = fbClaims?.uid || null;
+    if (!fbClaims && headerFirebaseToken && headerFirebaseToken !== token) {
+      const headerFbClaims = await verifyFirebaseClaims(headerFirebaseToken);
+      const emailMatches =
+        Boolean(headerFbClaims?.emailVerified && headerFbClaims?.email && liveRow.email) &&
+        headerFbClaims!.email!.trim().toLowerCase() === liveRow.email.trim().toLowerCase();
+      if (headerFbClaims?.uid && (headerFbClaims.uid === uid || emailMatches)) {
+        resolvedFbToken = headerFirebaseToken;
+        resolvedFbUid = headerFbClaims.uid;
+      }
+    }
+
     // Lazily hydrate wiped SQLite profile from Firestore on any Firebase API request if not already complete
     if (fbClaims && reqPath !== '/auth/logout' && reqPath !== '/auth/firebase-session' && reqPath !== '/health') {
       try {
@@ -1354,6 +1369,27 @@ app.use('/api', async (req, res, next) => {
             fbClaims.uid,
             restoredHeaderSessionToken || headerSessionToken || null
           ).catch(() => null);
+        }
+      } catch {}
+    }
+
+    if (
+      resolvedFbToken &&
+      resolvedFbUid &&
+      reqPath !== '/auth/logout' &&
+      reqPath !== '/auth/firebase-session' &&
+      reqPath !== '/health'
+    ) {
+      try {
+        const hasSecRow = db.prepare('SELECT 1 FROM user_security WHERE user_id = ? LIMIT 1').get(uid);
+        if (!hasSecRow) {
+          await restoreTwoStepFromFirestoreIfMissing(
+            req,
+            uid,
+            resolvedFbToken,
+            resolvedFbUid,
+            readEnvSetting
+          ).catch(() => false);
         }
       } catch {}
     }
@@ -1408,8 +1444,8 @@ app.use('/api', async (req, res, next) => {
     (req as any).authUserRow = liveRow;
     (req as any).tokenScope = tokenScope;
     (req as any).fbClaims = fbClaims || null;
-    (req as any).firebaseAuthToken = fbClaims ? token : null;
-    (req as any).firebaseUid = fbClaims?.uid || null;
+    (req as any).firebaseAuthToken = resolvedFbToken;
+    (req as any).firebaseUid = resolvedFbUid;
     (req as any).currentSessionToken = activeSessionToken || null;
 
     // Enforce Maintenance Mode (admins can still enter)
@@ -3633,7 +3669,7 @@ app.post('/api/auth/login-with-username', async (req, res) => {
     }
 
     if (fbLoginIdToken && fbLoginUid) {
-      await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, fbLoginIdToken, fbLoginUid);
+      await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, fbLoginIdToken, fbLoginUid, readEnvSetting);
     }
 
     const issued = await issueLoginSessionPayload(req, userRow, {

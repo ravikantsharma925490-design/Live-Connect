@@ -30,6 +30,7 @@ export const AdminFamiliesView: React.FC = () => {
   const [members, setMembers] = useState<any[]>([]);
   const [membersLoading, setMembersLoading] = useState(false);
   const [suspendReason, setSuspendReason] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
   const loadFamilies = useCallback(async () => {
@@ -131,7 +132,16 @@ export const AdminFamiliesView: React.FC = () => {
     try {
       await adminApi.transferFamilyOwner(selectedFamily.id, member.userId);
       notify(`Ownership transferred to ${member.displayName}.`);
-      setSelectedFamily((prev: any) => (prev ? { ...prev, ownerId: member.userId } : null));
+      setSelectedFamily((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              ownerId: member.userId,
+              ownerName: member.displayName,
+              ownerUsername: member.username,
+            }
+          : null
+      );
       await loadMembers(selectedFamily.id, memberSearch);
       await loadFamilies();
     } catch (err: any) {
@@ -213,6 +223,8 @@ export const AdminFamiliesView: React.FC = () => {
                       setSelectedFamily(f);
                       setMemberSearch('');
                       setSuspendReason(f.suspendedReason || '');
+                      setConfirmDelete(false);
+                      setError(null);
                     }}
                     className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer"
                   >
@@ -324,13 +336,37 @@ export const AdminFamiliesView: React.FC = () => {
                   <button
                     type="button"
                     disabled={busy === 'delete'}
-                    onClick={() => void handleDeleteFamily(selectedFamily)}
+                    onClick={() => setConfirmDelete((v) => !v)}
                     className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Delete Family</span>
                   </button>
                 </div>
+                {confirmDelete && (
+                  <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+                    <span className="font-semibold">
+                      Permanently delete &quot;{selectedFamily.name}&quot; and all its messages?
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        className="px-2.5 py-1 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy === 'delete'}
+                        onClick={() => void handleDeleteFamily(selectedFamily)}
+                        className="px-3 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                      >
+                        {busy === 'delete' ? 'Deleting...' : 'Confirm Delete'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Members Search */}

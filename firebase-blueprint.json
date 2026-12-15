@@ -777,7 +777,7 @@
     },
     "UserSecurityConfig": {
       "title": "UserSecurityConfig",
-      "description": "Owner-only 2-step verification settings storing encrypted TOTP payload and HMAC-SHA256 backup code hashes.",
+      "description": "Owner-only 2-step verification settings storing encrypted TOTP payload, HMAC-SHA256 backup code hashes, and encrypted viewable backup codes.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -785,6 +785,7 @@
         "method": { "type": "string", "enum": ["google", "email", "password", "totp"] },
         "totpSecretEnc": { "type": "string", "maxLength": 512 },
         "backupCodeHashes": { "type": "array", "maxItems": 10 },
+        "backupCodesEnc": { "type": "string", "maxLength": 2048 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "enabled", "updatedAt"]

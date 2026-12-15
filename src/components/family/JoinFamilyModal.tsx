@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, Link2, Users, Loader2, ShieldCheck, CheckCircle2, AlertCircle } from 'lucide-react';
 import { Family, Profile } from '@/src/types';
-import { extractFamilyInviteCode } from '@/src/lib/family/constants';
+import { extractFamilyInviteCode, getFriendlyFamilyError } from '@/src/lib/family/constants';
 import { lookupFamilyByInviteCode } from '@/src/lib/family/familyService';
 import { UserAvatar } from '../ui/UserAvatar';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -53,7 +53,7 @@ export const JoinFamilyModal: React.FC<JoinFamilyModalProps> = ({
       const data = await lookupFamilyByInviteCode(currentUser.id, code);
       setPreview({ code, ...data });
     } catch (err: any) {
-      setError(err?.message || 'Invite link is invalid, reset, or disabled.');
+      setError(getFriendlyFamilyError(err, 'Invite link is invalid, reset, or disabled.'));
     } finally {
       setLookingUp(false);
     }
@@ -88,7 +88,7 @@ export const JoinFamilyModal: React.FC<JoinFamilyModalProps> = ({
         onClose();
       }
     } catch (err: any) {
-      setError(err?.message || 'Unable to join Family.');
+      setError(getFriendlyFamilyError(err, 'Unable to join Family.'));
     } finally {
       setJoining(false);
     }

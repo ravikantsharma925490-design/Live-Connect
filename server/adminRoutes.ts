@@ -316,12 +316,32 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null) {
       const fid = String(d.id || f.id);
       if (!fid) continue;
       db.prepare(`
-        INSERT OR IGNORE INTO families (
+        INSERT INTO families (
           id, name, photo_url, owner_id, member_count, max_members,
           join_approval_required, only_admins_can_send, invite_code, invite_link_enabled,
           pinned_messages_json, last_message_id, last_message_text, last_message_sender_id,
           last_message_sender_name, last_message_at, is_suspended, suspended_reason, suspended_at, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          photo_url = excluded.photo_url,
+          owner_id = excluded.owner_id,
+          member_count = excluded.member_count,
+          max_members = excluded.max_members,
+          join_approval_required = excluded.join_approval_required,
+          only_admins_can_send = excluded.only_admins_can_send,
+          invite_code = excluded.invite_code,
+          invite_link_enabled = excluded.invite_link_enabled,
+          pinned_messages_json = excluded.pinned_messages_json,
+          last_message_id = excluded.last_message_id,
+          last_message_text = excluded.last_message_text,
+          last_message_sender_id = excluded.last_message_sender_id,
+          last_message_sender_name = excluded.last_message_sender_name,
+          last_message_at = excluded.last_message_at,
+          is_suspended = excluded.is_suspended,
+          suspended_reason = excluded.suspended_reason,
+          suspended_at = excluded.suspended_at,
+          updated_at = excluded.updated_at
       `).run(
         fid,
         String(d.name || 'Family'),
@@ -1619,25 +1639,93 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
             String(f.owner_username || '').toLowerCase().includes(q) ||
             String(f.owner_display_name || '').toLowerCase().includes(q)
           );
-        })
-        .map((f) => {
-          const admins = db
-            .prepare(`
-              SELECT fm.user_id, COALESCE(p.display_name, fm.display_name) as display_name,
-                     COALESCE(p.username, fm.username) as username
-              FROM family_members fm
-              LEFT JOIN profiles p ON p.id = fm.user_id
-              WHERE fm.family_id = ? AND fm.role = 'admin' AND fm.status = 'active'
-            `)
-            .all(f.id);
-          return {
-            ...f,
-            is_suspended: Boolean(f.is_suspended),
-            admins,
-          };
         });
 
-      return res.json({ families });
+      // Sync member roles for up to 25 families from Firestore when idToken is present so adminsCount & ownerName stay accurate
+      if (idToken && families.length > 0) {
+        await Promise.all(
+          families.slice(0, 25).map(async (f) => {
+            const fsMembers = await fsRestListCollection(idToken, `families/${f.id}/members`, 100).catch(() => []);
+            for (const m of fsMembers) {
+              const d = m.data;
+              const uid = String(d.userId || m.id);
+              if (!uid) continue;
+              db.prepare(`
+                INSERT INTO family_members (
+                  family_id, user_id, role, status, relation_tag, display_name, username, avatar_url, joined_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(family_id, user_id) DO UPDATE SET
+                  role = excluded.role,
+                  status = excluded.status,
+                  relation_tag = excluded.relation_tag,
+                  display_name = excluded.display_name,
+                  username = excluded.username,
+                  avatar_url = excluded.avatar_url,
+                  updated_at = excluded.updated_at
+              `).run(
+                f.id,
+                uid,
+                String(d.role || 'member'),
+                String(d.status || 'active'),
+                d.relationTag || null,
+                String(d.displayName || ''),
+                String(d.username || ''),
+                d.avatarUrl || null,
+                typeof d.joinedAt === 'string' ? d.joinedAt : new Date().toISOString(),
+                typeof d.updatedAt === 'string' ? d.updatedAt : new Date().toISOString()
+              );
+            }
+          })
+        );
+      }
+
+      const formatted = families.map((f) => {
+        const ownerMember = db
+          .prepare(`
+            SELECT COALESCE(p.display_name, fm.display_name) as display_name,
+                   COALESCE(p.username, fm.username) as username
+            FROM family_members fm
+            LEFT JOIN profiles p ON p.id = fm.user_id
+            WHERE fm.family_id = ? AND fm.user_id = ?
+            LIMIT 1
+          `)
+          .get(f.id, f.owner_id) as { display_name?: string; username?: string } | undefined;
+
+        const admins = db
+          .prepare(`
+            SELECT fm.user_id as userId, COALESCE(p.display_name, fm.display_name) as displayName,
+                   COALESCE(p.username, fm.username) as username
+            FROM family_members fm
+            LEFT JOIN profiles p ON p.id = fm.user_id
+            WHERE fm.family_id = ? AND fm.role = 'admin' AND fm.status = 'active'
+          `)
+          .all(f.id);
+
+        const ownerName = f.owner_display_name || ownerMember?.display_name || f.owner_id || 'Owner';
+        const ownerUsername = f.owner_username || ownerMember?.username || 'user';
+        const isSuspended = Boolean(f.is_suspended);
+        const memberCount = Number(f.member_count || 0);
+        const adminsCount = Math.max(Number(f.admins_count || 0), admins.length);
+
+        return {
+          ...f,
+          ownerId: f.owner_id,
+          ownerName,
+          ownerUsername,
+          memberCount,
+          maxMembers: Number(f.max_members || 5000),
+          adminsCount,
+          isSuspended,
+          is_suspended: isSuspended,
+          suspendedReason: f.suspended_reason || null,
+          suspendedAt: f.suspended_at || null,
+          createdAt: f.created_at,
+          updatedAt: f.updated_at,
+          admins,
+        };
+      });
+
+      return res.json({ families: formatted });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to list families' });
     }
@@ -1656,9 +1744,17 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         const uid = String(d.userId || m.id);
         if (!uid) continue;
         db.prepare(`
-          INSERT OR IGNORE INTO family_members (
+          INSERT INTO family_members (
             family_id, user_id, role, status, relation_tag, display_name, username, avatar_url, joined_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(family_id, user_id) DO UPDATE SET
+            role = excluded.role,
+            status = excluded.status,
+            relation_tag = excluded.relation_tag,
+            display_name = excluded.display_name,
+            username = excluded.username,
+            avatar_url = excluded.avatar_url,
+            updated_at = excluded.updated_at
         `).run(
           familyId,
           uid,
@@ -1924,10 +2020,24 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           { role: 'owner', updatedAt: nowIso },
           { updateMask: ['role', 'updatedAt'] }
         ),
+        fsRestSetOrPatchDoc(
+          idToken,
+          `users/${newOwnerId}/family_memberships/${familyId}`,
+          { role: 'owner', updatedAt: nowIso },
+          { updateMask: ['role', 'updatedAt'] }
+        ),
         prevOwnerId && prevOwnerId !== newOwnerId
           ? fsRestSetOrPatchDoc(
               idToken,
               `families/${familyId}/members/${prevOwnerId}`,
+              { role: 'admin', updatedAt: nowIso },
+              { updateMask: ['role', 'updatedAt'] }
+            )
+          : Promise.resolve(false),
+        prevOwnerId && prevOwnerId !== newOwnerId
+          ? fsRestSetOrPatchDoc(
+              idToken,
+              `users/${prevOwnerId}/family_memberships/${familyId}`,
               { role: 'admin', updatedAt: nowIso },
               { updateMask: ['role', 'updatedAt'] }
             )

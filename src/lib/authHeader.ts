@@ -32,6 +32,7 @@ export async function getAuthHeaders(forceRefresh = false): Promise<Record<strin
       if (idToken) {
         return {
           ...deviceHeaders,
+          'x-firebase-token': idToken,
           Authorization: `Bearer ${idToken}`,
         };
       }

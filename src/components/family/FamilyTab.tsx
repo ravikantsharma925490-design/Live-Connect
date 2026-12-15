@@ -12,7 +12,7 @@ import {
   Search,
 } from 'lucide-react';
 import { Conversation, FamilyInvite, FamilyMembership, Profile } from '@/src/types';
-import { isFamilyMembershipMuted } from '@/src/lib/family/constants';
+import { getFriendlyFamilyError, isFamilyMembershipMuted } from '@/src/lib/family/constants';
 import { UserAvatar } from '../ui/UserAvatar';
 import { CreateFamilyModal } from './CreateFamilyModal';
 import { JoinFamilyModal } from './JoinFamilyModal';
@@ -58,6 +58,8 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
   onSearchUsers,
   onShareInviteToDm,
   onRefreshFamilies,
+  externalJoinOpen,
+  onCloseExternalJoin,
   onOpenBubblePicker,
 }) => {
   const { t } = useLanguage();
@@ -65,7 +67,9 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
   const [createOpen, setCreateOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [respondingId, setRespondingId] = useState<string | null>(null);
+  const [inviteError, setInviteError] = useState<string | null>(null);
 
+  const isJoinModalOpen = joinOpen || Boolean(externalJoinOpen);
   const activeMembership = memberships.find((m) => m.familyId === activeFamilyId) || null;
   const hasActiveFamilyOnMobile = Boolean(activeFamilyId && activeMembership);
 
@@ -80,8 +84,11 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
 
   const handleRespondInvite = async (inviteId: string, action: 'accept' | 'decline') => {
     setRespondingId(inviteId);
+    setInviteError(null);
     try {
       await onRespondInvite(inviteId, action);
+    } catch (err) {
+      setInviteError(getFriendlyFamilyError(err, 'Could not respond to Family invite.'));
     } finally {
       setRespondingId(null);
     }
@@ -146,6 +153,19 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
 
         {/* List Scroll */}
         <div className="flex-1 overflow-y-auto px-3 pb-24 md:pb-4 space-y-2">
+          {inviteError && (
+            <div className="mt-2 p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+              <span>{inviteError}</span>
+              <button
+                type="button"
+                onClick={() => setInviteError(null)}
+                className="p-0.5 rounded-lg hover:bg-rose-200/50 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Pending Direct Invites */}
           {invites.length > 0 && (
             <div className="space-y-2 pt-1 pb-2">
@@ -367,9 +387,12 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
 
       {/* Join with Link Modal */}
       <JoinFamilyModal
-        isOpen={joinOpen}
+        isOpen={isJoinModalOpen}
         currentUser={currentUser}
-        onClose={() => setJoinOpen(false)}
+        onClose={() => {
+          setJoinOpen(false);
+          onCloseExternalJoin?.();
+        }}
         onConfirmJoin={onJoinByCode}
         onOpenFamily={(fid) => onSelectFamily(fid)}
       />

@@ -2767,3 +2767,54 @@ export async function fetchSharedMediaFs(params: {
     hasMore: start + paged.length < items.length,
   };
 }
+
+export interface TwoStepFirestorePayload {
+  userId: string;
+  enabled: boolean;
+  method: string | null;
+  totpSecretEnc: string | null;
+  backupCodeHashes: string[];
+  backupCodesEnc: string | null;
+}
+
+export async function saveTwoStepConfigFs(
+  userId: string,
+  payload: TwoStepFirestorePayload
+): Promise<boolean> {
+  if (!auth.currentUser || auth.currentUser.uid !== userId) {
+    return false;
+  }
+  const cleanPayload = {
+    userId,
+    enabled: Boolean(payload.enabled),
+    method: payload.enabled ? payload.method || 'email' : null,
+    totpSecretEnc: payload.enabled ? payload.totpSecretEnc || null : null,
+    backupCodeHashes: payload.enabled && Array.isArray(payload.backupCodeHashes) ? payload.backupCodeHashes.slice(0, 10) : [],
+    backupCodesEnc: payload.enabled ? payload.backupCodesEnc || null : null,
+  };
+  const path = `users/${userId}/security/two_step`;
+  try {
+    await setDoc(doc(db, 'users', userId, 'security', 'two_step'), {
+      ...cleanPayload,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    if (isOfflineOrUnavailableError(err)) {
+      try {
+        await restCommitWrites([
+          {
+            type: 'set',
+            path,
+            data: cleanPayload,
+            serverTimestampFields: ['updatedAt'],
+          },
+        ]);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+}

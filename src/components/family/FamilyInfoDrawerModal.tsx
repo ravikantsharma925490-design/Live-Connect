@@ -49,6 +49,7 @@ import {
   FAMILY_MEMBERS_PAGE_SIZE,
   FAMILY_MUTE_OPTIONS,
   FAMILY_RELATION_PRESETS,
+  getFriendlyFamilyError,
   getInviteUrlForCode,
   isFamilyMembershipMuted,
 } from '@/src/lib/family/constants';
@@ -148,6 +149,8 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const [sharedConvIds, setSharedConvIds] = useState<Record<string, boolean>>({});
   const [transferTarget, setTransferTarget] = useState<FamilyMember | null>(null);
+  const [transferCandidates, setTransferCandidates] = useState<FamilyMember[]>([]);
+  const [transferLoading, setTransferLoading] = useState(false);
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -193,7 +196,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
           setMembersOffset((prev) => prev + res.members.length);
         }
       } catch (err: any) {
-        flashBanner('err', err?.message || 'Failed to load members.');
+        flashBanner('err', getFriendlyFamilyError(err, 'Failed to load members.'));
       } finally {
         setMembersLoading(false);
       }
@@ -209,6 +212,8 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       setConfirmLeave(false);
       setConfirmClear(false);
       setEditingTagMember(null);
+      setTransferTarget(null);
+      setTransferCandidates([]);
       return;
     }
     setNameDraft(family.name);
@@ -249,6 +254,25 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       .catch(() => setRemovedMembers([]))
       .finally(() => setRemovedLoading(false));
   }, [isOpen, subView, family?.id, currentUser?.id, isPrivileged]);
+
+  // Load unfiltered active candidates when entering Transfer Ownership view
+  useEffect(() => {
+    if (!isOpen || subView !== 'transfer' || !family || !currentUser?.id || !isOwner) {
+      setTransferTarget(null);
+      return;
+    }
+    setTransferLoading(true);
+    listFamilyMembersPaged({
+      userId: currentUser.id,
+      familyId: family.id,
+      memberCount: family.memberCount,
+      limitCount: 100,
+      status: 'active',
+    })
+      .then((res) => setTransferCandidates(res.members.filter((m) => m.userId !== currentUser.id)))
+      .catch(() => setTransferCandidates(members.filter((m) => m.userId !== currentUser.id)))
+      .finally(() => setTransferLoading(false));
+  }, [isOpen, subView, family?.id, currentUser?.id, isOwner]);
 
   // Search users to invite
   useEffect(() => {
@@ -300,7 +324,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await onRefresh();
       flashBanner('ok', 'Family name updated.');
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Failed to rename Family.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Failed to rename Family.'));
     } finally {
       setActionBusy(null);
     }
@@ -330,7 +354,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
         flashBanner('ok', 'Family photo updated.');
       }
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Failed to update Family photo.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Failed to update Family photo.'));
     } finally {
       setUploadingPhoto(false);
       if (photoInputRef.current) photoInputRef.current.value = '';
@@ -346,7 +370,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       });
       await onRefresh();
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not update setting.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not update setting.'));
     } finally {
       setActionBusy(null);
     }
@@ -367,7 +391,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
             : 'Invite link enabled.'
       );
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not update invite link.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not update invite link.'));
     } finally {
       setActionBusy(null);
     }
@@ -397,7 +421,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
           : res.skipped[0]?.reason || 'No invites sent.'
       );
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Failed to send invites.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Failed to send invites.'));
     } finally {
       setActionBusy(null);
     }
@@ -416,7 +440,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await loadMembersPage(true);
       flashBanner('ok', action.startsWith('approve') ? 'Approved.' : 'Rejected.');
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Failed to process requests.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Failed to process requests.'));
     } finally {
       setActionBusy(null);
     }
@@ -448,7 +472,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await loadMembersPage(true);
       flashBanner('ok', 'Relation tag updated.');
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Failed to update relation tag.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Failed to update relation tag.'));
     } finally {
       setActionBusy(null);
     }
@@ -464,7 +488,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await onRefresh();
       flashBanner('ok', `${member.displayName} is now ${nextRole === 'admin' ? 'an Admin' : 'a Member'}.`);
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not change role.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not change role.'));
     } finally {
       setActionBusy(null);
     }
@@ -478,7 +502,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await onRefresh();
       flashBanner('ok', `Removed ${member.displayName}.`);
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not remove member.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not remove member.'));
     } finally {
       setActionBusy(null);
     }
@@ -491,7 +515,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       setRemovedMembers((prev) => prev.filter((m) => m.userId !== member.userId));
       flashBanner('ok', `${member.displayName} can now rejoin.`);
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not allow rejoin.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not allow rejoin.'));
     } finally {
       setActionBusy(null);
     }
@@ -505,7 +529,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await onRefresh();
       flashBanner('ok', duration === 'off' ? 'Family notifications unmuted.' : 'Family muted.');
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not update mute setting.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not update mute setting.'));
     } finally {
       setActionBusy(null);
     }
@@ -519,7 +543,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await onRefresh();
       flashBanner('ok', 'Chat cleared for your account.');
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not clear chat.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not clear chat.'));
     } finally {
       setActionBusy(null);
     }
@@ -538,7 +562,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       onLeftOrDeleted();
       onClose();
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not leave Family.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not leave Family.'));
     } finally {
       setActionBusy(null);
     }
@@ -555,7 +579,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       await loadMembersPage(true);
       flashBanner('ok', `Ownership transferred to ${transferTarget.displayName}.`);
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not transfer ownership.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not transfer ownership.'));
     } finally {
       setActionBusy(null);
     }
@@ -569,7 +593,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
       onLeftOrDeleted();
       onClose();
     } catch (err: any) {
-      flashBanner('err', err?.message || 'Could not delete Family.');
+      flashBanner('err', getFriendlyFamilyError(err, 'Could not delete Family.'));
     } finally {
       setActionBusy(null);
     }
@@ -947,29 +971,36 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
                     </button>
                   </div>
                 </div>
+              ) : transferLoading ? (
+                <div className="py-6 flex items-center justify-center gap-2 text-xs text-neutral-500">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Loading active members...</span>
+                </div>
+              ) : transferCandidates.length === 0 ? (
+                <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700 text-xs text-neutral-500 text-center">
+                  No other active members are in this Family yet. Invite another member first before transferring ownership.
+                </div>
               ) : (
                 <div className="space-y-1.5 max-h-72 overflow-y-auto">
-                  {members
-                    .filter((m) => m.userId !== currentUser.id)
-                    .map((m) => (
-                      <button
-                        key={m.userId}
-                        type="button"
-                        onClick={() => setTransferTarget(m)}
-                        className="w-full p-2.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700/70 hover:border-amber-500 flex items-center justify-between gap-2.5 text-left cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <UserAvatar src={m.avatarUrl} name={m.displayName} id={m.userId} className="w-9 h-9" />
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-neutral-900 dark:text-neutral-100 truncate">
-                              {m.displayName}
-                            </p>
-                            <p className="text-[11px] text-neutral-500 font-mono truncate">@{m.username}</p>
-                          </div>
+                  {transferCandidates.map((m) => (
+                    <button
+                      key={m.userId}
+                      type="button"
+                      onClick={() => setTransferTarget(m)}
+                      className="w-full p-2.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700/70 hover:border-amber-500 flex items-center justify-between gap-2.5 text-left cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <UserAvatar src={m.avatarUrl} name={m.displayName} id={m.userId} className="w-9 h-9" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                            {m.displayName}
+                          </p>
+                          <p className="text-[11px] text-neutral-500 font-mono truncate">@{m.username}</p>
                         </div>
-                        <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400">Select</span>
-                      </button>
-                    ))}
+                      </div>
+                      <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400">Select</span>
+                    </button>
+                  ))}
                 </div>
               )}
             </div>

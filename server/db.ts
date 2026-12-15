@@ -1209,6 +1209,7 @@ interface SignedSessionPayload {
   did?: string;
   dnm?: string;
   pl?: string;
+  ts?: string;
 }
 
 let cachedSessionSecret: string | null = null;
@@ -1337,7 +1338,7 @@ function encryptSessionPriv(obj: Record<string, any>): string | null {
   }
 }
 
-function decryptSessionPriv(blob: string | undefined): { p?: string; a?: number; ff?: number; ul?: number } | null {
+function decryptSessionPriv<T = { p?: string; a?: number; ff?: number; ul?: number }>(blob: string | undefined): T | null {
   try {
     if (!blob || typeof blob !== 'string') return null;
     const parts = blob.split('.');
@@ -1348,10 +1349,173 @@ function decryptSessionPriv(blob: string | undefined): { p?: string; a?: number;
     const decipher = crypto.createDecipheriv('aes-256-gcm', getSessionAesKey(), iv);
     decipher.setAuthTag(tag);
     const dec = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
-    return JSON.parse(dec) as { p?: string; a?: number; ff?: number; ul?: number };
+    return JSON.parse(dec) as T;
   } catch {
     return null;
   }
+}
+
+interface SessionTwoStepSnapshot {
+  e: 0 | 1;
+  m?: string | null;
+  t?: string | null;
+  u: string;
+  b?: Array<[string, string | null]>;
+}
+
+export function buildSessionTwoStepSnapshotBlob(userId: string): string | null {
+  if (!userId) return null;
+  try {
+    const secRow = db
+      .prepare('SELECT two_step_enabled, two_step_method, totp_secret_enc, updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userId) as
+      | { two_step_enabled?: number; two_step_method?: string | null; totp_secret_enc?: string | null; updated_at?: string }
+      | undefined;
+    if (!secRow) return null;
+
+    const enabled = Boolean(secRow.two_step_enabled);
+    const nowIso = new Date().toISOString();
+    if (!enabled) {
+      return encryptSessionPriv({
+        e: 0,
+        u: secRow.updated_at || nowIso,
+      });
+    }
+
+    const rawMethod = typeof secRow.two_step_method === 'string' ? secRow.two_step_method : 'email';
+    const method =
+      rawMethod === 'google' || rawMethod === 'email' || rawMethod === 'password' || rawMethod === 'totp'
+        ? rawMethod
+        : 'email';
+    const totpSecretEnc =
+      method === 'totp' && typeof secRow.totp_secret_enc === 'string' && secRow.totp_secret_enc.trim()
+        ? secRow.totp_secret_enc.trim().slice(0, 512)
+        : null;
+
+    const backupRows = db
+      .prepare(
+        'SELECT code_hash, code_enc FROM backup_codes WHERE user_id = ? AND used_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT 10'
+      )
+      .all(userId) as Array<{ code_hash?: string; code_enc?: string | null }>;
+
+    const compactBackups: Array<[string, string | null]> = [];
+    for (const row of backupRows) {
+      const h = String(row.code_hash || '').trim();
+      if (h.length >= 16 && h.length <= 128) {
+        const enc = typeof row.code_enc === 'string' && row.code_enc.trim() ? row.code_enc.trim().slice(0, 256) : null;
+        compactBackups.push([h, enc]);
+      }
+    }
+
+    const snap: SessionTwoStepSnapshot = {
+      e: 1,
+      m: method,
+      ...(totpSecretEnc ? { t: totpSecretEnc } : {}),
+      u: secRow.updated_at || nowIso,
+      ...(compactBackups.length > 0 ? { b: compactBackups } : {}),
+    };
+    return encryptSessionPriv(snap);
+  } catch {
+    return null;
+  }
+}
+
+export function restoreUserSecurityFromSnapshotBlob(userId: string, blob?: string | null): boolean {
+  if (!userId || !blob || typeof blob !== 'string') return false;
+  const snap = decryptSessionPriv<SessionTwoStepSnapshot>(blob);
+  if (!snap || (snap.e !== 0 && snap.e !== 1)) return false;
+
+  const existing = db
+    .prepare('SELECT user_id, two_step_enabled, updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+    .get(userId) as { user_id?: string; two_step_enabled?: number; updated_at?: string | null } | undefined;
+
+  const snapMs = snap.u ? Date.parse(snap.u) : 0;
+  const existingMs = existing?.updated_at ? Date.parse(existing.updated_at) : 0;
+  const isNewerThanExisting =
+    !existing ||
+    (Number.isFinite(snapMs) && snapMs > 0 && (!Number.isFinite(existingMs) || snapMs > existingMs + 500));
+
+  const unusedRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM backup_codes WHERE user_id = ? AND used_at IS NULL')
+    .get(userId) as { cnt?: number } | undefined;
+  const unusedCount = Number(unusedRow?.cnt || 0);
+
+  const enabled = snap.e === 1;
+  const method =
+    enabled &&
+    (snap.m === 'google' || snap.m === 'email' || snap.m === 'password' || snap.m === 'totp')
+      ? snap.m
+      : enabled
+        ? 'email'
+        : null;
+  const totpSecretEnc =
+    enabled && method === 'totp' && typeof snap.t === 'string' && snap.t.trim()
+      ? snap.t.trim().slice(0, 512)
+      : null;
+  const effectiveUpdatedAt = snap.u || new Date().toISOString();
+
+  if (!isNewerThanExisting) {
+    // Still backfill missing unused backup codes if SQLite has enabled 2-step with 0 unused codes at identical timestamp
+    if (
+      enabled &&
+      Boolean(existing?.two_step_enabled) &&
+      unusedCount === 0 &&
+      Array.isArray(snap.b) &&
+      snap.b.length > 0 &&
+      (!Number.isFinite(existingMs) || Math.abs(existingMs - snapMs) <= 1000)
+    ) {
+      const insertBackup = db.prepare(
+        'INSERT INTO backup_codes (id, user_id, code_hash, code_enc, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)'
+      );
+      for (const pair of snap.b.slice(0, 10)) {
+        if (!Array.isArray(pair) || typeof pair[0] !== 'string') continue;
+        const codeHash = pair[0].trim();
+        const codeEnc = typeof pair[1] === 'string' && pair[1].trim() ? pair[1].trim().slice(0, 256) : null;
+        if (codeHash.length >= 16 && codeHash.length <= 128) {
+          insertBackup.run(generateId(), userId, codeHash, codeEnc, effectiveUpdatedAt);
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         two_step_enabled = excluded.two_step_enabled,
+         two_step_method = excluded.two_step_method,
+         totp_secret_enc = excluded.totp_secret_enc,
+         updated_at = excluded.updated_at`
+    ).run(userId, enabled ? 1 : 0, method, totpSecretEnc, effectiveUpdatedAt);
+
+    if (!enabled) {
+      db.prepare('DELETE FROM backup_codes WHERE user_id = ?').run(userId);
+    } else if (Array.isArray(snap.b)) {
+      db.prepare('DELETE FROM backup_codes WHERE user_id = ? AND used_at IS NULL').run(userId);
+      const insertBackup = db.prepare(
+        'INSERT INTO backup_codes (id, user_id, code_hash, code_enc, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)'
+      );
+      for (const pair of snap.b.slice(0, 10)) {
+        if (!Array.isArray(pair) || typeof pair[0] !== 'string') continue;
+        const codeHash = pair[0].trim();
+        const codeEnc = typeof pair[1] === 'string' && pair[1].trim() ? pair[1].trim().slice(0, 256) : null;
+        if (codeHash.length >= 16 && codeHash.length <= 128) {
+          insertBackup.run(generateId(), userId, codeHash, codeEnc, effectiveUpdatedAt);
+        }
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
+    return false;
+  }
+  return true;
 }
 
 export function verifySignedSessionToken(token: string): SignedSessionPayload | null {
@@ -1512,6 +1676,8 @@ export function createSessionForUser(
   if (deviceId) payload.did = String(deviceId).slice(0, 128);
   if (meta?.deviceName) payload.dnm = String(meta.deviceName).slice(0, 120);
   if (meta?.platform) payload.pl = String(meta.platform).slice(0, 32);
+  const tsBlob = buildSessionTwoStepSnapshotBlob(userId);
+  if (tsBlob) payload.ts = tsBlob;
 
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -1645,6 +1811,12 @@ export function refreshSessionTokenForUserProfile(
   if (parsed.did) updatedPayload.did = parsed.did;
   if (parsed.dnm) updatedPayload.dnm = parsed.dnm;
   if (parsed.pl) updatedPayload.pl = parsed.pl;
+  const freshTsBlob = buildSessionTwoStepSnapshotBlob(userId);
+  if (freshTsBlob) {
+    updatedPayload.ts = freshTsBlob;
+  } else if (parsed.ts) {
+    updatedPayload.ts = parsed.ts;
+  }
 
   const payloadB64 = Buffer.from(JSON.stringify(updatedPayload), 'utf8').toString('base64url');
   const sig = crypto
@@ -1854,6 +2026,10 @@ export function hydrateWipedUserAndProfileFromSignedPayload(
     }
   }
 
+  if (userRow && parsed.ts) {
+    restoreUserSecurityFromSnapshotBlob(userRow.id, parsed.ts);
+  }
+
   return userRow;
 }
 
@@ -1998,6 +2174,17 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
     | DbUserRow
     | undefined;
   if (!userRow) return null;
+  if (token.startsWith('lcs1.')) {
+    const hasSecRow = db
+      .prepare('SELECT 1 FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userRow.id);
+    if (!hasSecRow) {
+      const parsedTok = verifySignedSessionToken(token);
+      if (parsedTok?.ts) {
+        restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+      }
+    }
+  }
   return {
     session: {
       access_token: sess.token,

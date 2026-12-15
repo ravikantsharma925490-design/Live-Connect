@@ -17,6 +17,7 @@ import {
   writeBatch,
   increment,
   DocumentSnapshot,
+  Timestamp,
 } from 'firebase/firestore';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import {
@@ -95,6 +96,15 @@ async function getDocDataWithRestFallback(
 
 function makeCode(len = 12): string {
   return `fam_${generateUUID().replace(/-/g, '').slice(0, len)}`;
+}
+
+function isDomainValidationError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = String((err as any)?.code || '').toLowerCase();
+  if (code) return false;
+  const msg = err.message || '';
+  if (!msg || msg.includes('Firestore') || msg.startsWith('{"error":')) return false;
+  return true;
 }
 
 function mapFsFamily(id: string, d: any, pendingRequestsCount?: number): Family {
@@ -258,7 +268,10 @@ export async function listMyFamiliesAndInvites(userId: string): Promise<{
           hadTransientFamilyError = true;
           return;
         }
-        if (!famRes.exists || !famRes.data) return;
+        if (!famRes.exists || !famRes.data) {
+          await deleteDoc(doc(db, 'users', userId, 'family_memberships', famId)).catch(() => {});
+          return;
+        }
         const fd = famRes.data;
 
         const isPrivileged = md.status === 'active' && (md.role === 'owner' || md.role === 'admin');
@@ -278,10 +291,13 @@ export async function listMyFamiliesAndInvites(userId: string): Promise<{
             ? md.clearedAt
             : md.lastReadAt || md.joinedAt;
           if (baseline) {
+            const baselineTs = baseline instanceof Timestamp
+              ? baseline
+              : Timestamp.fromDate(new Date(tsToIso(baseline)));
             const unreadSnap = await getDocs(
               query(
                 collection(db, 'families', famId, 'messages'),
-                where('createdAt', '>', baseline),
+                where('createdAt', '>', baselineTs),
                 orderBy('createdAt', 'desc'),
                 limit(25)
               )
@@ -412,6 +428,7 @@ export async function createFamily(
       displayNameLower: ownerName.toLowerCase(),
       username: user.username,
       avatarUrl: user.avatar_url || null,
+      isVerified: Boolean(user.is_verified),
       joinedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -566,6 +583,9 @@ export async function joinFamilyByCode(
       throw new Error('This invite link is no longer valid.');
     }
     const fam = famSnap.data();
+    if (fam.isSuspended) {
+      throw new Error(fam.suspendedReason || 'This Family is currently suspended and cannot accept new members.');
+    }
 
     const existingSnap = await getDoc(doc(db, 'families', famId, 'members', user.id)).catch(() => null);
     if (existingSnap?.exists()) {
@@ -607,6 +627,7 @@ export async function joinFamilyByCode(
           displayNameLower: displayName.toLowerCase(),
           username: user.username,
           avatarUrl: user.avatar_url || null,
+          isVerified: Boolean(user.is_verified),
           joinedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
@@ -669,6 +690,7 @@ export async function joinFamilyByCode(
         displayNameLower: displayName.toLowerCase(),
         username: user.username,
         avatarUrl: user.avatar_url || null,
+        isVerified: Boolean(user.is_verified),
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       },
@@ -786,6 +808,9 @@ export async function updateFamilySettings(
     const famSnap = await getDoc(doc(db, 'families', familyId));
     if (!famSnap.exists()) throw new Error('Family not found.');
     const current = famSnap.data();
+    if (current.isSuspended) {
+      throw new Error(current.suspendedReason || 'This Family has been suspended and its settings cannot be updated.');
+    }
     const actorName = user.display_name || user.username || 'Admin';
 
     const payload: Record<string, any> = { updatedAt: serverTimestamp() };
@@ -837,6 +862,7 @@ export async function updateFamilySettings(
     const updatedSnap = await getDoc(doc(db, 'families', familyId));
     return mapFsFamily(familyId, updatedSnap.data());
   } catch (err) {
+    if (isDomainValidationError(err)) throw err;
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}`);
   }
 }
@@ -858,6 +884,9 @@ export async function manageFamilyInviteLink(
     const famSnap = await getDoc(doc(db, 'families', familyId));
     if (!famSnap.exists()) throw new Error('Family not found.');
     const fam = famSnap.data();
+    if (fam.isSuspended && action !== 'disable') {
+      throw new Error(fam.suspendedReason || 'This Family is suspended.');
+    }
 
     if (action === 'disable') {
       await updateDoc(doc(db, 'families', familyId), {
@@ -915,6 +944,7 @@ export async function manageFamilyInviteLink(
     const updated = await getDoc(doc(db, 'families', familyId));
     return mapFsFamily(familyId, updated.data());
   } catch (err) {
+    if (isDomainValidationError(err)) throw err;
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}`);
   }
 }
@@ -990,13 +1020,17 @@ export async function listFamilyMembersPaged(params: {
     let usedFallbackQuery = false;
     try {
       snap = await getDocs(q);
+      if (!qStr && !params.cursorDoc && snap.docs.length === 0 && params.memberCount > 0) {
+        usedFallbackQuery = true;
+        snap = await getDocs(query(baseCol, where('status', '==', targetStatus), limit(500)));
+      }
     } catch (queryErr: any) {
       const code = String(queryErr?.code || '').toLowerCase();
       const msg = String(queryErr?.message || '').toLowerCase();
       if (code === 'failed-precondition' || msg.includes('index')) {
         usedFallbackQuery = true;
         snap = await getDocs(
-          query(baseCol, where('status', '==', targetStatus), limit(qStr ? 500 : pageSize))
+          query(baseCol, where('status', '==', targetStatus), limit(500))
         );
       } else {
         throw queryErr;
@@ -1024,16 +1058,20 @@ export async function listFamilyMembersPaged(params: {
       };
     });
 
+    let filteredTotal = members.length;
     if (usedFallbackQuery) {
       if (qStr) {
         members = members.filter(
           (m) =>
             m.displayName.toLowerCase().includes(qStr) ||
-            m.username.toLowerCase().includes(qStr)
+            m.username.toLowerCase().includes(qStr) ||
+            (m.relationTag || '').toLowerCase().includes(qStr)
         );
       }
       members.sort((a, b) => a.displayName.localeCompare(b.displayName));
-      members = members.slice(0, pageSize);
+      filteredTotal = members.length;
+      const startIdx = Math.max(0, params.offset || 0);
+      members = members.slice(startIdx, startIdx + pageSize);
     }
 
     // Hydrate verified badge (always) and online status (only when memberCount <= 50) for this page
@@ -1055,12 +1093,13 @@ export async function listFamilyMembersPaged(params: {
       );
     }
 
+    const startIdx = Math.max(0, params.offset || 0);
     return {
       members,
-      hasMore: snap.docs.length === pageSize,
-      total: targetStatus === 'active' && !qStr ? params.memberCount : members.length,
+      hasMore: usedFallbackQuery ? startIdx + members.length < filteredTotal : snap.docs.length === pageSize,
+      total: targetStatus === 'active' && !qStr ? params.memberCount : (usedFallbackQuery ? filteredTotal : members.length),
       hidePresence,
-      lastDoc: snap.docs.length > 0 ? (snap.docs[snap.docs.length - 1] as DocumentSnapshot) : null,
+      lastDoc: usedFallbackQuery ? null : (snap.docs.length > 0 ? (snap.docs[snap.docs.length - 1] as DocumentSnapshot) : null),
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, `families/${params.familyId}/members`);
@@ -1090,6 +1129,9 @@ export async function inviteUsersToFamily(
   }
 
   try {
+    if (family.isSuspended) {
+      throw new Error(family.suspendedReason || 'This Family is suspended and cannot send invites.');
+    }
     const dayKey = new Date().toISOString().slice(0, 10);
     const dailyRef = doc(db, 'users', inviter.id, 'family_daily_invites', dayKey);
     const dailySnap = await getDoc(dailyRef).catch(() => null);
@@ -1213,6 +1255,7 @@ export async function respondToFamilyInvite(
         displayNameLower: displayName.toLowerCase(),
         username: user.username,
         avatarUrl: user.avatar_url || null,
+        isVerified: Boolean(user.is_verified),
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       },
@@ -1323,8 +1366,14 @@ export async function processFamilyJoinRequests(
 
     if (targets.length === 0) return;
     const isApprove = action === 'approve' || action === 'approve_all';
-    if (isApprove && family.memberCount + targets.length > FAMILY_MAX_MEMBERS) {
-      throw new Error(`Approving these requests would exceed ${FAMILY_MAX_MEMBERS} members.`);
+    if (isApprove) {
+      const famSnap = await getDoc(doc(db, 'families', family.id)).catch(() => null);
+      if (famSnap?.exists() && famSnap.data().isSuspended) {
+        throw new Error(famSnap.data().suspendedReason || 'This Family is suspended and cannot approve requests.');
+      }
+      if (family.memberCount + targets.length > FAMILY_MAX_MEMBERS) {
+        throw new Error(`Approving these requests would exceed ${FAMILY_MAX_MEMBERS} members.`);
+      }
     }
 
     const autoMute = family.memberCount >= FAMILY_LARGE_THRESHOLD;
@@ -1557,13 +1606,22 @@ export async function transferFamilyOwnership(
     await batch.commit();
 
     await Promise.all([
-      updateDoc(doc(db, 'users', owner.id, 'family_memberships', familyId), { role: 'admin', updatedAt: serverTimestamp() }).catch(() => {}),
-      updateDoc(doc(db, 'users', targetMember.userId, 'family_memberships', familyId), { role: 'owner', updatedAt: serverTimestamp() }).catch(() => {}),
+      setDoc(
+        doc(db, 'users', owner.id, 'family_memberships', familyId),
+        { familyId, userId: owner.id, role: 'admin', status: 'active', updatedAt: serverTimestamp() },
+        { merge: true }
+      ).catch(() => {}),
+      setDoc(
+        doc(db, 'users', targetMember.userId, 'family_memberships', familyId),
+        { familyId, userId: targetMember.userId, role: 'owner', status: 'active', updatedAt: serverTimestamp() },
+        { merge: true }
+      ).catch(() => {}),
     ]);
 
     const oldName = owner.display_name || owner.username || 'Owner';
-    await writeFsSystemMessage(familyId, `${oldName} transferred Family ownership to ${targetMember.displayName}`);
+    await writeFsSystemMessage(familyId, `${oldName} transferred Family ownership to ${targetMember.displayName}`).catch(() => {});
   } catch (err) {
+    if (isDomainValidationError(err)) throw err;
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}`);
   }
 }
@@ -1624,8 +1682,16 @@ export async function leaveFamily(user: Profile, familyId: string): Promise<void
   }
 
   try {
+    const famSnap = await getDoc(doc(db, 'families', familyId)).catch(() => null);
+    if (famSnap && !famSnap.exists()) {
+      await deleteDoc(doc(db, 'users', user.id, 'family_memberships', familyId)).catch(() => {});
+      return;
+    }
+    if (famSnap?.exists() && famSnap.data().ownerId === user.id) {
+      throw new Error('You must transfer Family ownership to another member before leaving.');
+    }
+
     const displayName = user.display_name || user.username || 'Member';
-    await writeFsSystemMessage(familyId, `${displayName} left`);
     await updateDoc(doc(db, 'families', familyId, 'members', user.id), {
       status: 'left',
       role: 'member',
@@ -1636,7 +1702,9 @@ export async function leaveFamily(user: Profile, familyId: string): Promise<void
       memberCount: increment(-1),
       updatedAt: serverTimestamp(),
     });
+    await writeFsSystemMessage(familyId, `${displayName} left`).catch(() => {});
   } catch (err) {
+    if (isDomainValidationError(err)) throw err;
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}`);
   }
 }
@@ -1699,11 +1767,23 @@ export async function fetchFamilyMessages(
   }
 
   try {
-    const q = query(
-      collection(db, 'families', familyId, 'messages'),
-      orderBy('createdAt', 'desc'),
-      limit(FAMILY_MESSAGES_PAGE_SIZE)
-    );
+    const baseCol = collection(db, 'families', familyId, 'messages');
+    let q;
+    if (beforeIso) {
+      const parsedDate = new Date(beforeIso);
+      if (!Number.isNaN(parsedDate.getTime())) {
+        q = query(
+          baseCol,
+          orderBy('createdAt', 'desc'),
+          startAfter(Timestamp.fromDate(parsedDate)),
+          limit(FAMILY_MESSAGES_PAGE_SIZE)
+        );
+      } else {
+        q = query(baseCol, orderBy('createdAt', 'desc'), limit(FAMILY_MESSAGES_PAGE_SIZE));
+      }
+    } else {
+      q = query(baseCol, orderBy('createdAt', 'desc'), limit(FAMILY_MESSAGES_PAGE_SIZE));
+    }
     const snap = await getDocs(q);
     let list = snap.docs.map((d) => mapFsMessage(d.id, d.data())).reverse();
     if (clearedAt) {
@@ -2020,6 +2100,7 @@ export async function togglePinFamilyMessage(
     });
     return nextPins;
   } catch (err) {
+    if (isDomainValidationError(err)) throw err;
     handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
   }
 }

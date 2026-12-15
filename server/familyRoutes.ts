@@ -252,7 +252,8 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           SELECT fm.*, f.id as f_id, f.name, f.photo_url, f.owner_id, f.member_count, f.max_members,
                  f.join_approval_required, f.only_admins_can_send, f.invite_code, f.invite_link_enabled,
                  f.pinned_messages_json, f.last_message_id, f.last_message_text, f.last_message_sender_id,
-                 f.last_message_sender_name, f.last_message_at, f.created_at as f_created_at, f.updated_at as f_updated_at
+                 f.last_message_sender_name, f.last_message_at, f.is_suspended, f.suspended_reason,
+                 f.created_at as f_created_at, f.updated_at as f_updated_at
           FROM family_members fm
           INNER JOIN families f ON f.id = fm.family_id
           WHERE fm.user_id = ? AND fm.status IN ('active', 'pending')
@@ -284,6 +285,8 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
             last_message_sender_id: row.last_message_sender_id,
             last_message_sender_name: row.last_message_sender_name,
             last_message_at: row.last_message_at,
+            is_suspended: row.is_suspended,
+            suspended_reason: row.suspended_reason,
             created_at: row.f_created_at,
             updated_at: row.f_updated_at,
           },
@@ -973,6 +976,12 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const fam = db.prepare('SELECT * FROM families WHERE id = ?').get(familyId) as any;
       if (!fam) return res.status(404).json({ error: 'Family not found.' });
+      if (fam.is_suspended) {
+        return res.status(403).json({
+          error: fam.suspended_reason ? `This Family is suspended: ${fam.suspended_reason}` : 'This Family is suspended and cannot send invites.',
+          code: 'FAMILY_SUSPENDED',
+        });
+      }
 
       const rawIds = Array.isArray(req.body?.inviteeIds) ? req.body.inviteeIds : [];
       const inviteeIds: string[] = Array.from(
@@ -1150,6 +1159,12 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       }
 
       const isApprove = action === 'approve' || action === 'approve_all';
+      if (isApprove && fam.is_suspended) {
+        return res.status(403).json({
+          error: fam.suspended_reason ? `This Family is suspended: ${fam.suspended_reason}` : 'This Family is suspended and cannot approve new members.',
+          code: 'FAMILY_SUSPENDED',
+        });
+      }
       if (isApprove && Number(fam.member_count || 0) + pendingRows.length > MAX_MEMBERS) {
         return res.status(400).json({ error: `Approving these requests would exceed the ${MAX_MEMBERS} member limit.` });
       }
@@ -1774,6 +1789,27 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
                 ? "I'm Safe check-in"
                 : finalContent.slice(0, 160);
 
+      const resolvedMediaType =
+        mediaType || (msgType === 'image' ? 'image' : msgType === 'voice' ? 'voice' : null);
+      let resolvedMediaUrl = typeof mediaUrl === 'string' && mediaUrl.trim() ? mediaUrl.trim().slice(0, 1024) : null;
+      if (!resolvedMediaUrl && finalContent.startsWith('[IMAGE:') && finalContent.endsWith(']')) {
+        const inside = finalContent.slice(7, -1);
+        if (inside.startsWith('http://') || inside.startsWith('https://')) {
+          const slashIdx = inside.indexOf('/', 8);
+          const nextColon = slashIdx !== -1 ? inside.indexOf(':', slashIdx) : -1;
+          resolvedMediaUrl = (nextColon !== -1 ? inside.slice(0, nextColon) : inside).slice(0, 1024);
+        } else if (inside.startsWith('/')) {
+          const colonIdx = inside.indexOf(':');
+          resolvedMediaUrl = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).slice(0, 1024);
+        }
+      } else if (!resolvedMediaUrl && finalContent.startsWith('[VOICE:') && finalContent.endsWith(']')) {
+        const tokens = finalContent.slice(7, -1);
+        const colonIdx = tokens.indexOf(':');
+        if (colonIdx !== -1) {
+          resolvedMediaUrl = tokens.slice(colonIdx + 1).slice(0, 1024);
+        }
+      }
+
       db.exec('BEGIN');
       try {
         db.prepare(`
@@ -1794,8 +1830,8 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           mem.relation_tag || null,
           msgType,
           finalContent,
-          mediaUrl || null,
-          mediaType || null,
+          resolvedMediaUrl,
+          resolvedMediaType,
           cloudinaryPublicId || null,
           b2FileId || null,
           b2FileName || null,

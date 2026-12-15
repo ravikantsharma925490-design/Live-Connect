@@ -25,6 +25,7 @@ import { AppNotification, Profile } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { getFriendlyFamilyError } from '@/src/lib/family/constants';
 
 interface NotificationModalProps {
   isOpen: boolean;
@@ -59,6 +60,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
 }) => {
   const { t } = useLanguage();
   const [handledInvites, setHandledInvites] = useState<Record<string, 'accepted' | 'declined' | 'busy'>>({});
+  const [inviteErrors, setInviteErrors] = useState<Record<string, string>>({});
   if (!isOpen) return null;
 
   const getNotificationIcon = (type: AppNotification['type']) => {
@@ -256,13 +258,22 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                               onClick={async (e) => {
                                 e.stopPropagation();
                                 setHandledInvites((prev) => ({ ...prev, [notif.id]: 'busy' }));
+                                setInviteErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next[notif.id];
+                                  return next;
+                                });
                                 try {
-                                  await onRespondFamilyInvite(notif.reference_id!, 'accept');
+                                  const res = await onRespondFamilyInvite(notif.reference_id!, 'accept');
                                   setHandledInvites((prev) => ({ ...prev, [notif.id]: 'accepted' }));
                                   onMarkAsRead(notif.id);
-                                  onOpenFamily?.();
+                                  onOpenFamily?.(res?.familyId);
                                   onClose();
-                                } catch {
+                                } catch (err) {
+                                  setInviteErrors((prev) => ({
+                                    ...prev,
+                                    [notif.id]: getFriendlyFamilyError(err, 'Could not accept invite.'),
+                                  }));
                                   setHandledInvites((prev) => {
                                     const copy = { ...prev };
                                     delete copy[notif.id];
@@ -280,11 +291,20 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                               onClick={async (e) => {
                                 e.stopPropagation();
                                 setHandledInvites((prev) => ({ ...prev, [notif.id]: 'busy' }));
+                                setInviteErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next[notif.id];
+                                  return next;
+                                });
                                 try {
                                   await onRespondFamilyInvite(notif.reference_id!, 'decline');
                                   setHandledInvites((prev) => ({ ...prev, [notif.id]: 'declined' }));
                                   onMarkAsRead(notif.id);
-                                } catch {
+                                } catch (err) {
+                                  setInviteErrors((prev) => ({
+                                    ...prev,
+                                    [notif.id]: getFriendlyFamilyError(err, 'Could not decline invite.'),
+                                  }));
                                   setHandledInvites((prev) => {
                                     const copy = { ...prev };
                                     delete copy[notif.id];
@@ -296,6 +316,11 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                             >
                               Decline
                             </button>
+                            {inviteErrors[notif.id] && (
+                              <p className="w-full text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+                                {inviteErrors[notif.id]}
+                              </p>
+                            )}
                           </>
                         )
                       )}

@@ -61,6 +61,7 @@ export function useFamilies(userProfile: Profile | null) {
 
   const fetchingRef = useRef(false);
   const pendingRefreshRef = useRef(false);
+  const snapshotDebounceRef = useRef<number | null>(null);
   const prevUserIdRef = useRef<string | null>(userId);
 
   const refreshFamilies = useCallback(async () => {
@@ -112,6 +113,16 @@ export function useFamilies(userProfile: Profile | null) {
     }
   }, [userId]);
 
+  const scheduleDebouncedRefresh = useCallback(() => {
+    if (snapshotDebounceRef.current) {
+      window.clearTimeout(snapshotDebounceRef.current);
+    }
+    snapshotDebounceRef.current = window.setTimeout(() => {
+      snapshotDebounceRef.current = null;
+      void refreshFamilies();
+    }, 450);
+  }, [refreshFamilies]);
+
   useEffect(() => {
     if (prevUserIdRef.current !== userId) {
       prevUserIdRef.current = userId;
@@ -160,7 +171,7 @@ export function useFamilies(userProfile: Profile | null) {
             ) {
               return;
             }
-            refreshFamilies();
+            scheduleDebouncedRefresh();
           },
           (err) => {
             console.warn('Transient family_memberships listener error:', err?.message || err);
@@ -177,7 +188,7 @@ export function useFamilies(userProfile: Profile | null) {
             ) {
               return;
             }
-            refreshFamilies();
+            scheduleDebouncedRefresh();
           },
           (err) => {
             console.warn('Transient family_invites listener error:', err?.message || err);
@@ -190,10 +201,14 @@ export function useFamilies(userProfile: Profile | null) {
 
     return () => {
       window.clearInterval(interval);
+      if (snapshotDebounceRef.current) {
+        window.clearTimeout(snapshotDebounceRef.current);
+        snapshotDebounceRef.current = null;
+      }
       if (unsubMems) unsubMems();
       if (unsubInvs) unsubInvs();
     };
-  }, [userId, refreshFamilies]);
+  }, [userId, refreshFamilies, scheduleDebouncedRefresh]);
 
   const activeMembership = useMemo(
     () => memberships.find((m) => m.familyId === activeFamilyId) || null,

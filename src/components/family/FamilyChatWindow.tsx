@@ -27,6 +27,7 @@ import { getFamilyMessageSeenInfo } from '@/src/lib/family/familyService';
 import {
   FAMILY_LARGE_THRESHOLD,
   FAMILY_MAX_PINNED_MESSAGES,
+  getFriendlyFamilyError,
   isFamilyMembershipMuted,
 } from '@/src/lib/family/constants';
 import { UserAvatar } from '../ui/UserAvatar';
@@ -94,6 +95,7 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
   const [viewingImage, setViewingImage] = useState<{ url: string; caption?: string } | null>(null);
   const [activePinIndex, setActivePinIndex] = useState(0);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
 
   const [seenModal, setSeenModal] = useState<{
     messageId: string;
@@ -124,10 +126,19 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
     setReportingMsg(null);
     setSeenModal(null);
     setActivePinIndex(0);
+    setChatError(null);
     setTranslationSettings(getChatTranslationSettings(translationScopeKey));
     isNearBottomRef.current = true;
     prevTailIdRef.current = null;
   }, [familyId, translationScopeKey]);
+
+  const showChatError = useCallback((err: unknown, fallback: string) => {
+    const msg = getFriendlyFamilyError(err, fallback);
+    setChatError(msg);
+    window.setTimeout(() => {
+      setChatError((prev) => (prev === msg ? null : prev));
+    }, 4500);
+  }, []);
 
   const snapToBottom = useCallback(() => {
     const el = chatScrollRef.current;
@@ -269,17 +280,34 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
             ? 'sticker'
             : 'text';
 
-      await sendMessage({
-        type: detectedType,
-        content,
-        replyToMessage: replyTarget,
-        mentions: mentions || [],
-      });
-      setReplyingTo(null);
-      onFamilyListChanged();
-      return true;
+      const mediaUrl =
+        detectedType === 'image' && content.endsWith(']')
+          ? content.slice(7, -1).trim() || null
+          : detectedType === 'voice' && content.endsWith(']')
+            ? content.slice(7, -1).trim() || null
+            : null;
+      const mediaType =
+        detectedType === 'image' ? 'image' : detectedType === 'voice' ? 'voice' : null;
+
+      try {
+        await sendMessage({
+          type: detectedType,
+          content,
+          mediaUrl,
+          mediaType,
+          replyToMessage: replyTarget,
+          mentions: mentions || [],
+        });
+        setReplyingTo(null);
+        setChatError(null);
+        onFamilyListChanged();
+        return true;
+      } catch (err) {
+        showChatError(err, 'Could not send message.');
+        return false;
+      }
     },
-    [family, membership, replyingTo, rawById, sendMessage, onFamilyListChanged]
+    [family, membership, replyingTo, rawById, sendMessage, onFamilyListChanged, showChatError]
   );
 
   const handleShowSeenDetails = useCallback(
@@ -420,7 +448,11 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
             <ShieldAlert className="w-7 h-7" />
           </div>
           <h4 className="text-base font-bold text-neutral-900 dark:text-neutral-100">
-            Removed from Family
+            {removedNotice.toLowerCase().includes('no longer exists')
+              ? 'Family Unavailable'
+              : removedNotice.toLowerCase().includes('not a member')
+                ? 'Membership Ended'
+                : 'Removed from Family'}
           </h4>
           <p className="text-xs text-neutral-500 max-w-xs">{removedNotice}</p>
           <button
@@ -548,6 +580,20 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
             </div>
           )}
 
+          {/* Chat Action Error Banner */}
+          {chatError && (
+            <div className="bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-900/60 px-4 py-2 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300 shrink-0">
+              <span className="font-medium truncate">{chatError}</span>
+              <button
+                type="button"
+                onClick={() => setChatError(null)}
+                className="p-0.5 rounded-lg hover:bg-rose-200/50 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Messages Feed */}
           <div
             ref={chatScrollRef}
@@ -568,8 +614,13 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
                     disabled={loadingOlder}
                     onClick={async () => {
                       setLoadingOlder(true);
-                      await loadOlderMessages();
-                      setLoadingOlder(false);
+                      try {
+                        await loadOlderMessages();
+                      } catch (err) {
+                        showChatError(err, 'Could not load older messages.');
+                      } finally {
+                        setLoadingOlder(false);
+                      }
                     }}
                     className="px-3.5 py-1.5 rounded-full bg-neutral-200/80 dark:bg-neutral-800 text-xs font-semibold text-neutral-700 dark:text-neutral-300 hover:bg-neutral-300 dark:hover:bg-neutral-700 cursor-pointer flex items-center gap-1.5"
                   >
@@ -637,16 +688,33 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
                           }
                           onReactMessage={
                             !raw.isDeleted && raw.type !== 'system'
-                              ? (mid, emoji) => void reactToMessage(mid, emoji)
+                              ? (mid, emoji) => {
+                                  void reactToMessage(mid, emoji).catch((err) =>
+                                    showChatError(err, 'Could not react to message.')
+                                  );
+                                }
                               : undefined
                           }
                           onPinMessage={
                             isOwnerOrAdmin && !raw.isDeleted && raw.type !== 'system'
-                              ? () => void pinMessage(raw)
+                              ? () => {
+                                  void pinMessage(raw).catch((err) =>
+                                    showChatError(err, 'Could not pin message.')
+                                  );
+                                }
                               : undefined
                           }
                           onDeleteMessage={
-                            canDelete ? (mid) => { const target = rawById.get(mid); if (target) void removeMessage(target); } : undefined
+                            canDelete
+                              ? (mid) => {
+                                  const target = rawById.get(mid);
+                                  if (target) {
+                                    void removeMessage(target).catch((err) =>
+                                      showChatError(err, 'Could not delete message.')
+                                    );
+                                  }
+                                }
+                              : undefined
                           }
                           onReportMessage={
                             !isMine && !raw.isDeleted && raw.type !== 'system'
@@ -704,8 +772,12 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
               onCancelReply={() => setReplyingTo(null)}
               onSearchMentions={searchMentionMembers}
               onSendSafeCheckIn={async () => {
-                await sendSafeCheckIn();
-                onFamilyListChanged();
+                try {
+                  await sendSafeCheckIn();
+                  onFamilyListChanged();
+                } catch (err) {
+                  showChatError(err, "Could not send I'm Safe check-in.");
+                }
               }}
               lockMessage={
                 family?.isSuspended

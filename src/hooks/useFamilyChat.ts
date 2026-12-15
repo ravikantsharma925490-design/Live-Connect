@@ -31,11 +31,15 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
   const userId = userProfile?.id || null;
   const lastTypingPulseRef = useRef(0);
   const hasLiveMessagesSubRef = useRef(false);
+  const lastMarkedIdsKeyRef = useRef<string>('');
+  const isUnavailableRef = useRef(false);
+  const hasInitializedHasMoreRef = useRef(false);
 
   const loadDetailAndMessages = useCallback(async () => {
     if (!familyId || !userId) return;
     try {
       const detail = await getFamilyDetail(userId, familyId);
+      isUnavailableRef.current = false;
       setFamily((prev) => ({
         ...detail.family,
         pendingRequestsCount:
@@ -51,14 +55,24 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
           const msgRes = await fetchFamilyMessages(userId, familyId, detail.membership.clearedAt || null);
           setMessages(msgRes.messages || []);
           setHasMore(Boolean(msgRes.hasMore));
+          hasInitializedHasMoreRef.current = true;
         }
       } else {
         setMessages([]);
         setHasMore(false);
       }
     } catch (err: any) {
-      if (err?.code === 'FAMILY_REMOVED' || String(err?.message || '').toLowerCase().includes('removed')) {
+      const msgLower = String(err?.message || '').toLowerCase();
+      if (err?.code === 'FAMILY_REMOVED' || msgLower.includes('removed')) {
+        isUnavailableRef.current = true;
         setRemovedNotice(err?.message || 'You were removed from this Family.');
+      } else if (msgLower.includes('family not found') || msgLower.includes('not a member')) {
+        isUnavailableRef.current = true;
+        setRemovedNotice(
+          msgLower.includes('family not found')
+            ? 'This Family no longer exists or was deleted.'
+            : 'You are no longer a member of this Family.'
+        );
       }
     } finally {
       setLoading(false);
@@ -66,6 +80,9 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
   }, [familyId, userId]);
 
   useEffect(() => {
+    lastMarkedIdsKeyRef.current = '';
+    isUnavailableRef.current = false;
+    hasInitializedHasMoreRef.current = false;
     if (!familyId || !userId) {
       hasLiveMessagesSubRef.current = false;
       setFamily(null);
@@ -73,6 +90,7 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
       setMessages([]);
       setTypingUsers([]);
       setRemovedNotice(null);
+      setHasMore(false);
       return;
     }
 
@@ -101,7 +119,9 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
     }
 
     pollTimer = window.setInterval(() => {
-      loadDetailAndMessages();
+      if (!isUnavailableRef.current) {
+        loadDetailAndMessages();
+      }
     }, 4500);
 
     return () => {
@@ -120,7 +140,17 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
 
     hasLiveMessagesSubRef.current = true;
     const unsub = subscribeFamilyMessagesFs(familyId, membership?.clearedAt || null, (list) => {
-      setMessages(list);
+      setMessages((prev) => {
+        if (list.length === 0) return [];
+        const liveIds = new Set(list.map((m) => m.id));
+        const earliestLiveIso = list[0].createdAt;
+        const preservedOlder = prev.filter((m) => !liveIds.has(m.id) && m.createdAt < earliestLiveIso);
+        return [...preservedOlder, ...list];
+      });
+      if (!hasInitializedHasMoreRef.current) {
+        hasInitializedHasMoreRef.current = true;
+        setHasMore(list.length >= 50);
+      }
     });
     return () => {
       hasLiveMessagesSubRef.current = false;
@@ -153,15 +183,18 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
     };
   }, [family?.id, family?.memberCount, userId, membership?.status]);
 
-  // Mark latest visible messages as read
+  // Mark latest visible messages as read (only when tail message IDs change)
   const markVisibleRead = useCallback(async () => {
     if (!userProfile || !familyId || membership?.status !== 'active' || messages.length === 0) return;
     const recentIds = messages.slice(-15).map((m) => m.id);
+    const key = `${familyId}:${recentIds.join(',')}`;
+    if (key === lastMarkedIdsKeyRef.current) return;
+    lastMarkedIdsKeyRef.current = key;
     await markFamilyMessagesRead(userProfile, familyId, recentIds);
   }, [userProfile, familyId, membership?.status, messages]);
 
   useEffect(() => {
-    markVisibleRead();
+    void markVisibleRead();
   }, [markVisibleRead]);
 
   const loadOlderMessages = useCallback(async () => {
@@ -175,7 +208,7 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
         return [...uniqueOlder, ...prev];
       });
     }
-    setHasMore(Boolean(older.hasMore));
+    setHasMore(older.messages.length > 0 && Boolean(older.hasMore));
   }, [userId, familyId, messages, hasMore, membership?.clearedAt]);
 
   const sendMessage = useCallback(
@@ -274,6 +307,7 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
   const clearChat = useCallback(async () => {
     if (!userId || !familyId) return;
     const clearedAt = await clearFamilyChatForSelf(userId, familyId);
+    lastMarkedIdsKeyRef.current = '';
     setMembership((prev) => (prev ? { ...prev, clearedAt } : prev));
     setMessages([]);
   }, [userId, familyId]);

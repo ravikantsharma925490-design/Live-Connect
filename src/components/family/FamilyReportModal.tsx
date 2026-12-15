@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, Flag, Loader2, Shield, CheckCircle2 } from 'lucide-react';
 import { Family, FamilyMessage, Profile, UserReportCategory } from '@/src/types';
-import { FAMILY_REPORT_OPTIONS } from '@/src/lib/family/constants';
+import { FAMILY_REPORT_OPTIONS, getFriendlyFamilyError } from '@/src/lib/family/constants';
 import { submitUserReport } from '@/src/lib/reportCategories';
 import { notifyFamilyAdminsOfReportFs } from '@/src/lib/family/familyService';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -103,7 +103,7 @@ export const FamilyReportModal: React.FC<FamilyReportModalProps> = ({
         onClose();
       }, 1400);
     } catch (err: any) {
-      setError(err?.message || 'Could not submit report.');
+      setError(getFriendlyFamilyError(err, 'Could not submit report.'));
     } finally {
       setSubmitting(false);
     }

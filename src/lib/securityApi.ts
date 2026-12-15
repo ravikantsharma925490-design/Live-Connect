@@ -453,6 +453,15 @@ export async function enableTwoStepApi(payload: {
   backupCodes: string[];
   changedMethodOnly?: boolean;
   unusedBackupCodesCount?: number;
+  firestoreSynced?: boolean;
+  firestorePayload?: {
+    userId: string;
+    enabled: boolean;
+    method: string | null;
+    totpSecretEnc: string | null;
+    backupCodeHashes: string[];
+    backupCodesEnc: string | null;
+  };
 }> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/security/two-step/enable', {
@@ -467,7 +476,18 @@ export async function enableTwoStepApi(payload: {
   return data;
 }
 
-export async function disableTwoStepApi(stepUpToken: string): Promise<{ success: boolean }> {
+export async function disableTwoStepApi(stepUpToken: string): Promise<{
+  success: boolean;
+  firestoreSynced?: boolean;
+  firestorePayload?: {
+    userId: string;
+    enabled: boolean;
+    method: string | null;
+    totpSecretEnc: string | null;
+    backupCodeHashes: string[];
+    backupCodesEnc: string | null;
+  };
+}> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/security/two-step/disable', {
     method: 'POST',
@@ -496,6 +516,15 @@ export async function getBackupCodesStatusApi(): Promise<{
 export async function regenerateBackupCodesApi(stepUpToken: string): Promise<{
   success: boolean;
   backupCodes: string[];
+  firestoreSynced?: boolean;
+  firestorePayload?: {
+    userId: string;
+    enabled: boolean;
+    method: string | null;
+    totpSecretEnc: string | null;
+    backupCodeHashes: string[];
+    backupCodesEnc: string | null;
+  };
 }> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/security/backup-codes/regenerate', {
