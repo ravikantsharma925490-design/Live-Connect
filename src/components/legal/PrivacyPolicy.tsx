@@ -32,7 +32,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
   onOpenContactSupport,
 }) => {
   const [activeSectionId, setActiveSectionId] = useState<string>('intro');
-  const lastUpdatedDate = 'December 4, 2026';
+  const lastUpdatedDate = 'December 15, 2026';
 
   const tableOfContents = [
     { id: 'introduction', label: '1. Introduction', icon: FileText },
@@ -209,12 +209,13 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                 </div>
 
                 <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 space-y-1">
-                  <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">📞 Call Records & Diagnostics</h4>
+                  <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">📞 Call Records, Notifications &amp; Diagnostics</h4>
                   <ul className="text-xs text-neutral-600 dark:text-neutral-400 space-y-1 list-disc list-inside">
                     <li>Call type (One-to-one Audio or Video)</li>
                     <li>Caller & Recipient participant identifiers</li>
                     <li>Call status (completed, missed, declined, cancelled)</li>
                     <li>Call duration in seconds & timestamps</li>
+                    <li>Web/browser notification permission state for incoming messages, calls, and security alerts</li>
                     <li>Device / browser technical metadata when required</li>
                   </ul>
                 </div>
@@ -239,7 +240,8 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                 <li><strong>Friend Discovery &amp; Private Accounts:</strong> Suggesting friends using approximate city/region (when enabled), matching hashed phone numbers in memory if you grant Contacts access, and enforcing follow-request approvals on Private Accounts. Phone numbers, ages, and city/region are never exposed to other users.</li>
                 <li><strong>Displaying Presence Status:</strong> Showing accurate online status and last seen timestamps to your contacts.</li>
                 <li><strong>Maintaining Call History:</strong> Logging incoming, outgoing, and missed call logs for personal review.</li>
-                <li><strong>Security & Reliability:</strong> Diagnosing connection failures, preventing abuse or unauthorized access, and improving server stability.</li>
+                <li><strong>Delivering Notifications:</strong> Sending real-time browser and device alerts for incoming calls, direct messages, family invites, follow requests, and security notices when enabled.</li>
+                <li><strong>Security &amp; Reliability:</strong> Diagnosing connection failures, preventing abuse or unauthorized access, and improving server stability.</li>
               </ul>
             </section>
 
@@ -454,7 +456,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                 </p>
                 <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
                   <li><strong>Authentication Session:</strong> Storing authenticated session tokens to keep you logged in between page visits.</li>
-                  <li><strong>Theme Preferences:</strong> Saving your selected theme appearance (Dark Mode / Light Mode).</li>
+                  <li><strong>Theme &amp; App Preferences:</strong> Saving your selected theme appearance (Dark Mode / Light Mode), language choice, notification sound switches, and PWA install prompt dismissal state.</li>
                   <li><strong>Service Configuration:</strong> Storing user-provided API credentials (when custom configured).</li>
                 </ul>
                 <p className="text-xs text-neutral-500">

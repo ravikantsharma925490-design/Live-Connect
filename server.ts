@@ -527,6 +527,13 @@ function checkSlidingRateLimit(map: Map<string, number[]>, key: string, maxReque
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
+// Baseline safe HTTP headers compatible with embedded preview iframe & Firebase popups
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -670,8 +677,12 @@ function getFirebaseConfigInfo(): { apiKey: string | null; projectId: string | n
   if (cachedFirebaseConfig) return cachedFirebaseConfig;
   const candidates = [
     path.join(process.cwd(), 'firebase-applet-config.json'),
-    path.resolve(__dirname, 'firebase-applet-config.json'),
-    path.resolve(__dirname, '..', 'firebase-applet-config.json'),
+    ...(typeof __dirname !== 'undefined'
+      ? [
+          path.resolve(__dirname, 'firebase-applet-config.json'),
+          path.resolve(__dirname, '..', 'firebase-applet-config.json'),
+        ]
+      : []),
   ];
   for (const cfgPath of candidates) {
     try {
@@ -10663,6 +10674,23 @@ app.get('/.well-known/assetlinks.json', (_req, res) => {
   return res.status(200).json(buildAssetLinksPayload(readEnvSetting));
 });
 
+// Serve static .well-known files (e.g., microsoft-identity-association.json) in dev & prod
+app.use(
+  '/.well-known',
+  express.static(path.resolve(process.cwd(), 'public', '.well-known'), {
+    dotfiles: 'allow',
+    maxAge: '5m',
+  })
+);
+
+function resolvePwaPublicFile(filename: string, isProd: boolean, distPath?: string): string {
+  if (isProd && distPath) {
+    const distCandidate = path.join(distPath, filename);
+    if (fs.existsSync(distCandidate)) return distCandidate;
+  }
+  return path.resolve(process.cwd(), 'public', filename);
+}
+
 // Health check endpoint
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -10673,13 +10701,39 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/favicon.ico', (_req, res) => {
-  res.redirect(302, '/icon.svg');
+  res.redirect(302, '/icons/favicon-32x32.png');
 });
 
 async function startServer() {
   logSecurityEnvWarnings(readEnvSetting);
   getSessionSigningSecret();
   const isProd = process.env.NODE_ENV === 'production';
+
+  const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
+  const cwdDist = path.resolve(process.cwd(), 'dist');
+  const localDist = path.resolve(baseDir, 'dist');
+  const parentDist = path.resolve(baseDir, '..', 'dist');
+  const distPath = fs.existsSync(cwdDist)
+    ? cwdDist
+    : fs.existsSync(parentDist)
+      ? parentDist
+      : localDist;
+
+  // Serve PWA manifest & service worker with explicit headers in both dev and prod
+  app.get('/manifest.webmanifest', (_req, res) => {
+    const filePath = resolvePwaPublicFile('manifest.webmanifest', isProd, distPath);
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.sendFile(filePath);
+  });
+
+  app.get('/sw.js', (_req, res) => {
+    const filePath = resolvePwaPublicFile('sw.js', isProd, distPath);
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    return res.sendFile(filePath);
+  });
 
   if (!isProd) {
     const vitePromise = createViteServer({
@@ -10695,16 +10749,19 @@ async function startServer() {
       }
     });
   } else {
-    const cwdDist = path.resolve(process.cwd(), 'dist');
-    const localDist = path.resolve(__dirname, 'dist');
-    const parentDist = path.resolve(__dirname, '..', 'dist');
-    const distPath = fs.existsSync(cwdDist)
-      ? cwdDist
-      : fs.existsSync(parentDist)
-        ? parentDist
-        : localDist;
-
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        dotfiles: 'allow',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('manifest.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          } else if (filePath.endsWith(`${path.sep}sw.js`)) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Service-Worker-Allowed', '/');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       const indexPath = path.join(distPath, 'index.html');
       if (fs.existsSync(indexPath)) {

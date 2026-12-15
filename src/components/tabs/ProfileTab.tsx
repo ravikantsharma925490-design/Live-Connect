@@ -73,6 +73,9 @@ interface ProfileTabProps {
   onSecurityAlertsCountChange?: (count: number) => void;
   onSaveLoginInfoToggleChanged?: () => void;
   onOpenQrScanner?: () => void;
+  isPwaInstalled?: boolean;
+  canPromptInstall?: boolean;
+  onInstallApp?: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({
@@ -103,6 +106,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onSecurityAlertsCountChange,
   onSaveLoginInfoToggleChanged,
   onOpenQrScanner,
+  isPwaInstalled = false,
+  canPromptInstall = false,
+  onInstallApp,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
@@ -303,6 +309,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           unreadSecurityAlertsCount={unreadSecurityAlertsCount}
           onSecurityAlertsCountChange={onSecurityAlertsCountChange}
           onSaveLoginInfoToggleChanged={onSaveLoginInfoToggleChanged}
+          isPwaInstalled={isPwaInstalled}
+          canPromptInstall={canPromptInstall}
+          onInstallApp={onInstallApp}
           onSignOut={onSignOut}
         />
       ) : (

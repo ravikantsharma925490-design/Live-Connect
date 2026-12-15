@@ -11,24 +11,78 @@ export interface PushNotificationPayload {
 
 type NotificationListener = (payload: PushNotificationPayload) => void;
 
+type SwUpdateListener = (hasUpdate: boolean) => void;
+
 class NotificationService {
   private listeners: Set<NotificationListener> = new Set();
+  private swUpdateListeners: Set<SwUpdateListener> = new Set();
   private swRegistration: ServiceWorkerRegistration | null = null;
+  private hasWaitingUpdate = false;
+  private reloadingForSwUpdate = false;
 
   constructor() {
     this.initServiceWorker();
   }
 
-  // Register service worker for modern browser & mobile push compatibility
+  private notifySwUpdateListeners(hasUpdate: boolean) {
+    this.hasWaitingUpdate = hasUpdate;
+    this.swUpdateListeners.forEach((cb) => {
+      try {
+        cb(hasUpdate);
+      } catch {
+        // ignore subscriber errors
+      }
+    });
+  }
+
+  // Register service worker for modern browser & mobile push compatibility + PWA lifecycle
   private async initServiceWorker() {
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       try {
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (this.reloadingForSwUpdate) {
+            this.reloadingForSwUpdate = false;
+            window.location.reload();
+          }
+        });
+
         const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
         this.swRegistration = reg;
+
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          this.notifySwUpdateListeners(true);
+        }
+
+        reg.addEventListener('updatefound', () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+              this.notifySwUpdateListeners(true);
+            }
+          });
+        });
       } catch {
         // Fallback to standard Notification API
       }
     }
+  }
+
+  subscribeSwUpdate(listener: SwUpdateListener): () => void {
+    this.swUpdateListeners.add(listener);
+    listener(this.hasWaitingUpdate);
+    return () => {
+      this.swUpdateListeners.delete(listener);
+    };
+  }
+
+  applySwUpdate(): boolean {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return false;
+    const waiting = this.swRegistration?.waiting;
+    if (!waiting) return false;
+    this.reloadingForSwUpdate = true;
+    waiting.postMessage({ type: 'SKIP_WAITING' });
+    return true;
   }
 
   // Check current permission state

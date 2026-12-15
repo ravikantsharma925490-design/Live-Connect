@@ -28,8 +28,10 @@ import {
   MonitorSmartphone,
   KeyRound,
   Save,
+  Download,
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
+import { isCapacitor } from '@/src/lib/platform';
 import {
   AccountSecurityState,
   Profile,
@@ -105,6 +107,9 @@ interface SettingsPrivacyPanelProps {
   unreadSecurityAlertsCount?: number;
   onSecurityAlertsCountChange?: (count: number) => void;
   onSaveLoginInfoToggleChanged?: () => void;
+  isPwaInstalled?: boolean;
+  canPromptInstall?: boolean;
+  onInstallApp?: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
   onSignOut: () => void;
 }
 
@@ -133,6 +138,9 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   unreadSecurityAlertsCount = 0,
   onSecurityAlertsCountChange,
   onSaveLoginInfoToggleChanged,
+  isPwaInstalled = false,
+  canPromptInstall = false,
+  onInstallApp,
   onSignOut,
 }) => {
   const { currentLanguage, t } = useLanguage();
@@ -140,6 +148,7 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   const [savingKey, setSavingKey] = useState<'private' | 'location' | null>(null);
   const [privacyError, setPrivacyError] = useState<string | null>(null);
   const [copiedHandleId, setCopiedHandleId] = useState<string | null>(null);
+  const [showInstallHelpTip, setShowInstallHelpTip] = useState(false);
 
   // Account & Security state (cached per user so reopening Account/Security is instant)
   const [securityState, setSecurityState] = useState<AccountSecurityState | null>(() => {
@@ -752,6 +761,48 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                   </div>
                   <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
                 </button>
+
+                {/* Tab: Install LiveConnect (only on non-standalone, non-Capacitor web) */}
+                {!isCapacitor() && !isPwaInstalled && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (canPromptInstall && onInstallApp) {
+                          const result = await onInstallApp();
+                          if (result === 'unavailable') {
+                            setShowInstallHelpTip(true);
+                          }
+                        } else {
+                          setShowInstallHelpTip((prev) => !prev);
+                        }
+                      }}
+                      className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="p-2.5 rounded-2xl bg-sky-500/10 text-sky-600 dark:text-sky-400 shrink-0">
+                          <Download className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-sky-600 transition-colors">
+                            Install LiveConnect
+                          </h5>
+                          <p className="text-xs text-neutral-500">
+                            {canPromptInstall
+                              ? 'Add LiveConnect as a standalone desktop or mobile app'
+                              : 'Install as an app from your browser'}
+                          </p>
+                        </div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                    </button>
+                    {showInstallHelpTip && (
+                      <div className="px-6 pb-4 text-xs text-neutral-600 dark:text-neutral-400">
+                        To install LiveConnect, select the install icon in your browser&apos;s address bar or open the browser menu and choose &ldquo;Install LiveConnect&rdquo;.
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Section 3: Support & Legal */}

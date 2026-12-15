@@ -29,8 +29,11 @@ import {
   Fingerprint,
   X,
   Smartphone,
+  Download,
+  Monitor,
 } from 'lucide-react';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { isDesktopWindowsBrowser, isPWAInstalled } from '@/src/lib/platform';
 import { getIsolatedStepUpAuth } from '@/src/lib/firebase/client';
 import { TermsAgreementModal } from '@/src/components/legal/TermsAgreementModal';
 import { LegalModal } from '@/src/components/legal/LegalModal';
@@ -44,6 +47,9 @@ import { VerifyEmailOtpScreen } from '@/src/components/auth/VerifyEmailOtpScreen
 import { isPasskeySupportedOnDevice } from '@/src/lib/passkeyClient';
 import { SavedLoginHint, TwoStepChallengePayload } from '@/src/types';
 import { getAvatarColor, getInitials } from '@/src/lib/utils';
+
+// Set to the live Microsoft Store listing URL once published (empty = uses browser PWA install prompt)
+export const MICROSOFT_STORE_URL = '';
 
 type AuthMode = 'login' | 'signup';
 
@@ -133,6 +139,8 @@ interface AuthPageProps {
   onCancelTwoStep?: () => void;
   savedLoginHint?: SavedLoginHint | null;
   onDismissSavedLoginHint?: () => void;
+  canPromptInstall?: boolean;
+  onInstallApp?: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
   authError: string | null;
   clearError: () => void;
 }
@@ -155,6 +163,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   onCancelTwoStep,
   savedLoginHint,
   onDismissSavedLoginHint,
+  canPromptInstall = false,
+  onInstallApp,
   authError,
   clearError,
 }) => {
@@ -169,6 +179,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [localError, setLocalError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [popupBlocked, setPopupBlocked] = useState(false);
+  const [showWindowsInstallHint, setShowWindowsInstallHint] = useState(false);
 
   // Terms & Legal modals
   const [agreedTerms, setAgreedTerms] = useState(false);
@@ -1963,8 +1974,79 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   ? 'Signed up with Gmail & password? You can also log in via Google with the same Gmail.'
                   : 'New with Google? You will complete your profile on the next step.'}
               </p>
+
+              {/* Windows desktop app helper (hidden when already installed or running in Capacitor) */}
+              {isDesktopWindowsBrowser() && !isPWAInstalled() && (
+                <div className="pt-2">
+                  <div className="p-3 rounded-2xl bg-neutral-950/70 border border-neutral-800 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-xl bg-sky-500/15 text-sky-400 flex items-center justify-center shrink-0">
+                        <Monitor className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-white truncate">Get the Windows app</p>
+                        <p className="text-[11px] text-neutral-400 truncate">
+                          Fast desktop window &amp; notifications
+                        </p>
+                      </div>
+                    </div>
+
+                    {MICROSOFT_STORE_URL ? (
+                      <a
+                        href={MICROSOFT_STORE_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[38px] px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Get it from Microsoft Store</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (canPromptInstall && onInstallApp) {
+                            const outcome = await onInstallApp();
+                            if (outcome === 'unavailable') {
+                              setShowWindowsInstallHint(true);
+                            }
+                          } else {
+                            setShowWindowsInstallHint((prev) => !prev);
+                          }
+                        }}
+                        className="min-h-[38px] px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Install app</span>
+                      </button>
+                    )}
+                  </div>
+                  {showWindowsInstallHint && !MICROSOFT_STORE_URL && (
+                    <p className="text-[11px] text-neutral-400 mt-2 px-1">
+                      Open your browser&apos;s address bar install icon or menu (&ldquo;Apps &rarr; Install LiveConnect&rdquo;) to install on Windows.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
+
+          {/* Direct public Privacy Policy & Terms links (accessible without logging in) */}
+          <div className="pt-2 border-t border-neutral-800/80 flex items-center justify-center gap-4 text-[11px] text-neutral-400">
+            <a
+              href="/privacy"
+              className="hover:text-sky-400 transition-colors underline underline-offset-2"
+            >
+              Privacy Policy
+            </a>
+            <span aria-hidden="true">•</span>
+            <a
+              href="/terms"
+              className="hover:text-sky-400 transition-colors underline underline-offset-2"
+            >
+              Terms of Use
+            </a>
+          </div>
         </div>
       </div>
 

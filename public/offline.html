@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#fafafa" />
+    <title>Offline — LiveConnect</title>
+    <script>
+      (function () {
+        try {
+          var savedTheme = localStorage.getItem('theme');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = savedTheme ? savedTheme === 'dark' : prefersDark;
+          var root = document.documentElement;
+          if (isDark) {
+            root.classList.add('dark');
+            root.style.colorScheme = 'dark';
+          } else {
+            root.classList.remove('dark');
+            root.style.colorScheme = 'light';
+          }
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', isDark ? '#03050c' : '#fafafa');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      :root {
+        --bg: #fafafa;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #64748b;
+        --btn-bg: #2563eb;
+        --btn-text: #ffffff;
+      }
+      html.dark {
+        --bg: #03050c;
+        --card: #0b1120;
+        --border: #1e293b;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --btn-bg: #3b82f6;
+        --btn-text: #ffffff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        background-color: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .shell {
+        width: 100%;
+        max-width: 420px;
+        margin: 24px;
+        padding: 36px 28px;
+        background-color: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 24px;
+        text-align: center;
+        box-shadow: 0 20px 45px rgba(15, 23, 42, 0.08);
+      }
+      .logo {
+        width: 68px;
+        height: 68px;
+        border-radius: 18px;
+        margin: 0 auto 20px;
+        display: block;
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 22px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+      p {
+        margin: 0 0 24px;
+        font-size: 14px;
+        line-height: 1.55;
+        color: var(--muted);
+      }
+      button {
+        appearance: none;
+        border: 0;
+        border-radius: 14px;
+        background-color: var(--btn-bg);
+        color: var(--btn-text);
+        font-size: 15px;
+        font-weight: 700;
+        padding: 13px 24px;
+        min-height: 44px;
+        width: 100%;
+        cursor: pointer;
+        transition: opacity 0.15s ease, transform 0.1s ease;
+      }
+      button:active {
+        transform: scale(0.98);
+      }
+      button:hover {
+        opacity: 0.92;
+      }
+      .hint {
+        margin-top: 14px;
+        margin-bottom: 0;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell" role="main">
+      <img src="/icons/icon-192x192.png" alt="LiveConnect" class="logo" width="68" height="68" />
+      <h1>You are offline</h1>
+      <p>
+        LiveConnect needs an active internet connection for real-time chats, audio and video calls, and family updates.
+      </p>
+      <button type="button" onclick="window.location.reload()">Retry connection</button>
+      <p class="hint">Check your Wi-Fi or mobile data and try again.</p>
+    </main>
+    <script>
+      window.addEventListener('online', function () {
+        window.location.reload();
+      });
+    </script>
+  </body>
+</html>

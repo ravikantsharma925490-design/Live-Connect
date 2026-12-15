@@ -29,6 +29,44 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
+/* Windows / Desktop PWA Window Controls Overlay (WCO) safe header clearance */
+.wco-titlebar-drag {
+  display: none;
+}
+
+@media (display-mode: window-controls-overlay) {
+  body {
+    padding-top: env(titlebar-area-height, 0px);
+    box-sizing: border-box;
+  }
+
+  .h-screen-safe {
+    height: calc(100vh - env(titlebar-area-height, 0px));
+    height: calc(var(--app-vh) - env(titlebar-area-height, 0px));
+    height: calc(100dvh - env(titlebar-area-height, 0px));
+  }
+
+  .wco-titlebar-drag {
+    display: flex;
+    align-items: center;
+    position: fixed;
+    top: 0;
+    left: env(titlebar-area-x, 0px);
+    width: env(titlebar-area-width, 100%);
+    height: env(titlebar-area-height, 36px);
+    z-index: 60;
+    -webkit-app-region: drag;
+    app-region: drag;
+    padding-inline: 12px;
+    pointer-events: auto;
+  }
+
+  .wco-no-drag {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+}
+
 :root {
   --app-vh: 100vh;
 }

@@ -33,6 +33,9 @@ import { NotificationModal } from '@/src/components/notifications/NotificationMo
 import { LanguageSelectorModal } from '@/src/components/language/LanguageSelectorModal';
 import { Toast } from '@/src/components/ui/Toast';
 import { PushBanner } from '@/src/components/ui/PushBanner';
+import { PwaInstallBanner } from '@/src/components/pwa/PwaInstallBanner';
+import { PwaUpdateToast } from '@/src/components/pwa/PwaUpdateToast';
+import { usePwaLifecycle } from '@/src/hooks/usePwaLifecycle';
 import { TermsConditions } from '@/src/components/legal/TermsConditions';
 import { PrivacyPolicy } from '@/src/components/legal/PrivacyPolicy';
 import { DeleteAccountPage } from '@/src/components/legal/DeleteAccountPage';
@@ -130,6 +133,7 @@ function LiveConnectApp() {
     refreshSavedLoginHint,
   } = useAuth();
   const { t } = useLanguage();
+  const pwa = usePwaLifecycle();
 
   const readyUserId =
     !authLoading &&
@@ -619,22 +623,25 @@ function LiveConnectApp() {
     [readyProfile, visibleConversations, fetchConversations]
   );
 
-  // Sync browser path simulation for routing consistency
+  // Sync browser path & PWA shortcut query (?tab=) for routing consistency
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const path = window.location.pathname;
+      const tabParam = new URLSearchParams(window.location.search).get('tab');
 
-      if (path === '/app/messages' || path === '/app' || path === '/' || path === '') {
+      if (tabParam === 'messages' || path === '/app/messages') {
         setActiveTab('messages');
-      } else if (path === '/app/search') {
+      } else if (tabParam === 'search' || path === '/app/search') {
         setActiveTab('search');
-      } else if (path === '/app/calls' || path === '/app/call-history') {
+      } else if (tabParam === 'calls' || path === '/app/calls' || path === '/app/call-history') {
         setActiveTab('calls');
         markHistoryAsViewed();
-      } else if (path === '/app/family') {
+      } else if (tabParam === 'family' || path === '/app/family') {
         setActiveTab('family');
-      } else if (path === '/app/profile' || path.startsWith('/app/help') || path === '/app/subscription') {
+      } else if (tabParam === 'profile' || path === '/app/profile' || path.startsWith('/app/help') || path === '/app/subscription') {
         setActiveTab('profile');
+      } else if (path === '/app' || path === '/' || path === '') {
+        setActiveTab('messages');
       }
     }
   }, [markHistoryAsViewed]);
@@ -842,6 +849,8 @@ function LiveConnectApp() {
           onCancelTwoStep={clearTwoStepChallenge}
           savedLoginHint={savedLoginHint}
           onDismissSavedLoginHint={dismissSavedLoginHint}
+          canPromptInstall={pwa.canPromptInstall}
+          onInstallApp={pwa.promptInstall}
           authError={authError}
           clearError={() => setAuthError(null)}
         />
@@ -1098,6 +1107,9 @@ function LiveConnectApp() {
             onSecurityAlertsCountChange={setUnreadSecurityAlertsCount}
             onSaveLoginInfoToggleChanged={refreshSavedLoginHint}
             onOpenQrScanner={() => setIsQrScannerOpen(true)}
+            isPwaInstalled={pwa.isInstalled}
+            canPromptInstall={pwa.canPromptInstall}
+            onInstallApp={pwa.promptInstall}
           />
         )}
       </main>
@@ -1484,7 +1496,21 @@ function LiveConnectApp() {
 
   return (
     <>
+      {/* Desktop Window Controls Overlay draggable titlebar strip (hidden outside WCO mode) */}
+      <div className="wco-titlebar-drag bg-white/95 dark:bg-neutral-900/95 border-b border-neutral-200 dark:border-neutral-800 text-xs font-bold text-neutral-700 dark:text-neutral-200 select-none">
+        <span>LiveConnect</span>
+      </div>
       {renderContent()}
+      <PwaUpdateToast
+        visible={pwa.updateAvailable}
+        onReload={pwa.applyUpdate}
+        onDismiss={pwa.dismissUpdateToast}
+      />
+      <PwaInstallBanner
+        visible={pwa.showInstallBanner}
+        onInstall={pwa.promptInstall}
+        onDismiss={pwa.dismissInstallBanner}
+      />
       {splashMounted && <SplashScreen isExiting={splashExiting} />}
     </>
   );
