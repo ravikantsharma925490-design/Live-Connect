@@ -1,9 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 
-let cachedFsConfig: { projectId: string; databaseId: string } | null = null;
+let cachedFsConfig: { projectId: string; databaseId: string; apiKey?: string } | null = null;
 
-export function getFirestoreConfig(): { projectId: string; databaseId: string } | null {
+export function getFirestoreConfig(): { projectId: string; databaseId: string; apiKey?: string } | null {
   if (cachedFsConfig) return cachedFsConfig;
   try {
     const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
@@ -13,6 +13,7 @@ export function getFirestoreConfig(): { projectId: string; databaseId: string } 
     cachedFsConfig = {
       projectId: String(raw.projectId),
       databaseId: String(raw.firestoreDatabaseId || '(default)'),
+      ...(raw.apiKey ? { apiKey: String(raw.apiKey) } : {}),
     };
     return cachedFsConfig;
   } catch {
@@ -117,14 +118,18 @@ export async function fsRestGetDocWithStatus(
   idToken: string | null | undefined,
   docPath: string
 ): Promise<{ ok: boolean; notFound: boolean; status: number; data: Record<string, any> | null }> {
+  const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!base || !idToken || idToken.split('.').length !== 3) {
+  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) {
     return { ok: false, notFound: false, status: 0, data: null };
   }
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
     const resp = await fetch(`${base}/${cleanPath}`, {
-      headers: { Authorization: `Bearer ${idToken}` },
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
+      },
     });
     if (resp.status === 404) {
       return { ok: false, notFound: true, status: 404, data: null };
@@ -192,6 +197,7 @@ export async function fsRestSetOrPatchDoc(
         headers: {
           Authorization: `Bearer ${idToken}`,
           'Content-Type': 'application/json',
+          ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
         },
         body: JSON.stringify({ writes: [writeOp] }),
       });
@@ -210,6 +216,7 @@ export async function fsRestSetOrPatchDoc(
       headers: {
         Authorization: `Bearer ${idToken}`,
         'Content-Type': 'application/json',
+        ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
       },
       body: JSON.stringify({ fields }),
     });

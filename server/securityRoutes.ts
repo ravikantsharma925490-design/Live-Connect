@@ -52,6 +52,7 @@ import {
   getUnreadSecurityAlertsCount,
   syncTwoStepToFirestoreIfPossible,
   restoreTwoStepFromFirestoreIfMissing,
+  hasRecentTwoStepCloudVerification,
   buildTwoStepFirestorePayload,
   timingSafeEqualStr,
   maskEmailAddress,
@@ -2541,6 +2542,21 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         .catch(() => null);
       if (hydratedProfile) {
         isBrandNewUser = false;
+      }
+
+      // If hydrateFirebaseProfileFromFirestore restored user_security from lcs1. token AFTER the initial check,
+      // make sure Firestore users/{uid}/security/two_step is verified and backfilled before returning.
+      const postHydrateSec = db
+        .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
+        .get(userRow.id) as { two_step_enabled?: number } | undefined;
+      if (postHydrateSec?.two_step_enabled && !hasRecentTwoStepCloudVerification(userRow.id)) {
+        await restoreTwoStepFromFirestoreIfMissing(
+          req,
+          userRow.id,
+          bearer,
+          claims.uid,
+          deps.readEnvSetting
+        ).catch(() => false);
       }
 
       let upgradedLegacyToken = false;

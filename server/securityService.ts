@@ -1099,6 +1099,14 @@ export function restoreUserTwoStepFromFsRecord(
   return enabled;
 }
 
+const twoStepRestoreCheckedAt = new Map<string, number>();
+const twoStepCloudVerifiedAt = new Map<string, number>();
+
+export function hasRecentTwoStepCloudVerification(userId: string): boolean {
+  const ts = twoStepCloudVerifiedAt.get(userId) || 0;
+  return ts > 0 && Date.now() - ts < 30 * 60 * 1000;
+}
+
 export async function syncTwoStepToFirestoreIfPossible(
   req: express.Request,
   userId: string,
@@ -1126,17 +1134,26 @@ export async function syncTwoStepToFirestoreIfPossible(
 
     const ok = await attemptWrite();
     if (ok) {
-      twoStepRestoreCheckedAt.set(userId, Date.now());
+      const now = Date.now();
+      twoStepRestoreCheckedAt.set(userId, now);
+      twoStepCloudVerifiedAt.set(userId, now);
       return true;
     }
     // Brief retry once on transient failure
-    return await attemptWrite();
+    const retryOk = await attemptWrite();
+    if (retryOk) {
+      const now = Date.now();
+      twoStepRestoreCheckedAt.set(userId, now);
+      twoStepCloudVerifiedAt.set(userId, now);
+      return true;
+    }
+    twoStepCloudVerifiedAt.delete(userId);
+    return false;
   } catch {
+    twoStepCloudVerifiedAt.delete(userId);
     return false;
   }
 }
-
-const twoStepRestoreCheckedAt = new Map<string, number>();
 
 export async function restoreTwoStepFromFirestoreIfMissing(
   req: express.Request,
@@ -1179,9 +1196,9 @@ export async function restoreTwoStepFromFirestoreIfMissing(
     }
 
     if (!fsRes.ok || !fsRes.data) {
-      // Only backfill Firestore if document truly didn't exist (404) and SQLite has 2-step enabled
+      // Backfill Firestore immediately (awaited) if document truly didn't exist (404) and SQLite has 2-step enabled
       if (fsRes.notFound && existing?.two_step_enabled) {
-        void syncTwoStepToFirestoreIfPossible(req, userId, fbToken, fbUid, readEnv);
+        await syncTwoStepToFirestoreIfPossible(req, userId, fbToken, fbUid, readEnv);
       }
       return false;
     }
@@ -1200,9 +1217,12 @@ export async function restoreTwoStepFromFirestoreIfMissing(
         localUpdatedMs > 0 &&
         (!Number.isFinite(fsUpdatedMs) || localUpdatedMs > fsUpdatedMs + 2000)
       ) {
-        void syncTwoStepToFirestoreIfPossible(req, userId, fbToken, fbUid, readEnv);
+        await syncTwoStepToFirestoreIfPossible(req, userId, fbToken, fbUid, readEnv);
+        return false;
       }
     }
+
+    twoStepCloudVerifiedAt.set(userId, Date.now());
     return restored;
   } catch {
     return false;

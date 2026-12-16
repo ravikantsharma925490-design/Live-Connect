@@ -61,6 +61,7 @@ import {
   hasUserSeenDeviceBefore,
   getUnusedBackupCodesCount,
   restoreTwoStepFromFirestoreIfMissing,
+  hasRecentTwoStepCloudVerification,
   dispatchEmailLinkChallenge,
   TwoStepMethod,
 } from './server/securityService';
@@ -1400,7 +1401,7 @@ app.use('/api', async (req, res, next) => {
         const secRow = db
           .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
           .get(uid) as { two_step_enabled?: number } | undefined;
-        if (!secRow || !secRow.two_step_enabled) {
+        if (!secRow || !secRow.two_step_enabled || !hasRecentTwoStepCloudVerification(uid)) {
           const restoredTwoStep = await restoreTwoStepFromFirestoreIfMissing(
             req,
             uid,
