@@ -28,6 +28,7 @@ import {
   verifySignedSessionToken,
   isSessionTokenRevoked,
   hydrateWipedUserAndProfileFromSignedPayload,
+  restoreUserSecurityFromSnapshotBlob,
   findPermanentBanByIdentifier,
   findUserByEmail,
   findUserById,
@@ -63,7 +64,7 @@ import {
   dispatchEmailLinkChallenge,
   TwoStepMethod,
 } from './server/securityService';
-import { createSecurityRouter } from './server/securityRoutes';
+import { createSecurityRouter, cacheUserFirebaseToken } from './server/securityRoutes';
 import { isValidBubbleId } from './src/lib/chatBubbles';
 import { CHAT_THEME_IDS, isValidChatThemeId } from './src/lib/chatThemes';
 import {
@@ -1367,6 +1368,10 @@ app.use('/api', async (req, res, next) => {
       }
     }
 
+    if (resolvedFbToken && resolvedFbUid) {
+      cacheUserFirebaseToken(uid, resolvedFbToken, resolvedFbUid);
+    }
+
     // Lazily hydrate wiped SQLite profile from Firestore on any Firebase API request if not already complete
     if (fbClaims && reqPath !== '/auth/logout' && reqPath !== '/auth/firebase-session' && reqPath !== '/health') {
       try {
@@ -1392,15 +1397,34 @@ app.use('/api', async (req, res, next) => {
       reqPath !== '/health'
     ) {
       try {
-        const hasSecRow = db.prepare('SELECT 1 FROM user_security WHERE user_id = ? LIMIT 1').get(uid);
-        if (!hasSecRow) {
-          await restoreTwoStepFromFirestoreIfMissing(
+        const secRow = db
+          .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
+          .get(uid) as { two_step_enabled?: number } | undefined;
+        if (!secRow || !secRow.two_step_enabled) {
+          const restoredTwoStep = await restoreTwoStepFromFirestoreIfMissing(
             req,
             uid,
             resolvedFbToken,
             resolvedFbUid,
             readEnvSetting
           ).catch(() => false);
+          if (restoredTwoStep) {
+            const candidateTok =
+              restoredHeaderSessionToken ||
+              (headerSessionInfo?.userRow?.id === uid ? headerSessionInfo.session.access_token : '') ||
+              headerSessionToken ||
+              (token.startsWith('lcs1.') ? token : '');
+            if (candidateTok && candidateTok.startsWith('lcs1.')) {
+              const nextTok = refreshSessionTokenForUserProfile(candidateTok, uid, {
+                deviceId: getRequestDeviceId(req),
+                meta: parseDeviceInfoFromRequest(req),
+              });
+              if (nextTok && nextTok !== candidateTok) {
+                restoredHeaderSessionToken = nextTok;
+                res.setHeader('X-Refreshed-Session-Token', nextTok);
+              }
+            }
+          }
         }
       } catch {}
     }
@@ -3680,7 +3704,32 @@ app.post('/api/auth/login-with-username', async (req, res) => {
     }
 
     if (fbLoginIdToken && fbLoginUid) {
+      cacheUserFirebaseToken(userRow.id, fbLoginIdToken, fbLoginUid);
       await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, fbLoginIdToken, fbLoginUid, readEnvSetting);
+    } else {
+      const hdrFbTok = typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+      if (hdrFbTok) {
+        const hdrClaims = await verifyFirebaseClaims(hdrFbTok);
+        const matchesUser = Boolean(
+          hdrClaims?.uid &&
+            (hdrClaims.uid === userRow.id ||
+              (hdrClaims.emailVerified &&
+                hdrClaims.email &&
+                userRow.email &&
+                hdrClaims.email.trim().toLowerCase() === userRow.email.trim().toLowerCase()))
+        );
+        if (matchesUser && hdrClaims?.uid) {
+          cacheUserFirebaseToken(userRow.id, hdrFbTok, hdrClaims.uid);
+          await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting);
+        }
+      }
+      const hdrSessTok = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+      if (hdrSessTok.startsWith('lcs1.')) {
+        const parsedTok = verifySignedSessionToken(hdrSessTok);
+        if (parsedTok && parsedTok.uid === userRow.id && parsedTok.ts && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
+          restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+        }
+      }
     }
 
     const issued = await issueLoginSessionPayload(req, userRow, {
@@ -3797,6 +3846,30 @@ app.post('/api/auth/login', async (req, res) => {
         appealSession,
         user: formatAuthUser(userRow),
       });
+    }
+
+    const hdrFbTok = typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+    if (hdrFbTok) {
+      const hdrClaims = await verifyFirebaseClaims(hdrFbTok);
+      const matchesUser = Boolean(
+        hdrClaims?.uid &&
+          (hdrClaims.uid === userRow.id ||
+            (hdrClaims.emailVerified &&
+              hdrClaims.email &&
+              userRow.email &&
+              hdrClaims.email.trim().toLowerCase() === userRow.email.trim().toLowerCase()))
+      );
+      if (matchesUser && hdrClaims?.uid) {
+        cacheUserFirebaseToken(userRow.id, hdrFbTok, hdrClaims.uid);
+        await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting);
+      }
+    }
+    const hdrSessTok = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    if (hdrSessTok.startsWith('lcs1.')) {
+      const parsedTok = verifySignedSessionToken(hdrSessTok);
+      if (parsedTok && parsedTok.uid === userRow.id && parsedTok.ts && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
+        restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+      }
     }
 
     const issued = await issueLoginSessionPayload(req, userRow);
@@ -3929,6 +4002,30 @@ app.post('/api/auth/google', async (req, res) => {
         userRow.id
       );
       userRow = findUserById(userRow.id)!;
+    }
+
+    const hdrFbTok = typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+    if (hdrFbTok) {
+      const hdrClaims = await verifyFirebaseClaims(hdrFbTok);
+      const matchesUser = Boolean(
+        hdrClaims?.uid &&
+          (hdrClaims.uid === userRow.id ||
+            (hdrClaims.emailVerified &&
+              hdrClaims.email &&
+              userRow.email &&
+              hdrClaims.email.trim().toLowerCase() === userRow.email.trim().toLowerCase()))
+      );
+      if (matchesUser && hdrClaims?.uid) {
+        cacheUserFirebaseToken(userRow.id, hdrFbTok, hdrClaims.uid);
+        await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting);
+      }
+    }
+    const hdrSessTok = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    if (hdrSessTok.startsWith('lcs1.')) {
+      const parsedTok = verifySignedSessionToken(hdrSessTok);
+      if (parsedTok && parsedTok.uid === userRow.id && parsedTok.ts && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
+        restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+      }
     }
 
     const secRow = db

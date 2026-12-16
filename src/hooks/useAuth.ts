@@ -2276,6 +2276,9 @@ export function useAuth() {
       if (data.isFirebaseAccount && data.email && !data.localPasswordVerified) {
         interactiveLoginRef.current = true;
         try {
+          if (data.session?.access_token) {
+            setStoredToken(data.session.access_token);
+          }
           const cred = await signInWithEmailAndPassword(auth, data.email, password);
           const resolved = await resolveFirebaseUser(cred.user, {
             interactive: true,

@@ -248,6 +248,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
   const [twoStepLoading, setTwoStepLoading] = useState(false);
   const [twoStepBusy, setTwoStepBusy] = useState(false);
   const [twoStepMsg, setTwoStepMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [twoStepCloudWarning, setTwoStepCloudWarning] = useState<string | null>(null);
   const [twoStepSetup, setTwoStepSetup] = useState<{
     stepUpToken: string;
     selectedMethod: TwoStepMethod;
@@ -375,6 +376,24 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           if (cancelled) return;
           cache.twoStepStatus = res;
           setTwoStepStatus(res);
+          if (res.enabled) {
+            let synced = Boolean(res.firestoreSynced);
+            if (!synced && res.firestorePayload) {
+              synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
+            }
+            if (!cancelled) {
+              setTwoStepCloudWarning(
+                synced
+                  ? null
+                  : t(
+                      'security.twoStepCloudSyncPending',
+                      'Cloud backup could not be verified for this session. Confirm with Google once if you signed in with a passkey or local password.'
+                    )
+              );
+            }
+          } else if (!cancelled) {
+            setTwoStepCloudWarning(null);
+          }
         } catch (err: any) {
           if (cancelled) return;
           if (!cache.twoStepStatus) {
@@ -731,13 +750,37 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     }
   };
 
-  const applyTwoStepEnabledResult = async (res: {
+  const syncTwoStepPayloadToClientFirestore = async (payload?: {
+    userId: string;
     enabled: boolean;
-    method: TwoStepMethod;
-    backupCodes?: string[];
-    changedMethodOnly?: boolean;
-    unusedBackupCodesCount?: number;
-  }) => {
+    method: string | null;
+    totpSecretEnc: string | null;
+    backupCodeHashes: string[];
+    backupCodesEnc: string | null;
+  }): Promise<boolean> => {
+    if (!payload) return false;
+    const fbUid = auth.currentUser?.uid;
+    if (!fbUid) return false;
+    try {
+      return await saveTwoStepConfigFs(fbUid, {
+        ...payload,
+        userId: fbUid,
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  const applyTwoStepEnabledResult = async (
+    res: {
+      enabled: boolean;
+      method: TwoStepMethod;
+      backupCodes?: string[];
+      changedMethodOnly?: boolean;
+      unusedBackupCodesCount?: number;
+    },
+    cloudSynced?: boolean
+  ) => {
     const generatedCodes = res.backupCodes || [];
     const enabledCount =
       res.unusedBackupCodesCount ??
@@ -803,6 +846,16 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         text: `${t('security.twoStepTurnedOnWith', '2-step verification turned on using')} ${enabledLabel}.`,
       });
     }
+    if (cloudSynced === false) {
+      setTwoStepCloudWarning(
+        t(
+          'security.twoStepCloudSyncPending',
+          'Cloud backup could not be verified for this session. Confirm with Google once if you signed in with a passkey or local password.'
+        )
+      );
+    } else if (cloudSynced === true) {
+      setTwoStepCloudWarning(null);
+    }
 
     try {
       const fresh = await getTwoStepStatusApi();
@@ -863,8 +916,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           setTwoStepBusy(true);
           try {
             const disableRes = await disableTwoStepApi(stepUpToken);
-            if (!disableRes.firestoreSynced && disableRes.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
-              void saveTwoStepConfigFs(currentUser.id, disableRes.firestorePayload).catch(() => {});
+            let disableSynced = Boolean(disableRes.firestoreSynced);
+            if (!disableSynced && disableRes.firestorePayload) {
+              disableSynced = await syncTwoStepPayloadToClientFirestore(disableRes.firestorePayload);
             }
             const cache = getUserSubViewCache(currentUser.id);
             const optimistic = {
@@ -883,6 +937,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             setTwoStepStatus(optimistic);
             setBackupCodesCount({ unusedCount: 0, totalCount: 0, codes: [] });
             setTwoStepSetup(null);
+            setTwoStepCloudWarning(null);
             onPatchSecurityState?.({
               twoStepEnabled: false,
               twoStepMethod: null,
@@ -927,10 +982,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
               stepUpToken,
               method: directMethod,
             });
-            if (!res.firestoreSynced && res.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
-              void saveTwoStepConfigFs(currentUser.id, res.firestorePayload).catch(() => {});
+            let synced = Boolean(res.firestoreSynced);
+            if (!synced && res.firestorePayload) {
+              synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
             }
-            await applyTwoStepEnabledResult(res);
+            await applyTwoStepEnabledResult(res, synced);
           } catch (err: any) {
             setTwoStepMsg({
               type: 'err',
@@ -983,10 +1039,11 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setupToken: twoStepSetup.totpData?.setupToken,
         totpCode: twoStepSetup.totpCode,
       });
-      if (!res.firestoreSynced && res.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
-        void saveTwoStepConfigFs(currentUser.id, res.firestorePayload).catch(() => {});
+      let synced = Boolean(res.firestoreSynced);
+      if (!synced && res.firestorePayload) {
+        synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
       }
-      await applyTwoStepEnabledResult(res);
+      await applyTwoStepEnabledResult(res, synced);
     } catch (err: any) {
       setTwoStepMsg({ type: 'err', text: err?.message || 'Failed to save 2-step verification method.' });
     } finally {
@@ -1004,8 +1061,12 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         setBackupCodesBusy(true);
         try {
           const res = await regenerateBackupCodesApi(stepUpToken);
-          if (!res.firestoreSynced && res.firestorePayload && isFirebaseSessionActive(currentUser.id)) {
-            void saveTwoStepConfigFs(currentUser.id, res.firestorePayload).catch(() => {});
+          let synced = Boolean(res.firestoreSynced);
+          if (!synced && res.firestorePayload) {
+            synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
+          }
+          if (synced) {
+            setTwoStepCloudWarning(null);
           }
           const generatedCodes = res.backupCodes || [];
           const count = generatedCodes.length || 10;
@@ -1860,6 +1921,13 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                 {t('action.retry', 'Retry')}
               </button>
             )}
+          </div>
+        )}
+
+        {twoStepCloudWarning && twoStepStatus?.enabled && (
+          <div className="p-3.5 rounded-2xl border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-medium flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{twoStepCloudWarning}</span>
           </div>
         )}
 

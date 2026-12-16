@@ -113,24 +113,41 @@ export async function fsRestListCollection(
   }
 }
 
-export async function fsRestGetDoc(
+export async function fsRestGetDocWithStatus(
   idToken: string | null | undefined,
   docPath: string
-): Promise<Record<string, any> | null> {
+): Promise<{ ok: boolean; notFound: boolean; status: number; data: Record<string, any> | null }> {
   const base = getBaseUrl();
-  if (!base || !idToken || idToken.split('.').length !== 3) return null;
+  if (!base || !idToken || idToken.split('.').length !== 3) {
+    return { ok: false, notFound: false, status: 0, data: null };
+  }
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
     const resp = await fetch(`${base}/${cleanPath}`, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
-    if (!resp.ok) return null;
+    if (resp.status === 404) {
+      return { ok: false, notFound: true, status: 404, data: null };
+    }
+    if (!resp.ok) {
+      console.warn(`[FirestoreRest] GET failed (${resp.status}) on ${cleanPath}`);
+      return { ok: false, notFound: false, status: resp.status, data: null };
+    }
     const json = await resp.json();
     const parsed = parseFsDoc(json);
-    return parsed ? parsed.data : null;
-  } catch {
-    return null;
+    return { ok: Boolean(parsed), notFound: !parsed, status: resp.status, data: parsed ? parsed.data : null };
+  } catch (err: any) {
+    console.warn(`[FirestoreRest] GET error on ${docPath}:`, err?.message || err);
+    return { ok: false, notFound: false, status: 0, data: null };
   }
+}
+
+export async function fsRestGetDoc(
+  idToken: string | null | undefined,
+  docPath: string
+): Promise<Record<string, any> | null> {
+  const res = await fsRestGetDocWithStatus(idToken, docPath);
+  return res.data;
 }
 
 export async function fsRestSetOrPatchDoc(
@@ -178,6 +195,10 @@ export async function fsRestSetOrPatchDoc(
         },
         body: JSON.stringify({ writes: [writeOp] }),
       });
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        console.warn(`[FirestoreRest] COMMIT failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+      }
       return resp.ok;
     }
 
@@ -192,8 +213,13 @@ export async function fsRestSetOrPatchDoc(
       },
       body: JSON.stringify({ fields }),
     });
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      console.warn(`[FirestoreRest] PATCH failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+    }
     return resp.ok;
-  } catch {
+  } catch (err: any) {
+    console.warn(`[FirestoreRest] Write error on ${docPath}:`, err?.message || err);
     return false;
   }
 }

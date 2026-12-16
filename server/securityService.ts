@@ -6,7 +6,7 @@ import nodemailer from 'nodemailer';
 import dns from 'dns';
 import { db, generateId, getAppSetting, setAppSetting, getDeterministicProjectSecret } from './db';
 import { getClientIpFromRequest, lookupIpGeo } from './friendsHelpers';
-import { fsRestGetDoc, fsRestSetOrPatchDoc } from './firestoreRest';
+import { fsRestGetDocWithStatus, fsRestSetOrPatchDoc } from './firestoreRest';
 
 export type ReadEnvFn = (key: string) => string;
 
@@ -990,18 +990,43 @@ export function restoreUserTwoStepFromFsRecord(
 
   const fsUpdatedMs = fsDoc.updatedAt ? Date.parse(String(fsDoc.updatedAt)) : 0;
   const localUpdatedMs = existing?.updated_at ? Date.parse(String(existing.updated_at)) : 0;
+  const fsEnabled = Boolean(fsDoc.enabled);
 
   if (existing?.user_id) {
-    const fsIsStrictlyNewer =
+    const localEnabled = Boolean(existing.two_step_enabled);
+    if (localEnabled === fsEnabled) {
+      // Same state: still backfill backup codes if SQLite has 2-step ON with 0 unused codes
+      if (fsEnabled && getUnusedBackupCodesCount(userId) === 0 && Array.isArray(fsDoc.backupCodeHashes) && fsDoc.backupCodeHashes.length > 0) {
+        const decryptedPlainCodes = decryptBackupCodesList(fsDoc.backupCodesEnc, readEnv);
+        const plainByHash = new Map<string, string>();
+        for (const plain of decryptedPlainCodes) {
+          const norm = normalizeBackupCodeInput(plain);
+          if (norm.length === 8) plainByHash.set(hashBackupCode(userId, norm, readEnv), plain);
+        }
+        const iso = Number.isFinite(fsUpdatedMs) && fsUpdatedMs > 0 ? new Date(fsUpdatedMs).toISOString() : new Date().toISOString();
+        const insertBackup = db.prepare(
+          'INSERT INTO backup_codes (id, user_id, code_hash, code_enc, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)'
+        );
+        for (const h of fsDoc.backupCodeHashes.filter((x): x is string => typeof x === 'string' && x.trim().length >= 16 && x.trim().length <= 128).slice(0, 10)) {
+          const codeHash = h.trim();
+          const matchedPlain = plainByHash.get(codeHash) || null;
+          insertBackup.run(generateId(), userId, codeHash, matchedPlain ? encryptBackupCode(matchedPlain, readEnv) : null, iso);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    const fsIsNewer =
       Number.isFinite(fsUpdatedMs) &&
       fsUpdatedMs > 0 &&
-      (!Number.isFinite(localUpdatedMs) || fsUpdatedMs > localUpdatedMs + 1500);
-    if (!fsIsStrictlyNewer) {
+      (!Number.isFinite(localUpdatedMs) || localUpdatedMs <= 0 || fsUpdatedMs > localUpdatedMs);
+    if (!fsIsNewer) {
       return false;
     }
   }
 
-  const enabled = Boolean(fsDoc.enabled);
+  const enabled = fsEnabled;
   const rawMethod = typeof fsDoc.method === 'string' ? fsDoc.method : null;
   const method: TwoStepMethod | null =
     enabled &&
@@ -1070,6 +1095,7 @@ export function restoreUserTwoStepFromFsRecord(
     throw err;
   }
 
+  twoStepRestoreCheckedAt.delete(userId);
   return enabled;
 }
 
@@ -1087,15 +1113,24 @@ export async function syncTwoStepToFirestoreIfPossible(
   try {
     const docPayload = buildTwoStepFirestorePayload(userId, fbUid, readEnv);
 
-    return await Promise.race<boolean>([
-      fsRestSetOrPatchDoc(
-        fbToken,
-        `users/${fbUid}/security/two_step`,
-        docPayload,
-        { serverTimestampKeys: ['updatedAt'] }
-      ),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 4000)),
-    ]);
+    const attemptWrite = () =>
+      Promise.race<boolean>([
+        fsRestSetOrPatchDoc(
+          fbToken,
+          `users/${fbUid}/security/two_step`,
+          docPayload,
+          { serverTimestampKeys: ['updatedAt'] }
+        ),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8000)),
+      ]);
+
+    const ok = await attemptWrite();
+    if (ok) {
+      twoStepRestoreCheckedAt.set(userId, Date.now());
+      return true;
+    }
+    // Brief retry once on transient failure
+    return await attemptWrite();
   } catch {
     return false;
   }
@@ -1124,28 +1159,43 @@ export async function restoreTwoStepFromFirestoreIfMissing(
       return false;
     }
   }
-  if (existing?.user_id || !fbTokenOverride) {
-    twoStepRestoreCheckedAt.set(userId, Date.now());
-  }
 
   try {
-    const fsDoc = await Promise.race<Record<string, any> | null>([
-      fsRestGetDoc(fbToken, `users/${fbUid}/security/two_step`),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+    const fsRes = await Promise.race<{
+      ok: boolean;
+      notFound: boolean;
+      status: number;
+      data: Record<string, any> | null;
+    }>([
+      fsRestGetDocWithStatus(fbToken, `users/${fbUid}/security/two_step`),
+      new Promise<{ ok: false; notFound: false; status: 0; data: null }>((resolve) =>
+        setTimeout(() => resolve({ ok: false, notFound: false, status: 0, data: null }), 8000)
+      ),
     ]);
-    if (!fsDoc) {
-      // If SQLite already has enabled 2SV that never reached Firestore, backfill Firestore now
-      if (existing?.two_step_enabled) {
+
+    // Only cache throttle timestamp if Firestore actually answered cleanly (200 or 404)
+    if (fsRes.ok || fsRes.notFound) {
+      twoStepRestoreCheckedAt.set(userId, Date.now());
+    }
+
+    if (!fsRes.ok || !fsRes.data) {
+      // Only backfill Firestore if document truly didn't exist (404) and SQLite has 2-step enabled
+      if (fsRes.notFound && existing?.two_step_enabled) {
         void syncTwoStepToFirestoreIfPossible(req, userId, fbToken, fbUid, readEnv);
       }
       return false;
     }
 
+    const fsDoc = fsRes.data;
     const restored = restoreUserTwoStepFromFsRecord(userId, fsDoc, readEnv);
-    if (!restored && existing?.user_id) {
+
+    // IMPORTANT: Never overwrite an enabled Firestore 2-step config from a passive middleware read
+    // when local SQLite has two_step_enabled = 0 (prevents stale snapshots / clock skew from disabling cloud 2SV).
+    if (!restored && existing?.user_id && existing.two_step_enabled) {
       const fsUpdatedMs = fsDoc.updatedAt ? Date.parse(String(fsDoc.updatedAt)) : 0;
       const localUpdatedMs = existing.updated_at ? Date.parse(String(existing.updated_at)) : 0;
       if (
+        !fsDoc.enabled &&
         Number.isFinite(localUpdatedMs) &&
         localUpdatedMs > 0 &&
         (!Number.isFinite(fsUpdatedMs) || localUpdatedMs > fsUpdatedMs + 2000)

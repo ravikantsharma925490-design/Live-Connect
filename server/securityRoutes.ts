@@ -136,7 +136,8 @@ function hashSessionTokenForUi(token: string): string {
 
 const recentGoogleStepUpTokens = new Map<string, { idToken: string; uid: string; expMs: number }>();
 
-function cacheGoogleStepUpToken(userId: string, idToken: string, uid: string): void {
+export function cacheUserFirebaseToken(userId: string, idToken: string, uid: string): void {
+  if (!userId || !idToken || !uid) return;
   const now = Date.now();
   if (recentGoogleStepUpTokens.size > 400) {
     for (const [k, v] of recentGoogleStepUpTokens.entries()) {
@@ -146,8 +147,12 @@ function cacheGoogleStepUpToken(userId: string, idToken: string, uid: string): v
   recentGoogleStepUpTokens.set(userId, {
     idToken,
     uid,
-    expMs: now + 5 * 60 * 1000,
+    expMs: now + 45 * 60 * 1000,
   });
+}
+
+function cacheGoogleStepUpToken(userId: string, idToken: string, uid: string): void {
+  cacheUserFirebaseToken(userId, idToken, uid);
 }
 
 function getCachedGoogleStepUpToken(userId: string): { idToken: string; uid: string } | null {
@@ -1556,14 +1561,34 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
         .get(userId) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
 
+      const enabled = Boolean(secRow?.two_step_enabled);
+      let firestoreSynced = true;
+      let firestorePayload: ReturnType<typeof buildTwoStepFirestorePayload> | undefined;
+      if (enabled) {
+        if (fbCreds.token && fbCreds.uid) {
+          firestoreSynced = await syncTwoStepToFirestoreIfPossible(
+            req,
+            userId,
+            fbCreds.token,
+            fbCreds.uid,
+            deps.readEnvSetting
+          ).catch(() => false);
+        } else {
+          firestoreSynced = false;
+        }
+        if (!firestoreSynced) {
+          firestorePayload = buildTwoStepFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting);
+        }
+      }
+
       const emailOtpReady = deps.isSmtpConfigured() && !deps.isDailySmtpOtpExhausted();
       const emailAvailable =
         Boolean(userRow?.email) && (deps.isSmtpConfigured() || Boolean(deps.getFirebaseWebApiKey()));
       const emailMode: 'otp' | 'verification_link' = emailOtpReady ? 'otp' : 'verification_link';
 
       return res.json({
-        enabled: Boolean(secRow?.two_step_enabled),
-        method: secRow?.two_step_enabled ? ((secRow.two_step_method || 'email') as TwoStepMethod) : null,
+        enabled,
+        method: enabled ? ((secRow?.two_step_method || 'email') as TwoStepMethod) : null,
         totpAvailable: isTotpKeyConfigured(deps.readEnvSetting),
         smtpAvailable: emailOtpReady,
         emailAvailable,
@@ -1571,6 +1596,8 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         googleAvailable: Boolean(userRow?.email),
         hasPassword: Boolean(userRow?.password_hash),
         unusedBackupCodesCount: getUnusedBackupCodesCount(userId),
+        firestoreSynced,
+        ...(firestorePayload ? { firestorePayload } : {}),
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load 2-step status.' });
@@ -2491,6 +2518,8 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       if (!userRow) {
         return res.json({ success: true, needsOnboarding: true });
       }
+
+      cacheUserFirebaseToken(userRow.id, bearer, claims.uid);
 
       const restoredTwoStep = await restoreTwoStepFromFirestoreIfMissing(
         req,

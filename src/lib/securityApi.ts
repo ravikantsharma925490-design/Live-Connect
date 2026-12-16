@@ -414,6 +414,15 @@ export async function getTwoStepStatusApi(): Promise<{
   googleAvailable?: boolean;
   hasPassword: boolean;
   unusedBackupCodesCount: number;
+  firestoreSynced?: boolean;
+  firestorePayload?: {
+    userId: string;
+    enabled: boolean;
+    method: string | null;
+    totpSecretEnc: string | null;
+    backupCodeHashes: string[];
+    backupCodesEnc: string | null;
+  };
 }> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/security/two-step', { headers });

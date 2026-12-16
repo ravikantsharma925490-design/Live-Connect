@@ -1430,10 +1430,25 @@ export function restoreUserSecurityFromSnapshotBlob(userId: string, blob?: strin
     .get(userId) as { user_id?: string; two_step_enabled?: number; updated_at?: string | null } | undefined;
 
   const snapMs = snap.u ? Date.parse(snap.u) : 0;
-  const existingMs = existing?.updated_at ? Date.parse(existing.updated_at) : 0;
-  const isNewerThanExisting =
-    !existing ||
-    (Number.isFinite(snapMs) && snapMs > 0 && (!Number.isFinite(existingMs) || snapMs > existingMs + 500));
+  const existingMs = existing?.updated_at ? Date.parse(String(existing.updated_at)) : 0;
+  const existingEnabled = Boolean(existing?.two_step_enabled);
+  const snapEnabled = snap.e === 1;
+
+  // Never let an older disabled snapshot turn off an enabled SQLite row, and require strict newer timestamp if disabling
+  let isNewerThanExisting = false;
+  if (!existing) {
+    isNewerThanExisting = true;
+  } else if (Number.isFinite(snapMs) && snapMs > 0) {
+    if (!Number.isFinite(existingMs) || existingMs <= 0) {
+      isNewerThanExisting = snapEnabled || !existingEnabled;
+    } else if (snapEnabled && !existingEnabled) {
+      isNewerThanExisting = snapMs > existingMs;
+    } else if (!snapEnabled && existingEnabled) {
+      isNewerThanExisting = snapMs > existingMs + 1500;
+    } else {
+      isNewerThanExisting = snapMs > existingMs + 500;
+    }
+  }
 
   const unusedRow = db
     .prepare('SELECT COUNT(*) AS cnt FROM backup_codes WHERE user_id = ? AND used_at IS NULL')
@@ -2175,10 +2190,10 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
     | undefined;
   if (!userRow) return null;
   if (token.startsWith('lcs1.')) {
-    const hasSecRow = db
-      .prepare('SELECT 1 FROM user_security WHERE user_id = ? LIMIT 1')
-      .get(userRow.id);
-    if (!hasSecRow) {
+    const secRow = db
+      .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userRow.id) as { two_step_enabled?: number } | undefined;
+    if (!secRow || !secRow.two_step_enabled) {
       const parsedTok = verifySignedSessionToken(token);
       if (parsedTok?.ts) {
         restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
