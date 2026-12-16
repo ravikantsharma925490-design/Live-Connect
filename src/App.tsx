@@ -64,6 +64,8 @@ import { getSecurityAlertsApi } from '@/src/lib/securityApi';
 import {
   PENDING_PROFILE_LINK_STORAGE_KEY,
   fetchResolvedProfileForLink,
+  isValidShareProfileId,
+  normalizeProfileLinkTarget,
 } from '@/src/lib/profileShare';
 import { Profile, UserReportSource } from '@/src/types';
 
@@ -312,8 +314,9 @@ function LiveConnectApp() {
     if (typeof window === 'undefined') return null;
     try {
       const params = new URLSearchParams(window.location.search);
-      const fromUrl = params.get('profile')?.trim();
-      if (fromUrl) {
+      const rawFromUrl = params.get('profile')?.trim();
+      const fromUrl = normalizeProfileLinkTarget(rawFromUrl);
+      if (fromUrl && isValidShareProfileId(fromUrl)) {
         sessionStorage.setItem(PENDING_PROFILE_LINK_STORAGE_KEY, fromUrl);
         return fromUrl;
       }
@@ -482,14 +485,17 @@ function LiveConnectApp() {
 
   const openProfileByUserId = useCallback(
     async (rawTargetId: string) => {
-      const targetId = String(rawTargetId || '').trim();
+      const targetId = normalizeProfileLinkTarget(rawTargetId);
       stripProfileParamFromUrl();
       if (!targetId || !readyProfile) {
         setProfileLinkToast('Profile not available');
         return;
       }
 
-      if (targetId === readyProfile.id) {
+      if (
+        targetId === readyProfile.id ||
+        (readyProfile.username && targetId.toLowerCase() === readyProfile.username.toLowerCase())
+      ) {
         setIsSearchOpen(false);
         setShowAddFriends(false);
         setIsNotificationOpen(false);

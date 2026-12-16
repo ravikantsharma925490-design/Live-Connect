@@ -299,6 +299,29 @@ export async function fetchPublicProfileFs(userId: string, viewerId?: string): P
   }
 }
 
+export async function fetchPublicProfileByUsernameOrIdFs(
+  identifier: string,
+  viewerId?: string
+): Promise<Profile | null> {
+  const clean = String(identifier || '').trim().replace(/^@+/, '');
+  if (!clean || !isValidFirestoreId(clean)) return null;
+
+  const lower = clean.toLowerCase();
+  if (FIREBASE_CONSTRAINTS.USERNAME_REGEX.test(lower)) {
+    try {
+      const unameRes = await getDocDataWithRestFallback(`usernames/${lower}`, 'usernames', lower);
+      const mappedUid = unameRes.exists ? String(unameRes.data?.uid || '').trim() : '';
+      if (mappedUid && isValidFirestoreId(mappedUid)) {
+        return await fetchPublicProfileFs(mappedUid, viewerId);
+      }
+    } catch {
+      // Fall through to direct ID lookup
+    }
+  }
+
+  return await fetchPublicProfileFs(clean, viewerId);
+}
+
 export async function fetchMultiplePublicProfilesFs(userIds: string[]): Promise<Record<string, Profile>> {
   const uniqueIds = Array.from(new Set(userIds.filter((id) => id && isValidFirestoreId(id))));
   const result: Record<string, Profile> = {};

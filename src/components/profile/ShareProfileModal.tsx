@@ -52,14 +52,18 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const cleanUsername = String(username || 'user').replace(/^@+/, '').trim() || 'user';
+  const rawCleanUsername = String(username || '').replace(/^@+/, '').trim();
+  const cleanUsername = rawCleanUsername || 'user';
   const resolvedName = String(displayName || name || cleanUsername).trim();
   const resolvedPhoto = avatarUrl !== undefined ? avatarUrl : (photo ?? null);
   const isOwn =
     typeof isOwnProfile === 'boolean'
       ? isOwnProfile
       : Boolean(currentUserId && userId && currentUserId === userId);
-  const profileUrl = getProfileShareUrl(userId);
+  const profileUrl = getProfileShareUrl({
+    username: rawCleanUsername || null,
+    userId,
+  });
 
   useEffect(() => {
     if (!isOpen || !userId) return;
@@ -112,7 +116,7 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
   const handleShareLink = async () => {
     const result = await shareProfileLinkSafe({
       userId,
-      username: cleanUsername,
+      username: rawCleanUsername || cleanUsername,
       displayName: resolvedName,
     });
     if (result === 'copied') {
@@ -123,7 +127,10 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
   };
 
   const handleCopyLink = async () => {
-    const ok = await copyProfileLinkSafe(userId);
+    const ok = await copyProfileLinkSafe({
+      username: rawCleanUsername || null,
+      userId,
+    });
     if (ok) {
       setCopied(true);
       setToastMsg('Link copied');

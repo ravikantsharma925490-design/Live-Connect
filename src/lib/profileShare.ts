@@ -2,34 +2,63 @@ import { Share } from '@capacitor/share';
 import { Capacitor } from '@capacitor/core';
 import { getAuthHeaders, syncRefreshedSessionToken } from '@/src/lib/authHeader';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
-import { fetchPublicProfileFs } from '@/src/lib/firebase/services';
+import {
+  fetchPublicProfileByUsernameOrIdFs,
+  fetchPublicProfileFs,
+} from '@/src/lib/firebase/services';
 import type { Profile } from '@/src/types';
 
 export const PENDING_PROFILE_LINK_STORAGE_KEY = 'liveconnect_pending_profile_id';
 
 const SAFE_PROFILE_ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
 
+export function normalizeProfileLinkTarget(value: string | null | undefined): string {
+  return String(value || '').trim().replace(/^@+/, '');
+}
+
 export function isValidShareProfileId(value: string | null | undefined): value is string {
-  return Boolean(value && SAFE_PROFILE_ID_RE.test(value.trim()));
+  const normalized = normalizeProfileLinkTarget(value);
+  return Boolean(normalized && SAFE_PROFILE_ID_RE.test(normalized));
+}
+
+export type ProfileShareTarget =
+  | string
+  | {
+      username?: string | null;
+      userId?: string | null;
+    };
+
+function resolveShareParamValue(target: ProfileShareTarget, fallbackUserId?: string): string {
+  const rawUsername = typeof target === 'string' ? target : target?.username;
+  const rawFallback = typeof target === 'string' ? fallbackUserId : (target?.userId ?? fallbackUserId);
+
+  const cleanUsername = normalizeProfileLinkTarget(rawUsername);
+  if (isValidShareProfileId(cleanUsername)) {
+    return cleanUsername;
+  }
+  return normalizeProfileLinkTarget(rawFallback);
 }
 
 /**
- * Builds the canonical profile share URL strictly from userId:
- * <APP_URL>/?profile=<userId>
+ * Builds the canonical profile share URL from username (fallback to userId only if unavailable):
+ * <APP_URL>/?profile=<username>
  * Never includes phone, email, or private metadata.
  */
-export function getProfileShareUrl(userId: string): string {
-  const cleanId = String(userId || '').trim();
+export function getProfileShareUrl(
+  target: ProfileShareTarget,
+  fallbackUserId?: string
+): string {
+  const paramValue = resolveShareParamValue(target, fallbackUserId);
   if (typeof window === 'undefined') {
-    return `?profile=${encodeURIComponent(cleanId)}`;
+    return `?profile=${encodeURIComponent(paramValue)}`;
   }
   const url = new URL(window.location.origin);
-  url.searchParams.set('profile', cleanId);
+  url.searchParams.set('profile', paramValue);
   return url.toString();
 }
 
 /**
- * Extracts a safe userId from a LiveConnect profile URL, query string, or scanned QR payload.
+ * Extracts a safe username or legacy userId from a LiveConnect profile URL, query string, or scanned QR payload.
  */
 export function extractProfileIdFromInput(rawInput: string): string | null {
   const trimmed = String(rawInput || '').trim();
@@ -46,16 +75,20 @@ export function extractProfileIdFromInput(rawInput: string): string | null {
           );
       const fromParam = parsed.searchParams.get('profile')?.trim();
       if (isValidShareProfileId(fromParam)) {
-        return fromParam;
+        return normalizeProfileLinkTarget(fromParam);
+      }
+      const pathHandleMatch = parsed.pathname.match(/^\/@([A-Za-z0-9_]{3,32})\/?$/);
+      if (pathHandleMatch?.[1] && isValidShareProfileId(pathHandleMatch[1])) {
+        return pathHandleMatch[1];
       }
     }
   } catch {
     // Fall through to regex extraction
   }
 
-  const match = trimmed.match(/(?:^|[?&])profile=([A-Za-z0-9_-]{3,128})(?:&|$)/);
+  const match = trimmed.match(/(?:^|[?&])profile=@?([A-Za-z0-9_-]{3,128})(?:&|$)/);
   if (match && match[1] && isValidShareProfileId(match[1])) {
-    return match[1];
+    return normalizeProfileLinkTarget(match[1]);
   }
 
   return null;
@@ -90,8 +123,11 @@ export async function copyTextToClipboardSafe(text: string): Promise<boolean> {
   return false;
 }
 
-export async function copyProfileLinkSafe(userId: string): Promise<boolean> {
-  const url = getProfileShareUrl(userId);
+export async function copyProfileLinkSafe(
+  target: ProfileShareTarget,
+  fallbackUserId?: string
+): Promise<boolean> {
+  const url = getProfileShareUrl(target, fallbackUserId);
   return copyTextToClipboardSafe(url);
 }
 
@@ -103,8 +139,11 @@ export async function shareProfileLinkSafe(params: {
   username: string;
   displayName?: string;
 }): Promise<'shared' | 'copied' | 'cancelled'> {
-  const cleanUsername = String(params.username || 'user').replace(/^@+/, '').trim() || 'user';
-  const url = getProfileShareUrl(params.userId);
+  const cleanUsername = normalizeProfileLinkTarget(params.username) || 'user';
+  const url = getProfileShareUrl({
+    username: cleanUsername !== 'user' || params.username ? cleanUsername : null,
+    userId: params.userId,
+  });
   const text = `@${cleanUsername} ko LiveConnect par follow karo: ${url}`;
   const title = params.displayName
     ? `${params.displayName} (@${cleanUsername}) — LiveConnect`
@@ -142,20 +181,24 @@ export async function shareProfileLinkSafe(params: {
 }
 
 export async function fetchResolvedProfileForLink(
-  targetUserId: string,
+  targetIdentifier: string,
   currentUser: Profile | null,
   options?: { isBlocked?: (id: string) => boolean }
 ): Promise<{ available: boolean; profile?: Profile }> {
-  const cleanId = String(targetUserId || '').trim();
-  if (!isValidShareProfileId(cleanId)) {
+  const cleanTarget = normalizeProfileLinkTarget(targetIdentifier);
+  if (!isValidShareProfileId(cleanTarget)) {
     return { available: false };
   }
 
-  if (currentUser && cleanId === currentUser.id) {
+  if (
+    currentUser &&
+    (cleanTarget === currentUser.id ||
+      (currentUser.username && cleanTarget.toLowerCase() === currentUser.username.toLowerCase()))
+  ) {
     return { available: true, profile: currentUser };
   }
 
-  if (options?.isBlocked?.(cleanId)) {
+  if (options?.isBlocked?.(cleanTarget)) {
     return { available: false };
   }
 
@@ -164,7 +207,7 @@ export async function fetchResolvedProfileForLink(
 
   try {
     const headers = await getAuthHeaders();
-    const res = await fetch(`/api/users/profile/${encodeURIComponent(cleanId)}`, {
+    const res = await fetch(`/api/users/profile/${encodeURIComponent(cleanTarget)}`, {
       headers,
     });
     const data = await res.json().catch(() => ({}));
@@ -176,7 +219,7 @@ export async function fetchResolvedProfileForLink(
         return { available: false };
       }
       if (firebaseActive && viewerId) {
-        const fsCheck = await fetchPublicProfileFs(cleanId, viewerId).catch(() => resolved);
+        const fsCheck = await fetchPublicProfileFs(resolved.id, viewerId).catch(() => resolved);
         if (!fsCheck) {
           return { available: false };
         }
@@ -193,7 +236,7 @@ export async function fetchResolvedProfileForLink(
 
   if (firebaseActive && viewerId) {
     try {
-      const fsProfile = await fetchPublicProfileFs(cleanId, viewerId);
+      const fsProfile = await fetchPublicProfileByUsernameOrIdFs(cleanTarget, viewerId);
       if (fsProfile && !options?.isBlocked?.(fsProfile.id)) {
         return { available: true, profile: fsProfile };
       }

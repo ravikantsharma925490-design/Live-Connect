@@ -7875,8 +7875,8 @@ app.post('/api/users/search', async (req, res) => {
 
 app.get('/api/users/profile/:userId', async (req, res) => {
   try {
-    const { userId } = req.params;
-    if (!userId || !/^[A-Za-z0-9_-]{3,128}$/.test(userId)) {
+    const rawIdentifier = String(req.params.userId || '').trim().replace(/^@+/, '');
+    if (!rawIdentifier || !/^[A-Za-z0-9_-]{3,128}$/.test(rawIdentifier)) {
       return res.status(400).json({ error: 'userId is required' });
     }
 
@@ -7884,45 +7884,69 @@ app.get('/api/users/profile/:userId', async (req, res) => {
     const viewerRow = viewerId ? findUserById(viewerId) : null;
     const viewerIsMod = viewerRow?.role === 'admin' || viewerRow?.role === 'moderator';
 
-    if (viewerId !== userId && !viewerIsMod && isTargetUserHidden(userId)) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    if (viewerId && viewerId !== userId && isBlocked(viewerId, userId)) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const rawRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+    let rawRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(rawIdentifier) as unknown as
       | DbProfileRow
       | undefined;
     if (!rawRow) {
+      rawRow = db
+        .prepare('SELECT * FROM profiles WHERE LOWER(username) = LOWER(?) LIMIT 1')
+        .get(rawIdentifier) as unknown as DbProfileRow | undefined;
+    }
+
+    if (!rawRow) {
+      if (viewerId !== rawIdentifier && !viewerIsMod && isTargetUserHidden(rawIdentifier)) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+      if (viewerId && viewerId !== rawIdentifier && isBlocked(viewerId, rawIdentifier)) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+
       const fbToken = (req as any).firebaseAuthToken as string | undefined;
       if (fbToken) {
-        if (viewerId && viewerId !== userId) {
+        let resolvedUserId = rawIdentifier;
+        let fsPub = await fsRestGetDoc(fbToken, `public_profiles/${rawIdentifier}`).catch(() => null);
+        if (!fsPub && /^[a-z0-9_]{3,32}$/i.test(rawIdentifier)) {
+          const unameDoc = await fsRestGetDoc(fbToken, `usernames/${rawIdentifier.toLowerCase()}`).catch(() => null);
+          const mappedUid = unameDoc?.uid ? String(unameDoc.uid).trim() : '';
+          if (mappedUid && /^[A-Za-z0-9_-]{3,128}$/.test(mappedUid)) {
+            resolvedUserId = mappedUid;
+            fsPub = await fsRestGetDoc(fbToken, `public_profiles/${resolvedUserId}`).catch(() => null);
+          }
+        }
+
+        if (viewerId !== resolvedUserId && !viewerIsMod && isTargetUserHidden(resolvedUserId)) {
+          return res.status(404).json({ error: 'User not found' });
+        }
+        if (viewerId && viewerId !== resolvedUserId && isBlocked(viewerId, resolvedUserId)) {
+          return res.status(404).json({ error: 'User not found' });
+        }
+
+        if (viewerId && viewerId !== resolvedUserId) {
           const [b1, b2] = await Promise.all([
-            fsRestGetDoc(fbToken, `blocks/${viewerId}_${userId}`).catch(() => null),
-            fsRestGetDoc(fbToken, `blocks/${userId}_${viewerId}`).catch(() => null),
+            fsRestGetDoc(fbToken, `blocks/${viewerId}_${resolvedUserId}`).catch(() => null),
+            fsRestGetDoc(fbToken, `blocks/${resolvedUserId}_${viewerId}`).catch(() => null),
           ]);
           if (b1 || b2) {
             return res.status(404).json({ error: 'User not found' });
           }
         }
-        const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${userId}`).catch(() => null);
-        if (fsPub && (viewerId === userId || viewerIsMod || fsPub.isPublic !== false)) {
+
+        if (fsPub && (viewerId === resolvedUserId || viewerIsMod || fsPub.isPublic !== false)) {
           const isPrivate = Boolean(fsPub.isPrivate ?? fsPub.is_private);
           let fsFollows = false;
-          if (isPrivate && viewerId && viewerId !== userId) {
-            const fDoc = await fsRestGetDoc(fbToken, `follows/${viewerId}_${userId}`).catch(() => null);
+          if (isPrivate && viewerId && viewerId !== resolvedUserId) {
+            const fDoc = await fsRestGetDoc(fbToken, `follows/${viewerId}_${resolvedUserId}`).catch(() => null);
             fsFollows = Boolean(fDoc);
           }
           const viewerCanSeeFull =
-            viewerId === userId ||
+            viewerId === resolvedUserId ||
             viewerIsMod ||
             !isPrivate ||
             fsFollows ||
-            (viewerId ? isFollowing(viewerId, userId) : false);
+            (viewerId ? isFollowing(viewerId, resolvedUserId) : false);
           const nowIso = new Date().toISOString();
           const safeProfile = {
-            id: userId,
+            id: resolvedUserId,
             username: String(fsPub.username || 'user'),
             display_name: String(fsPub.displayName || fsPub.display_name || fsPub.username || 'User'),
             avatar_url: fsPub.avatarUrl ?? fsPub.avatar_url ?? null,
@@ -7938,8 +7962,8 @@ app.get('/api/users/profile/:userId', async (req, res) => {
             updated_at: fsPub.updatedAt || nowIso,
           };
           let isRequested = false;
-          if (viewerId && viewerId !== userId) {
-            const reqDoc = await fsRestGetDoc(fbToken, `follow_requests/${viewerId}_${userId}`).catch(() => null);
+          if (viewerId && viewerId !== resolvedUserId) {
+            const reqDoc = await fsRestGetDoc(fbToken, `follow_requests/${viewerId}_${resolvedUserId}`).catch(() => null);
             isRequested = Boolean(reqDoc && reqDoc.status === 'pending');
           }
           return res.json({ profile: safeProfile, isRequested, isPrivateRestricted: !viewerCanSeeFull });
@@ -7948,19 +7972,27 @@ app.get('/api/users/profile/:userId', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    const resolvedUserId = rawRow.id;
+    if (viewerId !== resolvedUserId && !viewerIsMod && isTargetUserHidden(resolvedUserId)) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    if (viewerId && viewerId !== resolvedUserId && isBlocked(viewerId, resolvedUserId)) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
     const viewerCanSeeFull =
-      viewerId === userId ||
+      viewerId === resolvedUserId ||
       viewerIsMod ||
       !rawRow.is_private ||
-      (viewerId ? isFollowing(viewerId, userId) : false);
+      (viewerId ? isFollowing(viewerId, resolvedUserId) : false);
 
     const profile = formatProfile(rawRow, { viewerCanSeeFull });
     const isRequested = Boolean(
       viewerId &&
-        viewerId !== userId &&
+        viewerId !== resolvedUserId &&
         db
           .prepare("SELECT 1 FROM follow_requests WHERE requester_id = ? AND target_id = ? AND status = 'pending' LIMIT 1")
-          .get(viewerId, userId)
+          .get(viewerId, resolvedUserId)
     );
 
     return res.json({ profile, isRequested, isPrivateRestricted: !viewerCanSeeFull });
