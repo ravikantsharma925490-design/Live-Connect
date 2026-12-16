@@ -1,6 +1,6 @@
 import { getAuthHeaders, syncRefreshedSessionToken } from '@/src/lib/authHeader';
 import { getClientDeviceId } from '@/src/lib/deviceId';
-import { getCachedDeviceLabel, getClientPlatform } from '@/src/lib/passkeyClient';
+import { getCachedDeviceLabel, getClientPlatform, PasskeyVaultEntry } from '@/src/lib/passkeyClient';
 import {
   AccountSecurityState,
   DeviceSessionItem,
@@ -8,6 +8,14 @@ import {
   SecurityAlertItem,
   TwoStepMethod,
 } from '@/src/types';
+
+export interface CredentialsFirestoreSyncPayload {
+  userId: string;
+  passwordHashEnc: string | null;
+  passwordUpdatedAt: string | null;
+  passkeysEnc: string | null;
+  passkeysCount: number;
+}
 
 function publicDeviceHeaders(): Record<string, string> {
   if (typeof window === 'undefined') return {};
@@ -77,6 +85,8 @@ export async function updateAccountPhoneApi(phoneNumber: string, countryDialCode
 export async function changeAccountPasswordApi(currentPassword: string, newPassword: string): Promise<{
   success: boolean;
   message: string;
+  credentialsSynced?: boolean;
+  credentialsPayload?: CredentialsFirestoreSyncPayload;
 }> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/account/password/change', {
@@ -94,6 +104,8 @@ export async function changeAccountPasswordApi(currentPassword: string, newPassw
 export async function setAccountPasswordApi(stepUpToken: string, newPassword: string): Promise<{
   success: boolean;
   message: string;
+  credentialsSynced?: boolean;
+  credentialsPayload?: CredentialsFirestoreSyncPayload;
 }> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/account/password/set', {
@@ -246,7 +258,13 @@ export async function stepUpVerifyOtpApi(code: string, purpose: string): Promise
   return data;
 }
 
-export async function listPasskeysApi(): Promise<{ available: boolean; passkeys: PasskeyItem[] }> {
+export async function listPasskeysApi(): Promise<{
+  available: boolean;
+  passkeys: PasskeyItem[];
+  vaultEntries?: PasskeyVaultEntry[];
+  credentialsSynced?: boolean;
+  credentialsPayload?: CredentialsFirestoreSyncPayload;
+}> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/passkeys', { headers });
   const data = await parseJsonResponse(res);
@@ -276,7 +294,13 @@ export async function finishPasskeyRegisterApi(
   challengeId: string,
   response: any,
   name: string
-): Promise<{ success: boolean; passkey: PasskeyItem }> {
+): Promise<{
+  success: boolean;
+  passkey: PasskeyItem;
+  vaultEntry?: PasskeyVaultEntry;
+  credentialsSynced?: boolean;
+  credentialsPayload?: CredentialsFirestoreSyncPayload;
+}> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout('/api/passkeys/register/verify', {
     method: 'POST',
@@ -290,7 +314,15 @@ export async function finishPasskeyRegisterApi(
   return data;
 }
 
-export async function deletePasskeyApi(id: string, stepUpToken: string): Promise<void> {
+export async function deletePasskeyApi(
+  id: string,
+  stepUpToken: string
+): Promise<{
+  success: boolean;
+  deletedCredentialId?: string;
+  credentialsSynced?: boolean;
+  credentialsPayload?: CredentialsFirestoreSyncPayload;
+}> {
   const headers = await getAuthHeaders();
   const res = await fetchWithTimeout(`/api/passkeys/${encodeURIComponent(id)}`, {
     method: 'DELETE',
@@ -301,6 +333,7 @@ export async function deletePasskeyApi(id: string, stepUpToken: string): Promise
   if (!res.ok || !data?.success) {
     throw new Error(data?.error || 'Failed to delete passkey.');
   }
+  return data;
 }
 
 export async function startPasskeyLoginApi(): Promise<{ challengeId: string; options: any }> {
@@ -315,11 +348,15 @@ export async function startPasskeyLoginApi(): Promise<{ challengeId: string; opt
   return data;
 }
 
-export async function finishPasskeyLoginApi(challengeId: string, response: any): Promise<any> {
+export async function finishPasskeyLoginApi(
+  challengeId: string,
+  response: any,
+  vaultToken?: string | null
+): Promise<any> {
   const res = await fetchWithTimeout('/api/passkeys/login/verify', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...publicDeviceHeaders() },
-    body: JSON.stringify({ challengeId, response }),
+    body: JSON.stringify({ challengeId, response, ...(vaultToken ? { vaultToken } : {}) }),
   });
   const data = await parseJsonResponse(res);
   if (!res.ok && !data?.banned) {
@@ -428,6 +465,37 @@ export async function getTwoStepStatusApi(): Promise<{
   const res = await fetchWithTimeout('/api/security/two-step', { headers });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data?.error || 'Failed to load 2-step settings.');
+  return data;
+}
+
+export async function syncTwoStepCloudApi(params?: {
+  idToken?: string;
+  clientSynced?: boolean;
+  credentialsClientSynced?: boolean;
+}): Promise<{
+  success: boolean;
+  firestoreSynced: boolean;
+  credentialsSynced?: boolean;
+  firestorePayload?: {
+    userId: string;
+    enabled: boolean;
+    method: string | null;
+    totpSecretEnc: string | null;
+    backupCodeHashes: string[];
+    backupCodesEnc: string | null;
+  };
+  credentialsPayload?: CredentialsFirestoreSyncPayload;
+}> {
+  const headers = await getAuthHeaders();
+  const res = await fetchWithTimeout('/api/security/two-step/sync-cloud', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(params || {}),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to verify cloud backup.');
+  }
   return data;
 }
 

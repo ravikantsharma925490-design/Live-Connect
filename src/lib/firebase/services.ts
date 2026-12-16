@@ -2780,11 +2780,9 @@ export interface TwoStepFirestorePayload {
 
 export async function saveTwoStepConfigFs(
   userId: string,
-  payload: TwoStepFirestorePayload
+  payload: TwoStepFirestorePayload,
+  overrideIdToken?: string | null
 ): Promise<boolean> {
-  if (!auth.currentUser || auth.currentUser.uid !== userId) {
-    return false;
-  }
   const cleanPayload = {
     userId,
     enabled: Boolean(payload.enabled),
@@ -2794,8 +2792,103 @@ export async function saveTwoStepConfigFs(
     backupCodesEnc: payload.enabled ? payload.backupCodesEnc || null : null,
   };
   const path = `users/${userId}/security/two_step`;
+
+  if (overrideIdToken && overrideIdToken.trim()) {
+    try {
+      await restCommitWrites(
+        [
+          {
+            type: 'set',
+            path,
+            data: cleanPayload,
+            serverTimestampFields: ['updatedAt'],
+          },
+        ],
+        overrideIdToken.trim()
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!auth.currentUser || auth.currentUser.uid !== userId) {
+    return false;
+  }
+
   try {
     await setDoc(doc(db, 'users', userId, 'security', 'two_step'), {
+      ...cleanPayload,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    if (isOfflineOrUnavailableError(err)) {
+      try {
+        await restCommitWrites([
+          {
+            type: 'set',
+            path,
+            data: cleanPayload,
+            serverTimestampFields: ['updatedAt'],
+          },
+        ]);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+}
+
+export interface UserCredentialsFirestorePayload {
+  userId: string;
+  passwordHashEnc: string | null;
+  passwordUpdatedAt: string | null;
+  passkeysEnc: string | null;
+  passkeysCount: number;
+}
+
+export async function saveUserCredentialsConfigFs(
+  userId: string,
+  payload: UserCredentialsFirestorePayload,
+  overrideIdToken?: string | null
+): Promise<boolean> {
+  const cleanPayload = {
+    userId,
+    passwordHashEnc: payload.passwordHashEnc || null,
+    passwordUpdatedAt: payload.passwordUpdatedAt || null,
+    passkeysEnc: payload.passkeysEnc || null,
+    passkeysCount: Math.max(0, Math.min(20, Number(payload.passkeysCount || 0))),
+  };
+  const path = `users/${userId}/security/credentials`;
+
+  if (overrideIdToken && overrideIdToken.trim()) {
+    try {
+      await restCommitWrites(
+        [
+          {
+            type: 'set',
+            path,
+            data: cleanPayload,
+            serverTimestampFields: ['updatedAt'],
+          },
+        ],
+        overrideIdToken.trim()
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!auth.currentUser || auth.currentUser.uid !== userId) {
+    return false;
+  }
+
+  try {
+    await setDoc(doc(db, 'users', userId, 'security', 'credentials'), {
       ...cleanPayload,
       updatedAt: serverTimestamp(),
     });

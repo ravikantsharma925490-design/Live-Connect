@@ -596,6 +596,17 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidUserCredentialsConfig(data, userId) {
+      return data.keys().hasAll(['userId', 'updatedAt']) &&
+             data.keys().hasOnly(['userId', 'passwordHashEnc', 'passwordUpdatedAt', 'passkeysEnc', 'passkeysCount', 'updatedAt']) &&
+             data.userId == userId && isValidId(data.userId) &&
+             isOptionalString(data, 'passwordHashEnc', 1024) &&
+             isOptionalString(data, 'passwordUpdatedAt', 64) &&
+             isOptionalString(data, 'passkeysEnc', 16384) &&
+             (!('passkeysCount' in data) || data.passkeysCount == null || (data.passkeysCount is int && data.passkeysCount >= 0 && data.passkeysCount <= 20)) &&
+             data.updatedAt is timestamp;
+    }
+
     // ====================================================================
     // COLLECTION RULES
     // ====================================================================
@@ -703,14 +714,16 @@ service cloud.firestore {
       allow delete: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId) && isValidId(docId);
     }
 
-    // Strictly owner-only 2-step verification config (no staff read, no list; encrypted TOTP & HMAC backup hashes only)
+    // Strictly owner-only 2-step verification & credential backups (no staff read, no list; server-encrypted secrets only)
     match /users/{userId}/security/{docId} {
-      allow get: if isOwner(userId) && isValidId(userId) && docId == 'two_step';
+      allow get: if isOwner(userId) && isValidId(userId) && docId in ['two_step', 'credentials'];
       allow list: if false;
-      allow create, update: if isEmailVerified() && isOwner(userId) && isValidId(userId) && docId == 'two_step' &&
-                               isValidUserSecurityConfig(incoming(), userId) &&
-                               incoming().updatedAt == request.time;
-      allow delete: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId) && docId == 'two_step';
+      allow create, update: if isEmailVerified() && isOwner(userId) && isValidId(userId) &&
+                               incoming().updatedAt == request.time && (
+                                 (docId == 'two_step' && isValidUserSecurityConfig(incoming(), userId)) ||
+                                 (docId == 'credentials' && isValidUserCredentialsConfig(incoming(), userId))
+                               );
+      allow delete: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId) && docId in ['two_step', 'credentials'];
     }
 
     // Follow graph

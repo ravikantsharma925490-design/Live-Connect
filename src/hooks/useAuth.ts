@@ -58,6 +58,7 @@ import {
   authenticatePasskeyClient,
   getCachedDeviceLabel,
   getClientPlatform,
+  getPasskeyVaultToken,
 } from '@/src/lib/passkeyClient';
 import {
   clearSavedLoginHint,
@@ -2426,7 +2427,8 @@ export function useAuth() {
     setAuthError(null);
     const { challengeId, options } = await startPasskeyLoginApi();
     const assertion = await authenticatePasskeyClient(options);
-    const data = await finishPasskeyLoginApi(challengeId, assertion);
+    const vaultToken = assertion?.id ? getPasskeyVaultToken(String(assertion.id)) : null;
+    const data = await finishPasskeyLoginApi(challengeId, assertion, vaultToken);
     if (data?.banned) {
       enterSuspensionState(data);
       return { success: false, banned: true, error: data.error };

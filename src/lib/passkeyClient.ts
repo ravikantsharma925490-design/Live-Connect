@@ -148,3 +148,75 @@ export async function getAndroidSigningFingerprint(): Promise<string | null> {
     return null;
   }
 }
+
+export interface PasskeyVaultEntry {
+  credentialId: string;
+  vaultToken: string;
+}
+
+interface StoredPasskeyVaultEntry {
+  credentialId: string;
+  vaultToken: string;
+  userId?: string;
+}
+
+const PASSKEY_VAULT_KEY = 'liveconnect_passkey_vault';
+
+function readStoredPasskeyVault(): StoredPasskeyVaultEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(PASSKEY_VAULT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is StoredPasskeyVaultEntry =>
+        Boolean(item && typeof item.credentialId === 'string' && typeof item.vaultToken === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredPasskeyVault(entries: StoredPasskeyVaultEntry[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(PASSKEY_VAULT_KEY, JSON.stringify(entries.slice(0, 30)));
+  } catch {}
+}
+
+export function savePasskeyVaultEntry(entry: PasskeyVaultEntry, userId?: string): void {
+  if (!entry?.credentialId || !entry?.vaultToken) return;
+  const current = readStoredPasskeyVault().filter((x) => x.credentialId !== entry.credentialId);
+  current.unshift({
+    credentialId: entry.credentialId,
+    vaultToken: entry.vaultToken,
+    ...(userId ? { userId } : {}),
+  });
+  writeStoredPasskeyVault(current);
+}
+
+export function syncPasskeyVaultEntriesForUser(userId: string, entries: PasskeyVaultEntry[]): void {
+  if (!userId || !Array.isArray(entries)) return;
+  const others = readStoredPasskeyVault().filter((x) => x.userId && x.userId !== userId);
+  const nextForUser: StoredPasskeyVaultEntry[] = entries
+    .filter((e) => e && e.credentialId && e.vaultToken)
+    .map((e) => ({
+      credentialId: e.credentialId,
+      vaultToken: e.vaultToken,
+      userId,
+    }));
+  writeStoredPasskeyVault([...nextForUser, ...others]);
+}
+
+export function getPasskeyVaultToken(credentialId: string | undefined | null): string | null {
+  if (!credentialId) return null;
+  const match = readStoredPasskeyVault().find((x) => x.credentialId === credentialId);
+  return match?.vaultToken || null;
+}
+
+export function removePasskeyVaultEntry(credentialId: string | undefined | null): void {
+  if (!credentialId) return;
+  const next = readStoredPasskeyVault().filter((x) => x.credentialId !== credentialId);
+  writeStoredPasskeyVault(next);
+}

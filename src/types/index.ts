@@ -670,6 +670,14 @@ export interface AccountSecurityState {
   emailAvailable?: boolean;
   emailMode?: 'otp' | 'verification_link';
   googleAvailable?: boolean;
+  credentialsSynced?: boolean;
+  credentialsPayload?: {
+    userId: string;
+    passwordHashEnc: string | null;
+    passwordUpdatedAt: string | null;
+    passkeysEnc: string | null;
+    passkeysCount: number;
+  };
   isSuperAdmin: boolean;
 }
 

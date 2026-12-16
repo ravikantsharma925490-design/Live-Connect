@@ -28,16 +28,20 @@ import {
 import QRCode from 'qrcode';
 import {
   EmailAuthProvider,
+  GoogleAuthProvider,
   linkWithCredential,
   reauthenticateWithCredential,
+  signInWithPopup,
+  signOut as firebaseSignOut,
   updatePassword,
 } from 'firebase/auth';
-import { auth, isFirebaseSessionActive } from '@/src/lib/firebase/client';
+import { auth, getIsolatedStepUpAuth, isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import {
   checkPhoneClaimAvailabilityFs,
   claimAndSavePrivatePhoneAgeFs,
   fetchPrivateUserInfoFs,
   saveTwoStepConfigFs,
+  saveUserCredentialsConfigFs,
 } from '@/src/lib/firebase/services';
 import { PHONE_COUNTRIES } from '@/src/lib/phoneCountries';
 import {
@@ -50,6 +54,7 @@ import {
 } from '@/src/types';
 import {
   changeAccountPasswordApi,
+  CredentialsFirestoreSyncPayload,
   deletePasskeyApi,
   disableTwoStepApi,
   enableTwoStepApi,
@@ -67,6 +72,7 @@ import {
   revokeOtherDevicesApi,
   setAccountPasswordApi,
   startPasskeyRegisterApi,
+  syncTwoStepCloudApi,
   updateAccountPhoneApi,
 } from '@/src/lib/securityApi';
 import {
@@ -74,6 +80,9 @@ import {
   getCachedDeviceLabel,
   isPasskeySupportedOnDevice,
   registerPasskeyClient,
+  removePasskeyVaultEntry,
+  savePasskeyVaultEntry,
+  syncPasskeyVaultEntriesForUser,
 } from '@/src/lib/passkeyClient';
 import { preparePhoneForSaveApi } from '@/src/lib/friendsApi';
 import { getAuthHeaders } from '@/src/lib/authHeader';
@@ -249,6 +258,8 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
   const [twoStepBusy, setTwoStepBusy] = useState(false);
   const [twoStepMsg, setTwoStepMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [twoStepCloudWarning, setTwoStepCloudWarning] = useState<string | null>(null);
+  const [credentialsCloudWarning, setCredentialsCloudWarning] = useState<string | null>(null);
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
   const [twoStepSetup, setTwoStepSetup] = useState<{
     stepUpToken: string;
     selectedMethod: TwoStepMethod;
@@ -307,6 +318,30 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           cache.passkeys = nextPasskeys;
           setPasskeySupport(sup);
           setPasskeys(nextPasskeys);
+          if (Array.isArray(res.vaultEntries)) {
+            syncPasskeyVaultEntriesForUser(currentUser.id, res.vaultEntries);
+          }
+          if (nextPasskeys.length > 0) {
+            let credSynced = res.credentialsSynced !== false;
+            if (!credSynced && res.credentialsPayload) {
+              credSynced = await syncCredentialsPayloadToClientFirestore(res.credentialsPayload);
+              if (credSynced) {
+                void syncTwoStepCloudApi({ credentialsClientSynced: true }).catch(() => {});
+              }
+            }
+            if (!cancelled) {
+              setCredentialsCloudWarning(
+                credSynced
+                  ? null
+                  : t(
+                      'security.credentialsCloudSyncPending',
+                      'Cloud backup for your password and passkeys could not be verified. Confirm with Google once so they stay saved across updates.'
+                    )
+              );
+            }
+          } else if (!cancelled) {
+            setCredentialsCloudWarning(null);
+          }
         } catch (err: any) {
           if (cancelled) return;
           if (!cache.passkeys) {
@@ -316,6 +351,25 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           if (!cancelled) setPasskeysLoading(false);
         }
       })();
+    } else if (view === 'account_password') {
+      if (securityState?.hasPassword && securityState.credentialsSynced === false && securityState.credentialsPayload) {
+        void (async () => {
+          const ok = await syncCredentialsPayloadToClientFirestore(securityState.credentialsPayload);
+          if (ok) {
+            void syncTwoStepCloudApi({ credentialsClientSynced: true }).catch(() => {});
+            if (!cancelled) setCredentialsCloudWarning(null);
+          } else if (!cancelled) {
+            setCredentialsCloudWarning(
+              t(
+                'security.credentialsCloudSyncPending',
+                'Cloud backup for your password and passkeys could not be verified. Confirm with Google once so they stay saved across updates.'
+              )
+            );
+          }
+        })();
+      } else {
+        setCredentialsCloudWarning(null);
+      }
     } else if (view === 'security_alerts') {
       if (cache.alerts) {
         setAlerts(cache.alerts);
@@ -380,6 +434,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             let synced = Boolean(res.firestoreSynced);
             if (!synced && res.firestorePayload) {
               synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
+              if (synced) {
+                void syncTwoStepCloudApi({ clientSynced: true }).catch(() => {});
+              }
             }
             if (!cancelled) {
               setTwoStepCloudWarning(
@@ -549,9 +606,25 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             await updatePassword(auth.currentUser, newPass);
           } catch {}
         }
+        let credSynced = res.credentialsSynced !== false;
+        if (!credSynced && res.credentialsPayload) {
+          credSynced = await syncCredentialsPayloadToClientFirestore(res.credentialsPayload);
+          if (credSynced) {
+            void syncTwoStepCloudApi({ credentialsClientSynced: true }).catch(() => {});
+          }
+        }
+        setCredentialsCloudWarning(
+          credSynced
+            ? null
+            : t(
+                'security.credentialsCloudSyncPending',
+                'Cloud backup for your password and passkeys could not be verified. Confirm with Google once so they stay saved across updates.'
+              )
+        );
         setCurrentPass('');
         setNewPass('');
         setConfirmPass('');
+        await onRefreshSecurityState();
         setPassMsg({
           type: 'ok',
           text: res.message || t('account.passwordChangedMsg', 'Password changed. Other devices were logged out.'),
@@ -566,6 +639,21 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
               await linkWithCredential(auth.currentUser, cred);
             } catch {}
           }
+          let credSynced = res.credentialsSynced !== false;
+          if (!credSynced && res.credentialsPayload) {
+            credSynced = await syncCredentialsPayloadToClientFirestore(res.credentialsPayload);
+            if (credSynced) {
+              void syncTwoStepCloudApi({ credentialsClientSynced: true }).catch(() => {});
+            }
+          }
+          setCredentialsCloudWarning(
+            credSynced
+              ? null
+              : t(
+                  'security.credentialsCloudSyncPending',
+                  'Cloud backup for your password and passkeys could not be verified. Confirm with Google once so they stay saved across updates.'
+                )
+          );
           onConsumeSetPasswordToken();
           setNewPass('');
           setConfirmPass('');
@@ -639,6 +727,24 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           return next;
         });
       }
+      if (saved.vaultEntry) {
+        savePasskeyVaultEntry(saved.vaultEntry, currentUser.id);
+      }
+      let credSynced = saved.credentialsSynced !== false;
+      if (!credSynced && saved.credentialsPayload) {
+        credSynced = await syncCredentialsPayloadToClientFirestore(saved.credentialsPayload);
+        if (credSynced) {
+          void syncTwoStepCloudApi({ credentialsClientSynced: true }).catch(() => {});
+        }
+      }
+      setCredentialsCloudWarning(
+        credSynced
+          ? null
+          : t(
+              'security.credentialsCloudSyncPending',
+              'Cloud backup for your password and passkeys could not be verified. Confirm with Google once so they stay saved across updates.'
+            )
+      );
       setPasskeyMsg({ type: 'ok', text: t('security.passkeyCreated', 'Passkey created and ready to use.') });
     } catch (err: any) {
       setPasskeyMsg({ type: 'err', text: err?.message || 'Could not create passkey.' });
@@ -656,12 +762,22 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
       onSuccess: async (stepUpToken) => {
         setPasskeyBusy(true);
         try {
-          await deletePasskeyApi(item.id, stepUpToken);
+          const delRes = await deletePasskeyApi(item.id, stepUpToken);
+          if (delRes.deletedCredentialId) {
+            removePasskeyVaultEntry(delRes.deletedCredentialId);
+          }
           setPasskeys((prev) => {
             const next = prev.filter((p) => p.id !== item.id);
             getUserSubViewCache(currentUser.id).passkeys = next;
             return next;
           });
+          if (delRes.credentialsSynced === false && delRes.credentialsPayload) {
+            const synced = await syncCredentialsPayloadToClientFirestore(delRes.credentialsPayload);
+            if (synced) {
+              void syncTwoStepCloudApi({ credentialsClientSynced: true }).catch(() => {});
+              setCredentialsCloudWarning(null);
+            }
+          }
           setPasskeyMsg({ type: 'ok', text: t('security.passkeyDeleted', 'Passkey removed.') });
         } catch (err: any) {
           setPasskeyMsg({ type: 'err', text: err?.message || 'Failed to delete passkey.' });
@@ -750,24 +866,152 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
     }
   };
 
-  const syncTwoStepPayloadToClientFirestore = async (payload?: {
-    userId: string;
-    enabled: boolean;
-    method: string | null;
-    totpSecretEnc: string | null;
-    backupCodeHashes: string[];
-    backupCodesEnc: string | null;
-  }): Promise<boolean> => {
+  const syncTwoStepPayloadToClientFirestore = async (
+    payload?: {
+      userId: string;
+      enabled: boolean;
+      method: string | null;
+      totpSecretEnc: string | null;
+      backupCodeHashes: string[];
+      backupCodesEnc: string | null;
+    },
+    overrideIdToken?: string | null,
+    overrideFbUid?: string | null
+  ): Promise<boolean> => {
     if (!payload) return false;
-    const fbUid = auth.currentUser?.uid;
+    const fbUid = overrideFbUid || auth.currentUser?.uid;
     if (!fbUid) return false;
     try {
-      return await saveTwoStepConfigFs(fbUid, {
-        ...payload,
-        userId: fbUid,
-      });
+      return await saveTwoStepConfigFs(
+        fbUid,
+        {
+          ...payload,
+          userId: fbUid,
+        },
+        overrideIdToken
+      );
     } catch {
       return false;
+    }
+  };
+
+  const syncCredentialsPayloadToClientFirestore = async (
+    payload?: CredentialsFirestoreSyncPayload,
+    overrideIdToken?: string | null,
+    overrideFbUid?: string | null
+  ): Promise<boolean> => {
+    if (!payload) return false;
+    const fbUid = overrideFbUid || auth.currentUser?.uid;
+    if (!fbUid) return false;
+    try {
+      return await saveUserCredentialsConfigFs(
+        fbUid,
+        {
+          ...payload,
+          userId: fbUid,
+        },
+        overrideIdToken
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const handleSyncCloudBackupWithGoogle = async (target: 'two_step' | 'credentials' = 'two_step') => {
+    if (target === 'two_step') {
+      setTwoStepMsg(null);
+    } else if (view === 'account_password') {
+      setPassMsg(null);
+    } else {
+      setPasskeyMsg(null);
+    }
+    setCloudSyncBusy(true);
+    const stepUpAuth = getIsolatedStepUpAuth();
+    try {
+      let idToken: string | null = null;
+      let fbUid: string | null = null;
+
+      if (auth.currentUser) {
+        idToken = await auth.currentUser.getIdToken(true).catch(() => null);
+        fbUid = auth.currentUser.uid;
+      }
+
+      if (!idToken || !fbUid) {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({
+          prompt: 'select_account',
+          ...(currentUser.email ? { login_hint: currentUser.email } : {}),
+        });
+        const popupRes = await signInWithPopup(stepUpAuth, provider);
+        idToken = await popupRes.user.getIdToken(true);
+        fbUid = popupRes.user.uid;
+      }
+
+      const syncRes = await syncTwoStepCloudApi({ idToken });
+      let synced = Boolean(syncRes.firestoreSynced);
+      let credSynced = syncRes.credentialsSynced !== false;
+
+      if (!synced && syncRes.firestorePayload && fbUid) {
+        synced = await syncTwoStepPayloadToClientFirestore(syncRes.firestorePayload, idToken, fbUid);
+      }
+      if (!credSynced && syncRes.credentialsPayload && fbUid) {
+        credSynced = await syncCredentialsPayloadToClientFirestore(syncRes.credentialsPayload, idToken, fbUid);
+      }
+      if ((synced && !syncRes.firestoreSynced) || (credSynced && syncRes.credentialsSynced === false)) {
+        await syncTwoStepCloudApi({
+          idToken,
+          ...(synced ? { clientSynced: true } : {}),
+          ...(credSynced ? { credentialsClientSynced: true } : {}),
+        }).catch(() => null);
+      }
+
+      if (synced) {
+        setTwoStepCloudWarning(null);
+      }
+      if (credSynced) {
+        setCredentialsCloudWarning(null);
+      }
+
+      const targetOk = target === 'two_step' ? synced : credSynced;
+      if (targetOk) {
+        if (target === 'two_step') {
+          setTwoStepMsg({
+            type: 'ok',
+            text: t('security.twoStepCloudSyncedOk', '2-step cloud backup verified and saved to your account.'),
+          });
+        } else if (view === 'account_password') {
+          setPassMsg({
+            type: 'ok',
+            text: t('security.credentialsCloudSyncedOk', 'Password & passkeys cloud backup verified.'),
+          });
+        } else {
+          setPasskeyMsg({
+            type: 'ok',
+            text: t('security.credentialsCloudSyncedOk', 'Password & passkeys cloud backup verified.'),
+          });
+        }
+        await onRefreshSecurityState().catch(() => {});
+        setReloadNonce((n) => n + 1);
+      } else {
+        const retryMsg = t('security.twoStepCloudSyncRetry', 'Could not complete cloud backup yet. Please try again.');
+        if (target === 'two_step') setTwoStepMsg({ type: 'err', text: retryMsg });
+        else if (view === 'account_password') setPassMsg({ type: 'err', text: retryMsg });
+        else setPasskeyMsg({ type: 'err', text: retryMsg });
+      }
+    } catch (err: any) {
+      const code = err?.code || '';
+      const errText =
+        code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
+          ? t('security.googleCancelled', 'Google confirmation was cancelled.')
+          : code === 'auth/popup-blocked'
+            ? t('security.googlePopupBlocked', 'Pop-up was blocked. Please allow pop-ups and try again.')
+            : err?.message || t('security.googleStepUpFailed', 'Could not confirm with Google.');
+      if (target === 'two_step') setTwoStepMsg({ type: 'err', text: errText });
+      else if (view === 'account_password') setPassMsg({ type: 'err', text: errText });
+      else setPasskeyMsg({ type: 'err', text: errText });
+    } finally {
+      await firebaseSignOut(stepUpAuth).catch(() => {});
+      setCloudSyncBusy(false);
     }
   };
 
@@ -919,6 +1163,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             let disableSynced = Boolean(disableRes.firestoreSynced);
             if (!disableSynced && disableRes.firestorePayload) {
               disableSynced = await syncTwoStepPayloadToClientFirestore(disableRes.firestorePayload);
+              if (disableSynced) {
+                void syncTwoStepCloudApi({ clientSynced: true }).catch(() => {});
+              }
             }
             const cache = getUserSubViewCache(currentUser.id);
             const optimistic = {
@@ -985,6 +1232,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
             let synced = Boolean(res.firestoreSynced);
             if (!synced && res.firestorePayload) {
               synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
+              if (synced) {
+                void syncTwoStepCloudApi({ clientSynced: true }).catch(() => {});
+              }
             }
             await applyTwoStepEnabledResult(res, synced);
           } catch (err: any) {
@@ -1042,6 +1292,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
       let synced = Boolean(res.firestoreSynced);
       if (!synced && res.firestorePayload) {
         synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
+        if (synced) {
+          void syncTwoStepCloudApi({ clientSynced: true }).catch(() => {});
+        }
       }
       await applyTwoStepEnabledResult(res, synced);
     } catch (err: any) {
@@ -1064,6 +1317,9 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           let synced = Boolean(res.firestoreSynced);
           if (!synced && res.firestorePayload) {
             synced = await syncTwoStepPayloadToClientFirestore(res.firestorePayload);
+            if (synced) {
+              void syncTwoStepCloudApi({ clientSynced: true }).catch(() => {});
+            }
           }
           if (synced) {
             setTwoStepCloudWarning(null);
@@ -1335,6 +1591,28 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           </div>
         )}
 
+        {credentialsCloudWarning && hasPassword && (
+          <div className="p-3.5 rounded-2xl border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{credentialsCloudWarning}</span>
+            </div>
+            <button
+              type="button"
+              disabled={cloudSyncBusy}
+              onClick={() => void handleSyncCloudBackupWithGoogle('credentials')}
+              className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              {cloudSyncBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              )}
+              <span>{t('security.confirmWithGoogleBtn', 'Confirm with Google')}</span>
+            </button>
+          </div>
+        )}
+
         <form
           onSubmit={handlePasswordSubmit}
           className="p-5 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4"
@@ -1447,6 +1725,28 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
                 {t('action.retry', 'Retry')}
               </button>
             )}
+          </div>
+        )}
+
+        {credentialsCloudWarning && passkeys.length > 0 && (
+          <div className="p-3.5 rounded-2xl border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{credentialsCloudWarning}</span>
+            </div>
+            <button
+              type="button"
+              disabled={cloudSyncBusy}
+              onClick={() => void handleSyncCloudBackupWithGoogle('credentials')}
+              className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              {cloudSyncBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              )}
+              <span>{t('security.confirmWithGoogleBtn', 'Confirm with Google')}</span>
+            </button>
           </div>
         )}
 
@@ -1925,9 +2225,24 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
         )}
 
         {twoStepCloudWarning && twoStepStatus?.enabled && (
-          <div className="p-3.5 rounded-2xl border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-medium flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{twoStepCloudWarning}</span>
+          <div className="p-3.5 rounded-2xl border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{twoStepCloudWarning}</span>
+            </div>
+            <button
+              type="button"
+              disabled={cloudSyncBusy}
+              onClick={() => void handleSyncCloudBackupWithGoogle()}
+              className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              {cloudSyncBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              )}
+              <span>{t('security.confirmWithGoogleBtn', 'Confirm with Google')}</span>
+            </button>
           </div>
         )}
 

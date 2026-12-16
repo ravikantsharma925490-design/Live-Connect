@@ -704,6 +704,10 @@ ensureColumn('families', 'is_suspended', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('families', 'suspended_reason', 'TEXT');
 ensureColumn('families', 'suspended_at', 'TEXT');
 ensureColumn('backup_codes', 'code_enc', 'TEXT');
+ensureColumn('user_security', 'cloud_synced_at', 'TEXT');
+ensureColumn('user_security', 'password_updated_at', 'TEXT');
+ensureColumn('user_security', 'passkeys_updated_at', 'TEXT');
+ensureColumn('user_security', 'credentials_cloud_synced_at', 'TEXT');
 ensureColumn('families', 'suspended_by', 'TEXT');
 
 ensureColumn('family_members', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
@@ -1210,6 +1214,7 @@ interface SignedSessionPayload {
   dnm?: string;
   pl?: string;
   ts?: string;
+  cr?: string;
 }
 
 let cachedSessionSecret: string | null = null;
@@ -1360,6 +1365,7 @@ interface SessionTwoStepSnapshot {
   m?: string | null;
   t?: string | null;
   u: string;
+  c?: string | null;
   b?: Array<[string, string | null]>;
 }
 
@@ -1367,9 +1373,15 @@ export function buildSessionTwoStepSnapshotBlob(userId: string): string | null {
   if (!userId) return null;
   try {
     const secRow = db
-      .prepare('SELECT two_step_enabled, two_step_method, totp_secret_enc, updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+      .prepare('SELECT two_step_enabled, two_step_method, totp_secret_enc, updated_at, cloud_synced_at FROM user_security WHERE user_id = ? LIMIT 1')
       .get(userId) as
-      | { two_step_enabled?: number; two_step_method?: string | null; totp_secret_enc?: string | null; updated_at?: string }
+      | {
+          two_step_enabled?: number;
+          two_step_method?: string | null;
+          totp_secret_enc?: string | null;
+          updated_at?: string;
+          cloud_synced_at?: string | null;
+        }
       | undefined;
     if (!secRow) return null;
 
@@ -1379,6 +1391,7 @@ export function buildSessionTwoStepSnapshotBlob(userId: string): string | null {
       return encryptSessionPriv({
         e: 0,
         u: secRow.updated_at || nowIso,
+        ...(secRow.cloud_synced_at ? { c: secRow.cloud_synced_at } : {}),
       });
     }
 
@@ -1412,6 +1425,7 @@ export function buildSessionTwoStepSnapshotBlob(userId: string): string | null {
       m: method,
       ...(totpSecretEnc ? { t: totpSecretEnc } : {}),
       u: secRow.updated_at || nowIso,
+      ...(secRow.cloud_synced_at ? { c: secRow.cloud_synced_at } : {}),
       ...(compactBackups.length > 0 ? { b: compactBackups } : {}),
     };
     return encryptSessionPriv(snap);
@@ -1426,8 +1440,10 @@ export function restoreUserSecurityFromSnapshotBlob(userId: string, blob?: strin
   if (!snap || (snap.e !== 0 && snap.e !== 1)) return false;
 
   const existing = db
-    .prepare('SELECT user_id, two_step_enabled, updated_at FROM user_security WHERE user_id = ? LIMIT 1')
-    .get(userId) as { user_id?: string; two_step_enabled?: number; updated_at?: string | null } | undefined;
+    .prepare('SELECT user_id, two_step_enabled, updated_at, cloud_synced_at FROM user_security WHERE user_id = ? LIMIT 1')
+    .get(userId) as
+    | { user_id?: string; two_step_enabled?: number; updated_at?: string | null; cloud_synced_at?: string | null }
+    | undefined;
 
   const snapMs = snap.u ? Date.parse(snap.u) : 0;
   const existingMs = existing?.updated_at ? Date.parse(String(existing.updated_at)) : 0;
@@ -1468,8 +1484,14 @@ export function restoreUserSecurityFromSnapshotBlob(userId: string, blob?: strin
       ? snap.t.trim().slice(0, 512)
       : null;
   const effectiveUpdatedAt = snap.u || new Date().toISOString();
+  const snapCloudSyncedAt = typeof snap.c === 'string' && snap.c.trim() ? snap.c.trim() : null;
 
   if (!isNewerThanExisting) {
+    if (snapCloudSyncedAt && existing?.user_id && !existing.cloud_synced_at && (!Number.isFinite(existingMs) || Math.abs(existingMs - snapMs) <= 1000)) {
+      try {
+        db.prepare('UPDATE user_security SET cloud_synced_at = ? WHERE user_id = ?').run(snapCloudSyncedAt, userId);
+      } catch {}
+    }
     // Still backfill missing unused backup codes if SQLite has enabled 2-step with 0 unused codes at identical timestamp
     if (
       enabled &&
@@ -1498,14 +1520,15 @@ export function restoreUserSecurityFromSnapshotBlob(userId: string, blob?: strin
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
-      `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at, cloud_synced_at)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          two_step_enabled = excluded.two_step_enabled,
          two_step_method = excluded.two_step_method,
          totp_secret_enc = excluded.totp_secret_enc,
-         updated_at = excluded.updated_at`
-    ).run(userId, enabled ? 1 : 0, method, totpSecretEnc, effectiveUpdatedAt);
+         updated_at = excluded.updated_at,
+         cloud_synced_at = excluded.cloud_synced_at`
+    ).run(userId, enabled ? 1 : 0, method, totpSecretEnc, effectiveUpdatedAt, snapCloudSyncedAt);
 
     if (!enabled) {
       db.prepare('DELETE FROM backup_codes WHERE user_id = ?').run(userId);
@@ -1531,6 +1554,217 @@ export function restoreUserSecurityFromSnapshotBlob(userId: string, blob?: strin
     return false;
   }
   return true;
+}
+
+interface SessionPasskeyCompact {
+  i: string;
+  c: string;
+  p: string;
+  n: number;
+  t?: string | null;
+  m: string;
+  ca: string;
+  la?: string | null;
+}
+
+interface SessionCredentialsSnapshot {
+  pw?: string | null;
+  pu?: string | null;
+  pk?: SessionPasskeyCompact[];
+  pku?: string | null;
+  cs?: string | null;
+}
+
+export function buildSessionCredentialsSnapshotBlob(userId: string): string | null {
+  if (!userId) return null;
+  try {
+    const userRow = db
+      .prepare('SELECT password_hash, updated_at FROM users WHERE id = ? LIMIT 1')
+      .get(userId) as { password_hash?: string | null; updated_at?: string | null } | undefined;
+    const secRow = db
+      .prepare(
+        'SELECT password_updated_at, passkeys_updated_at, credentials_cloud_synced_at FROM user_security WHERE user_id = ? LIMIT 1'
+      )
+      .get(userId) as
+      | {
+          password_updated_at?: string | null;
+          passkeys_updated_at?: string | null;
+          credentials_cloud_synced_at?: string | null;
+        }
+      | undefined;
+
+    const pkRows = db
+      .prepare(
+        'SELECT id, credential_id, public_key, counter, transports, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC LIMIT 8'
+      )
+      .all(userId) as Array<{
+      id: string;
+      credential_id: string;
+      public_key: string;
+      counter: number;
+      transports?: string | null;
+      name: string;
+      created_at: string;
+      last_used_at?: string | null;
+    }>;
+
+    const passwordHash =
+      typeof userRow?.password_hash === 'string' && userRow.password_hash.trim()
+        ? userRow.password_hash.trim()
+        : null;
+    const passkeysUpdatedAt = secRow?.passkeys_updated_at || (pkRows.length > 0 ? pkRows[0].created_at : null);
+    const passwordUpdatedAt = secRow?.password_updated_at || (passwordHash ? userRow?.updated_at || null : null);
+
+    if (!passwordHash && pkRows.length === 0 && !passkeysUpdatedAt && !passwordUpdatedAt) {
+      return null;
+    }
+
+    const compactPk: SessionPasskeyCompact[] = pkRows.map((r) => ({
+      i: String(r.id),
+      c: String(r.credential_id),
+      p: String(r.public_key),
+      n: Number(r.counter || 0),
+      ...(r.transports ? { t: String(r.transports).slice(0, 256) } : {}),
+      m: String(r.name || 'Passkey').slice(0, 64),
+      ca: String(r.created_at || new Date().toISOString()),
+      ...(r.last_used_at ? { la: String(r.last_used_at) } : {}),
+    }));
+
+    const snap: SessionCredentialsSnapshot = {
+      ...(passwordHash ? { pw: passwordHash } : {}),
+      ...(passwordUpdatedAt ? { pu: passwordUpdatedAt } : {}),
+      ...(compactPk.length > 0 || passkeysUpdatedAt ? { pk: compactPk } : {}),
+      ...(passkeysUpdatedAt ? { pku: passkeysUpdatedAt } : {}),
+      ...(secRow?.credentials_cloud_synced_at ? { cs: secRow.credentials_cloud_synced_at } : {}),
+    };
+    return encryptSessionPriv(snap);
+  } catch {
+    return null;
+  }
+}
+
+export function restoreUserCredentialsFromSnapshotBlob(userId: string, blob?: string | null): boolean {
+  if (!userId || !blob || typeof blob !== 'string') return false;
+  const snap = decryptSessionPriv<SessionCredentialsSnapshot>(blob);
+  if (!snap || typeof snap !== 'object') return false;
+
+  let changed = false;
+  const nowIso = new Date().toISOString();
+
+  const existingUser = db
+    .prepare('SELECT id, password_hash FROM users WHERE id = ? LIMIT 1')
+    .get(userId) as { id?: string; password_hash?: string | null } | undefined;
+  if (!existingUser?.id) return false;
+
+  const existingSec = db
+    .prepare(
+      'SELECT user_id, password_updated_at, passkeys_updated_at, credentials_cloud_synced_at FROM user_security WHERE user_id = ? LIMIT 1'
+    )
+    .get(userId) as
+    | {
+        user_id?: string;
+        password_updated_at?: string | null;
+        passkeys_updated_at?: string | null;
+        credentials_cloud_synced_at?: string | null;
+      }
+    | undefined;
+
+  const snapPuMs = snap.pu ? Date.parse(String(snap.pu)) : 0;
+  const localPuMs = existingSec?.password_updated_at ? Date.parse(String(existingSec.password_updated_at)) : 0;
+  const snapPassword = typeof snap.pw === 'string' && snap.pw.trim().length >= 20 ? snap.pw.trim() : null;
+
+  if (snapPassword) {
+    const shouldRestorePw =
+      !existingUser.password_hash ||
+      (Number.isFinite(snapPuMs) &&
+        snapPuMs > 0 &&
+        (!Number.isFinite(localPuMs) || localPuMs <= 0 || snapPuMs > localPuMs + 500));
+    if (shouldRestorePw) {
+      const effectivePwAt = snap.pu || nowIso;
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(snapPassword, userId);
+      db.prepare(
+        `INSERT INTO user_security (user_id, two_step_enabled, updated_at, password_updated_at)
+         VALUES (?, 0, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           password_updated_at = excluded.password_updated_at`
+      ).run(userId, nowIso, effectivePwAt);
+      changed = true;
+    }
+  }
+
+  const snapPkuMs = snap.pku ? Date.parse(String(snap.pku)) : 0;
+  const localPkuMs = existingSec?.passkeys_updated_at ? Date.parse(String(existingSec.passkeys_updated_at)) : 0;
+  const snapPasskeys = Array.isArray(snap.pk)
+    ? snap.pk.filter((item) => item && typeof item.c === 'string' && typeof item.p === 'string' && item.c && item.p)
+    : [];
+
+  const localPkRows = db
+    .prepare('SELECT id, credential_id, counter, last_used_at FROM passkeys WHERE user_id = ?')
+    .all(userId) as Array<{ id: string; credential_id: string; counter: number; last_used_at?: string | null }>;
+
+  let shouldApplyPasskeys = false;
+  if (snapPasskeys.length > 0 && localPkRows.length === 0 && !existingSec?.passkeys_updated_at) {
+    shouldApplyPasskeys = true;
+  } else if (
+    Array.isArray(snap.pk) &&
+    Number.isFinite(snapPkuMs) &&
+    snapPkuMs > 0 &&
+    (!Number.isFinite(localPkuMs) || localPkuMs <= 0 || snapPkuMs > localPkuMs + 1000)
+  ) {
+    shouldApplyPasskeys = snapPasskeys.length > 0 || snapPkuMs > localPkuMs + 1500;
+  }
+
+  if (shouldApplyPasskeys) {
+    const existingByCred = new Map(localPkRows.map((r) => [r.credential_id, r]));
+    const effectivePkuAt = snap.pku || nowIso;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM passkeys WHERE user_id = ?').run(userId);
+      const insertPk = db.prepare(
+        `INSERT OR REPLACE INTO passkeys (id, user_id, credential_id, public_key, counter, transports, name, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const pk of snapPasskeys.slice(0, 20)) {
+        const prev = existingByCred.get(pk.c);
+        const counter = Math.max(Number(pk.n || 0), Number(prev?.counter || 0));
+        const lastUsedAt = pk.la || prev?.last_used_at || null;
+        insertPk.run(
+          pk.i || `pk_${generateId().replace(/-/g, '').slice(0, 20)}`,
+          userId,
+          pk.c,
+          pk.p,
+          counter,
+          pk.t || null,
+          String(pk.m || 'Passkey').slice(0, 64),
+          pk.ca || effectivePkuAt,
+          lastUsedAt
+        );
+      }
+      db.prepare(
+        `INSERT INTO user_security (user_id, two_step_enabled, updated_at, passkeys_updated_at)
+         VALUES (?, 0, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           passkeys_updated_at = excluded.passkeys_updated_at`
+      ).run(userId, nowIso, effectivePkuAt);
+      db.exec('COMMIT');
+      changed = true;
+    } catch {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+    }
+  }
+
+  if (snap.cs && existingSec?.user_id && !existingSec.credentials_cloud_synced_at) {
+    try {
+      db.prepare('UPDATE user_security SET credentials_cloud_synced_at = ? WHERE user_id = ?').run(
+        String(snap.cs),
+        userId
+      );
+    } catch {}
+  }
+
+  return changed;
 }
 
 export function verifySignedSessionToken(token: string): SignedSessionPayload | null {
@@ -1693,6 +1927,8 @@ export function createSessionForUser(
   if (meta?.platform) payload.pl = String(meta.platform).slice(0, 32);
   const tsBlob = buildSessionTwoStepSnapshotBlob(userId);
   if (tsBlob) payload.ts = tsBlob;
+  const crBlob = buildSessionCredentialsSnapshotBlob(userId);
+  if (crBlob) payload.cr = crBlob;
 
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -1831,6 +2067,12 @@ export function refreshSessionTokenForUserProfile(
     updatedPayload.ts = freshTsBlob;
   } else if (parsed.ts) {
     updatedPayload.ts = parsed.ts;
+  }
+  const freshCrBlob = buildSessionCredentialsSnapshotBlob(userId);
+  if (freshCrBlob) {
+    updatedPayload.cr = freshCrBlob;
+  } else if (parsed.cr) {
+    updatedPayload.cr = parsed.cr;
   }
 
   const payloadB64 = Buffer.from(JSON.stringify(updatedPayload), 'utf8').toString('base64url');
@@ -2043,6 +2285,9 @@ export function hydrateWipedUserAndProfileFromSignedPayload(
 
   if (userRow && parsed.ts) {
     restoreUserSecurityFromSnapshotBlob(userRow.id, parsed.ts);
+  }
+  if (userRow && parsed.cr) {
+    restoreUserCredentialsFromSnapshotBlob(userRow.id, parsed.cr);
   }
 
   return userRow;

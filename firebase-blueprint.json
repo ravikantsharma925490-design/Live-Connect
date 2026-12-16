@@ -789,6 +789,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "enabled", "updatedAt"]
+    },
+    "UserCredentialsConfig": {
+      "title": "UserCredentialsConfig",
+      "description": "Owner-only encrypted backup of local password hash and WebAuthn passkeys under docId='credentials'.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passwordHashEnc": { "type": "string", "maxLength": 1024 },
+        "passwordUpdatedAt": { "type": "string", "maxLength": 64 },
+        "passkeysEnc": { "type": "string", "maxLength": 16384 },
+        "passkeysCount": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "updatedAt"]
     }
   },
   "firestore": {
@@ -810,7 +824,7 @@
     },
     "/users/{userId}/security/{docId}": {
       "schema": { "$ref": "#/entities/UserSecurityConfig" },
-      "description": "Owner-only 2-step verification config (docId='two_step') storing encrypted TOTP secret and HMAC backup code hashes."
+      "description": "Owner-only security config subcollection: docId='two_step' (UserSecurityConfig) and docId='credentials' (UserCredentialsConfig for encrypted password hash and passkeys)."
     },
     "/follows/{followId}": {
       "schema": { "$ref": "#/entities/FollowRelation" },

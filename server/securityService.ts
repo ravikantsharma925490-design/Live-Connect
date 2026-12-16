@@ -4,7 +4,14 @@ import { createRequire } from 'module';
 import type express from 'express';
 import nodemailer from 'nodemailer';
 import dns from 'dns';
-import { db, generateId, getAppSetting, setAppSetting, getDeterministicProjectSecret } from './db';
+import {
+  db,
+  generateId,
+  getAppSetting,
+  setAppSetting,
+  getDeterministicProjectSecret,
+  SUPER_ADMIN_EMAIL,
+} from './db';
 import { getClientIpFromRequest, lookupIpGeo } from './friendsHelpers';
 import { fsRestGetDocWithStatus, fsRestSetOrPatchDoc } from './firestoreRest';
 
@@ -1064,14 +1071,15 @@ export function restoreUserTwoStepFromFsRecord(
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
-      `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at, cloud_synced_at)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          two_step_enabled = excluded.two_step_enabled,
          two_step_method = excluded.two_step_method,
          totp_secret_enc = excluded.totp_secret_enc,
-         updated_at = excluded.updated_at`
-    ).run(userId, enabled ? 1 : 0, method, totpSecretEnc, effectiveIso);
+         updated_at = excluded.updated_at,
+         cloud_synced_at = excluded.cloud_synced_at`
+    ).run(userId, enabled ? 1 : 0, method, totpSecretEnc, effectiveIso, effectiveIso);
 
     if (!enabled) {
       db.prepare('DELETE FROM backup_codes WHERE user_id = ?').run(userId);
@@ -1107,6 +1115,37 @@ export function hasRecentTwoStepCloudVerification(userId: string): boolean {
   return ts > 0 && Date.now() - ts < 30 * 60 * 1000;
 }
 
+export function markTwoStepCloudSynced(userId: string, syncedAtIso?: string): void {
+  const now = Date.now();
+  twoStepRestoreCheckedAt.set(userId, now);
+  twoStepCloudVerifiedAt.set(userId, now);
+  try {
+    const row = db
+      .prepare('SELECT updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userId) as { updated_at?: string | null } | undefined;
+    const effectiveSyncIso = syncedAtIso || row?.updated_at || new Date(now).toISOString();
+    db.prepare('UPDATE user_security SET cloud_synced_at = ? WHERE user_id = ?').run(effectiveSyncIso, userId);
+  } catch {}
+}
+
+export function isTwoStepCloudSyncedForCurrentVersion(userId: string): boolean {
+  if (hasRecentTwoStepCloudVerification(userId)) return true;
+  try {
+    const row = db
+      .prepare('SELECT two_step_enabled, updated_at, cloud_synced_at FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userId) as { two_step_enabled?: number; updated_at?: string | null; cloud_synced_at?: string | null } | undefined;
+    if (!row?.two_step_enabled) return true;
+    if (!row.cloud_synced_at) return false;
+    const syncedMs = Date.parse(String(row.cloud_synced_at));
+    const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) : 0;
+    if (!Number.isFinite(syncedMs) || syncedMs <= 0) return false;
+    if (!Number.isFinite(updatedMs) || updatedMs <= 0) return true;
+    return syncedMs >= updatedMs - 2000;
+  } catch {
+    return false;
+  }
+}
+
 export async function syncTwoStepToFirestoreIfPossible(
   req: express.Request,
   userId: string,
@@ -1134,17 +1173,13 @@ export async function syncTwoStepToFirestoreIfPossible(
 
     const ok = await attemptWrite();
     if (ok) {
-      const now = Date.now();
-      twoStepRestoreCheckedAt.set(userId, now);
-      twoStepCloudVerifiedAt.set(userId, now);
+      markTwoStepCloudSynced(userId);
       return true;
     }
     // Brief retry once on transient failure
     const retryOk = await attemptWrite();
     if (retryOk) {
-      const now = Date.now();
-      twoStepRestoreCheckedAt.set(userId, now);
-      twoStepCloudVerifiedAt.set(userId, now);
+      markTwoStepCloudSynced(userId);
       return true;
     }
     twoStepCloudVerifiedAt.delete(userId);
@@ -1222,8 +1257,752 @@ export async function restoreTwoStepFromFirestoreIfMissing(
       }
     }
 
-    twoStepCloudVerifiedAt.set(userId, Date.now());
+    markTwoStepCloudSynced(userId, typeof fsDoc.updatedAt === 'string' ? fsDoc.updatedAt : undefined);
     return restored;
+  } catch {
+    return false;
+  }
+}
+
+// ---------- Firestore Credentials (Password & Passkeys) + Passkey Vault Helpers ----------
+
+function getDeterministicCredentialsCipherKey(): Buffer {
+  return crypto
+    .createHmac('sha256', getDeterministicProjectSecret('liveconnect-security-hmac-v1'))
+    .update('liveconnect-credentials-enc-v1')
+    .digest();
+}
+
+function getCredentialsCipherKey(readEnv?: ReadEnvFn): Buffer {
+  const rawEncKey = (
+    (readEnv ? readEnv('TWO_STEP_ENC_KEY') : '') ||
+    process.env.TWO_STEP_ENC_KEY ||
+    ''
+  ).trim();
+  if (rawEncKey.length >= 16) {
+    return crypto
+      .createHmac('sha256', rawEncKey)
+      .update('liveconnect-credentials-enc-v1')
+      .digest();
+  }
+  return crypto
+    .createHmac('sha256', getSecurityHmacSecret(readEnv))
+    .update('liveconnect-credentials-enc-v1')
+    .digest();
+}
+
+export function encryptCredentialsText(plainText: string, readEnv?: ReadEnvFn): string {
+  const key = getCredentialsCipherKey(readEnv);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+export function decryptCredentialsText(encryptedPayload: string | null | undefined, readEnv?: ReadEnvFn): string | null {
+  if (!encryptedPayload || typeof encryptedPayload !== 'string') return null;
+  const parts = encryptedPayload.split('.');
+  if (parts.length !== 3) return null;
+  const primaryKey = getCredentialsCipherKey(readEnv);
+  const fallbackKey = getDeterministicCredentialsCipherKey();
+  const keys = primaryKey.equals(fallbackKey) ? [primaryKey] : [primaryKey, fallbackKey];
+  for (const key of keys) {
+    try {
+      const iv = Buffer.from(parts[0], 'base64url');
+      const tag = Buffer.from(parts[1], 'base64url');
+      const ciphertext = Buffer.from(parts[2], 'base64url');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      return plain.toString('utf8');
+    } catch {}
+  }
+  return null;
+}
+
+export function touchUserPasswordUpdatedAt(userId: string, nowIso?: string): string {
+  const ts = nowIso || new Date().toISOString();
+  db.prepare(
+    `INSERT INTO user_security (user_id, two_step_enabled, updated_at, password_updated_at, credentials_cloud_synced_at)
+     VALUES (?, 0, ?, ?, NULL)
+     ON CONFLICT(user_id) DO UPDATE SET
+       password_updated_at = excluded.password_updated_at,
+       credentials_cloud_synced_at = NULL`
+  ).run(userId, ts, ts);
+  credentialsCloudVerifiedAt.delete(userId);
+  return ts;
+}
+
+export function touchUserPasskeysUpdatedAt(userId: string, nowIso?: string): string {
+  const ts = nowIso || new Date().toISOString();
+  db.prepare(
+    `INSERT INTO user_security (user_id, two_step_enabled, updated_at, passkeys_updated_at, credentials_cloud_synced_at)
+     VALUES (?, 0, ?, ?, NULL)
+     ON CONFLICT(user_id) DO UPDATE SET
+       passkeys_updated_at = excluded.passkeys_updated_at,
+       credentials_cloud_synced_at = NULL`
+  ).run(userId, ts, ts);
+  credentialsCloudVerifiedAt.delete(userId);
+  return ts;
+}
+
+export interface PasskeyBackupRecord {
+  id: string;
+  credentialId: string;
+  publicKey: string;
+  counter: number;
+  transports: string | null;
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface UserCredentialsFirestorePayload {
+  userId: string;
+  passwordHashEnc: string | null;
+  passwordUpdatedAt: string | null;
+  passkeysEnc: string | null;
+  passkeysCount: number;
+}
+
+export function buildCredentialsFirestorePayload(
+  userId: string,
+  fbUid: string,
+  readEnv?: ReadEnvFn
+): UserCredentialsFirestorePayload {
+  const userRow = db
+    .prepare('SELECT password_hash, updated_at FROM users WHERE id = ? LIMIT 1')
+    .get(userId) as { password_hash?: string | null; updated_at?: string | null } | undefined;
+
+  const secRow = db
+    .prepare('SELECT password_updated_at, passkeys_updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+    .get(userId) as { password_updated_at?: string | null; passkeys_updated_at?: string | null } | undefined;
+
+  const pkRows = db
+    .prepare(
+      'SELECT id, credential_id, public_key, counter, transports, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC LIMIT 20'
+    )
+    .all(userId) as Array<{
+    id: string;
+    credential_id: string;
+    public_key: string;
+    counter: number;
+    transports?: string | null;
+    name: string;
+    created_at: string;
+    last_used_at?: string | null;
+  }>;
+
+  const passwordHash =
+    typeof userRow?.password_hash === 'string' && userRow.password_hash.trim().length >= 20
+      ? userRow.password_hash.trim()
+      : null;
+
+  let passwordHashEnc: string | null = null;
+  if (passwordHash) {
+    const encPw = encryptCredentialsText(passwordHash, readEnv);
+    if (encPw.length <= 1024) {
+      passwordHashEnc = encPw;
+    }
+  }
+  const passwordUpdatedAt = passwordHashEnc
+    ? String(secRow?.password_updated_at || userRow?.updated_at || new Date().toISOString()).slice(0, 64)
+    : secRow?.password_updated_at
+      ? String(secRow.password_updated_at).slice(0, 64)
+      : null;
+
+  const passkeyItems: PasskeyBackupRecord[] = pkRows.map((r) => ({
+    id: String(r.id),
+    credentialId: String(r.credential_id),
+    publicKey: String(r.public_key),
+    counter: Number(r.counter || 0),
+    transports: r.transports ? String(r.transports).slice(0, 256) : null,
+    name: String(r.name || 'Passkey').slice(0, 64),
+    createdAt: String(r.created_at || new Date().toISOString()),
+    lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
+  }));
+
+  const passkeysUpdatedAt = secRow?.passkeys_updated_at || (passkeyItems.length > 0 ? passkeyItems[0].createdAt : null);
+  let passkeysEnc: string | null = null;
+  if (passkeyItems.length > 0 || passkeysUpdatedAt) {
+    let itemsToEncode = [...passkeyItems];
+    while (itemsToEncode.length >= 0) {
+      const candidate = encryptCredentialsText(
+        JSON.stringify({
+          updatedAt: passkeysUpdatedAt || new Date().toISOString(),
+          items: itemsToEncode,
+        }),
+        readEnv
+      );
+      if (candidate.length <= 16384) {
+        passkeysEnc = candidate;
+        break;
+      }
+      if (itemsToEncode.length === 0) break;
+      itemsToEncode.pop();
+    }
+  }
+
+  return {
+    userId: fbUid,
+    passwordHashEnc,
+    passwordUpdatedAt,
+    passkeysEnc,
+    passkeysCount: Math.min(20, passkeyItems.length),
+  };
+}
+
+export function restoreUserCredentialsFromFsRecord(
+  userId: string,
+  fsDoc: Record<string, any> | null | undefined,
+  readEnv?: ReadEnvFn
+): boolean {
+  if (!fsDoc || typeof fsDoc !== 'object') return false;
+
+  const existingUser = db
+    .prepare('SELECT id, password_hash FROM users WHERE id = ? LIMIT 1')
+    .get(userId) as { id?: string; password_hash?: string | null } | undefined;
+  if (!existingUser?.id) return false;
+
+  const existingSec = db
+    .prepare('SELECT user_id, password_updated_at, passkeys_updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+    .get(userId) as
+    | { user_id?: string; password_updated_at?: string | null; passkeys_updated_at?: string | null }
+    | undefined;
+
+  const nowIso = new Date().toISOString();
+  let changed = false;
+
+  if (typeof fsDoc.passwordHashEnc === 'string' && fsDoc.passwordHashEnc.trim()) {
+    const plainHash = decryptCredentialsText(fsDoc.passwordHashEnc.trim(), readEnv);
+    if (plainHash && plainHash.trim().length >= 20) {
+      const fsPwIso =
+        typeof fsDoc.passwordUpdatedAt === 'string' && fsDoc.passwordUpdatedAt.trim()
+          ? fsDoc.passwordUpdatedAt.trim()
+          : typeof fsDoc.updatedAt === 'string' && fsDoc.updatedAt.trim()
+            ? fsDoc.updatedAt.trim()
+            : nowIso;
+      const fsPwMs = Date.parse(fsPwIso);
+      const localPwMs = existingSec?.password_updated_at ? Date.parse(String(existingSec.password_updated_at)) : 0;
+
+      const shouldRestorePw =
+        !existingUser.password_hash ||
+        (Number.isFinite(fsPwMs) &&
+          fsPwMs > 0 &&
+          (!Number.isFinite(localPwMs) || localPwMs <= 0 || fsPwMs > localPwMs + 500));
+
+      if (shouldRestorePw) {
+        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(plainHash.trim(), userId);
+        db.prepare(
+          `INSERT INTO user_security (user_id, two_step_enabled, updated_at, password_updated_at)
+           VALUES (?, 0, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             password_updated_at = excluded.password_updated_at`
+        ).run(userId, nowIso, fsPwIso);
+        changed = true;
+      }
+    }
+  }
+
+  if (typeof fsDoc.passkeysEnc === 'string' && fsDoc.passkeysEnc.trim()) {
+    const plainJson = decryptCredentialsText(fsDoc.passkeysEnc.trim(), readEnv);
+    if (plainJson) {
+      try {
+        const parsed = JSON.parse(plainJson) as { updatedAt?: string; items?: PasskeyBackupRecord[] } | PasskeyBackupRecord[];
+        const envelopeUpdatedAt = Array.isArray(parsed)
+          ? typeof fsDoc.updatedAt === 'string'
+            ? fsDoc.updatedAt
+            : nowIso
+          : typeof parsed?.updatedAt === 'string' && parsed.updatedAt.trim()
+            ? parsed.updatedAt.trim()
+            : typeof fsDoc.updatedAt === 'string'
+              ? fsDoc.updatedAt
+              : nowIso;
+        const rawItems = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+        const items = rawItems.filter(
+          (item): item is PasskeyBackupRecord =>
+            Boolean(item && typeof item.credentialId === 'string' && typeof item.publicKey === 'string' && item.credentialId && item.publicKey)
+        );
+
+        const localPkRows = db
+          .prepare('SELECT id, credential_id, counter, last_used_at FROM passkeys WHERE user_id = ?')
+          .all(userId) as Array<{ id: string; credential_id: string; counter: number; last_used_at?: string | null }>;
+
+        const fsPkMs = Date.parse(envelopeUpdatedAt);
+        const localPkMs = existingSec?.passkeys_updated_at ? Date.parse(String(existingSec.passkeys_updated_at)) : 0;
+
+        let shouldApply = false;
+        if (items.length > 0 && localPkRows.length === 0 && !existingSec?.passkeys_updated_at) {
+          shouldApply = true;
+        } else if (
+          Number.isFinite(fsPkMs) &&
+          fsPkMs > 0 &&
+          (!Number.isFinite(localPkMs) || localPkMs <= 0 || fsPkMs > localPkMs + 1000)
+        ) {
+          shouldApply = items.length > 0 || fsPkMs > localPkMs + 1500;
+        }
+
+        if (shouldApply) {
+          const existingByCred = new Map(localPkRows.map((r) => [r.credential_id, r]));
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.prepare('DELETE FROM passkeys WHERE user_id = ?').run(userId);
+            const insertPk = db.prepare(
+              `INSERT OR REPLACE INTO passkeys (id, user_id, credential_id, public_key, counter, transports, name, created_at, last_used_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const pk of items.slice(0, 20)) {
+              const prev = existingByCred.get(pk.credentialId);
+              const counter = Math.max(Number(pk.counter || 0), Number(prev?.counter || 0));
+              const lastUsedAt = pk.lastUsedAt || prev?.last_used_at || null;
+              insertPk.run(
+                pk.id || `pk_${generateId().replace(/-/g, '').slice(0, 20)}`,
+                userId,
+                pk.credentialId,
+                pk.publicKey,
+                counter,
+                pk.transports || null,
+                String(pk.name || 'Passkey').slice(0, 64),
+                pk.createdAt || envelopeUpdatedAt,
+                lastUsedAt
+              );
+            }
+            db.prepare(
+              `INSERT INTO user_security (user_id, two_step_enabled, updated_at, passkeys_updated_at)
+               VALUES (?, 0, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET
+                 passkeys_updated_at = excluded.passkeys_updated_at`
+            ).run(userId, nowIso, envelopeUpdatedAt);
+            db.exec('COMMIT');
+            changed = true;
+          } catch {
+            try {
+              db.exec('ROLLBACK');
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+  }
+
+  credentialsRestoreCheckedAt.delete(userId);
+  return changed;
+}
+
+const credentialsRestoreCheckedAt = new Map<string, number>();
+const credentialsCloudVerifiedAt = new Map<string, number>();
+
+export function hasRecentCredentialsCloudVerification(userId: string): boolean {
+  const ts = credentialsCloudVerifiedAt.get(userId) || 0;
+  return ts > 0 && Date.now() - ts < 30 * 60 * 1000;
+}
+
+export function markCredentialsCloudSynced(userId: string, syncedAtIso?: string): void {
+  const now = Date.now();
+  credentialsRestoreCheckedAt.set(userId, now);
+  credentialsCloudVerifiedAt.set(userId, now);
+  try {
+    const row = db
+      .prepare('SELECT updated_at, password_updated_at, passkeys_updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+      .get(userId) as
+      | { updated_at?: string | null; password_updated_at?: string | null; passkeys_updated_at?: string | null }
+      | undefined;
+    const effectiveSyncIso =
+      syncedAtIso || row?.passkeys_updated_at || row?.password_updated_at || row?.updated_at || new Date(now).toISOString();
+    db.prepare(
+      `INSERT INTO user_security (user_id, two_step_enabled, updated_at, credentials_cloud_synced_at)
+       VALUES (?, 0, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         credentials_cloud_synced_at = excluded.credentials_cloud_synced_at`
+    ).run(userId, effectiveSyncIso, effectiveSyncIso);
+  } catch {}
+}
+
+export function isCredentialsCloudSyncedForCurrentVersion(userId: string): boolean {
+  if (hasRecentCredentialsCloudVerification(userId)) return true;
+  try {
+    const userRow = db
+      .prepare('SELECT password_hash FROM users WHERE id = ? LIMIT 1')
+      .get(userId) as { password_hash?: string | null } | undefined;
+    const pkCountRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
+      .get(userId) as { cnt?: number } | undefined;
+    const hasPw = Boolean(userRow?.password_hash);
+    const pkCount = Number(pkCountRow?.cnt || 0);
+    if (!hasPw && pkCount === 0) return true;
+
+    const secRow = db
+      .prepare(
+        'SELECT password_updated_at, passkeys_updated_at, credentials_cloud_synced_at FROM user_security WHERE user_id = ? LIMIT 1'
+      )
+      .get(userId) as
+      | { password_updated_at?: string | null; passkeys_updated_at?: string | null; credentials_cloud_synced_at?: string | null }
+      | undefined;
+    if (!secRow?.credentials_cloud_synced_at) return false;
+
+    const syncedMs = Date.parse(String(secRow.credentials_cloud_synced_at));
+    if (!Number.isFinite(syncedMs) || syncedMs <= 0) return false;
+    const pwMs = secRow.password_updated_at ? Date.parse(String(secRow.password_updated_at)) : 0;
+    const pkMs = secRow.passkeys_updated_at ? Date.parse(String(secRow.passkeys_updated_at)) : 0;
+    const latestCredMs = Math.max(
+      Number.isFinite(pwMs) ? pwMs : 0,
+      Number.isFinite(pkMs) ? pkMs : 0
+    );
+    if (latestCredMs <= 0) return true;
+    return syncedMs >= latestCredMs - 2000;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncCredentialsToFirestoreIfPossible(
+  req: express.Request,
+  userId: string,
+  fbTokenOverride?: string | null,
+  fbUidOverride?: string | null,
+  readEnv?: ReadEnvFn
+): Promise<boolean> {
+  const fbToken = fbTokenOverride || ((req as any).firebaseAuthToken as string | undefined);
+  const fbUid = fbUidOverride || ((req as any).firebaseUid as string | undefined);
+  if (!fbToken || !fbUid) return false;
+
+  try {
+    const docPayload = buildCredentialsFirestorePayload(userId, fbUid, readEnv);
+
+    const attemptWrite = () =>
+      Promise.race<boolean>([
+        fsRestSetOrPatchDoc(
+          fbToken,
+          `users/${fbUid}/security/credentials`,
+          docPayload,
+          { serverTimestampKeys: ['updatedAt'] }
+        ),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8000)),
+      ]);
+
+    const ok = await attemptWrite();
+    if (ok) {
+      markCredentialsCloudSynced(userId);
+      return true;
+    }
+    const retryOk = await attemptWrite();
+    if (retryOk) {
+      markCredentialsCloudSynced(userId);
+      return true;
+    }
+    credentialsCloudVerifiedAt.delete(userId);
+    return false;
+  } catch {
+    credentialsCloudVerifiedAt.delete(userId);
+    return false;
+  }
+}
+
+export async function restoreCredentialsFromFirestoreIfMissing(
+  req: express.Request,
+  userId: string,
+  fbTokenOverride?: string | null,
+  fbUidOverride?: string | null,
+  readEnv?: ReadEnvFn
+): Promise<boolean> {
+  const fbToken = fbTokenOverride || ((req as any).firebaseAuthToken as string | undefined);
+  const fbUid = fbUidOverride || ((req as any).firebaseUid as string | undefined);
+  if (!fbToken || !fbUid) return false;
+
+  const localUser = db
+    .prepare('SELECT password_hash FROM users WHERE id = ? LIMIT 1')
+    .get(userId) as { password_hash?: string | null } | undefined;
+  const localPkCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
+    .get(userId) as { cnt?: number } | undefined;
+  const localPkCount = Number(localPkCountRow?.cnt || 0);
+  const existingSec = db
+    .prepare('SELECT password_updated_at, passkeys_updated_at FROM user_security WHERE user_id = ? LIMIT 1')
+    .get(userId) as { password_updated_at?: string | null; passkeys_updated_at?: string | null } | undefined;
+
+  if (!fbTokenOverride && (localUser?.password_hash || localPkCount > 0)) {
+    const lastCheck = credentialsRestoreCheckedAt.get(userId) || 0;
+    if (Date.now() - lastCheck < 15_000) {
+      return false;
+    }
+  }
+
+  try {
+    const fsRes = await Promise.race<{
+      ok: boolean;
+      notFound: boolean;
+      status: number;
+      data: Record<string, any> | null;
+    }>([
+      fsRestGetDocWithStatus(fbToken, `users/${fbUid}/security/credentials`),
+      new Promise<{ ok: false; notFound: false; status: 0; data: null }>((resolve) =>
+        setTimeout(() => resolve({ ok: false, notFound: false, status: 0, data: null }), 8000)
+      ),
+    ]);
+
+    if (fsRes.ok || fsRes.notFound) {
+      credentialsRestoreCheckedAt.set(userId, Date.now());
+    }
+
+    if (!fsRes.ok || !fsRes.data) {
+      if (fsRes.notFound && (localUser?.password_hash || localPkCount > 0)) {
+        await syncCredentialsToFirestoreIfPossible(req, userId, fbToken, fbUid, readEnv);
+      }
+      return false;
+    }
+
+    const fsDoc = fsRes.data;
+    const restored = restoreUserCredentialsFromFsRecord(userId, fsDoc, readEnv);
+
+    // Backfill local password/passkeys to Firestore if local has newer/missing data in cloud
+    const fsHasPw = Boolean(typeof fsDoc.passwordHashEnc === 'string' && fsDoc.passwordHashEnc.trim());
+    const fsPkCount = Number(fsDoc.passkeysCount || 0);
+    const localPwMs = existingSec?.password_updated_at ? Date.parse(String(existingSec.password_updated_at)) : 0;
+    const fsPwMs = fsDoc.passwordUpdatedAt ? Date.parse(String(fsDoc.passwordUpdatedAt)) : 0;
+    const localPkMs = existingSec?.passkeys_updated_at ? Date.parse(String(existingSec.passkeys_updated_at)) : 0;
+    const fsDocUpdatedMs = fsDoc.updatedAt ? Date.parse(String(fsDoc.updatedAt)) : 0;
+
+    const needsBackfill =
+      (!fsHasPw && Boolean(localUser?.password_hash)) ||
+      (fsPkCount === 0 && localPkCount > 0 && !fsDoc.passkeysEnc) ||
+      (Boolean(localUser?.password_hash) && Number.isFinite(localPwMs) && localPwMs > (Number.isFinite(fsPwMs) ? fsPwMs : 0) + 2000) ||
+      (Number.isFinite(localPkMs) && localPkMs > (Number.isFinite(fsDocUpdatedMs) ? fsDocUpdatedMs : 0) + 2000);
+
+    if (needsBackfill) {
+      await syncCredentialsToFirestoreIfPossible(req, userId, fbToken, fbUid, readEnv);
+      return restored;
+    }
+
+    markCredentialsCloudSynced(userId, typeof fsDoc.updatedAt === 'string' ? fsDoc.updatedAt : undefined);
+    return restored;
+  } catch {
+    return false;
+  }
+}
+
+export interface PasskeyVaultPayload {
+  v: 1;
+  uid: string;
+  em: string | null;
+  ec: number;
+  un: string | null;
+  dn: string | null;
+  av: string | null;
+  rl: string;
+  ar: string;
+  iv: number;
+  pk: {
+    id: string;
+    cid: string;
+    pub: string;
+    cnt: number;
+    tr: string | null;
+    nm: string;
+    ca: string;
+  };
+}
+
+export interface PasskeyVaultEntry {
+  credentialId: string;
+  vaultToken: string;
+}
+
+export function sealPasskeyVaultEntry(
+  userId: string,
+  pkRow: {
+    id: string;
+    credential_id: string;
+    public_key: string;
+    counter: number;
+    transports?: string | null;
+    name: string;
+    created_at: string;
+  },
+  readEnv?: ReadEnvFn
+): PasskeyVaultEntry | null {
+  try {
+    const userRow = db
+      .prepare('SELECT id, email, email_confirmed, role, admin_role, is_verified FROM users WHERE id = ? LIMIT 1')
+      .get(userId) as
+      | {
+          id?: string;
+          email?: string | null;
+          email_confirmed?: number;
+          role?: string | null;
+          admin_role?: string | null;
+          is_verified?: number;
+        }
+      | undefined;
+    if (!userRow?.id) return null;
+
+    const profRow = db
+      .prepare('SELECT username, display_name, avatar_url, is_verified FROM profiles WHERE id = ? LIMIT 1')
+      .get(userId) as
+      | { username?: string | null; display_name?: string | null; avatar_url?: string | null; is_verified?: number }
+      | undefined;
+
+    const payload: PasskeyVaultPayload = {
+      v: 1,
+      uid: userId,
+      em: userRow.email || null,
+      ec: userRow.email_confirmed ? 1 : 0,
+      un: profRow?.username || null,
+      dn: profRow?.display_name || profRow?.username || null,
+      av: profRow?.avatar_url || null,
+      rl: userRow.role || 'user',
+      ar: userRow.admin_role || 'none',
+      iv: userRow.is_verified || profRow?.is_verified ? 1 : 0,
+      pk: {
+        id: String(pkRow.id),
+        cid: String(pkRow.credential_id),
+        pub: String(pkRow.public_key),
+        cnt: Number(pkRow.counter || 0),
+        tr: pkRow.transports || null,
+        nm: String(pkRow.name || 'Passkey').slice(0, 64),
+        ca: String(pkRow.created_at || new Date().toISOString()),
+      },
+    };
+    const vaultToken = encryptCredentialsText(JSON.stringify(payload), readEnv);
+    return {
+      credentialId: String(pkRow.credential_id),
+      vaultToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function listPasskeyVaultEntriesForUser(userId: string, readEnv?: ReadEnvFn): PasskeyVaultEntry[] {
+  const pkRows = db
+    .prepare(
+      'SELECT id, credential_id, public_key, counter, transports, name, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC LIMIT 20'
+    )
+    .all(userId) as Array<{
+    id: string;
+    credential_id: string;
+    public_key: string;
+    counter: number;
+    transports?: string | null;
+    name: string;
+    created_at: string;
+  }>;
+
+  const out: PasskeyVaultEntry[] = [];
+  for (const pk of pkRows) {
+    const entry = sealPasskeyVaultEntry(userId, pk, readEnv);
+    if (entry) out.push(entry);
+  }
+  return out;
+}
+
+export function unsealPasskeyVaultEntry(
+  vaultToken: string | null | undefined,
+  readEnv?: ReadEnvFn
+): PasskeyVaultPayload | null {
+  const plain = decryptCredentialsText(vaultToken, readEnv);
+  if (!plain) return null;
+  try {
+    const parsed = JSON.parse(plain) as PasskeyVaultPayload;
+    if (
+      !parsed ||
+      parsed.v !== 1 ||
+      !parsed.uid ||
+      !parsed.pk?.cid ||
+      !parsed.pk?.pub
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function hydratePasskeyVaultUserAndRow(vault: PasskeyVaultPayload): boolean {
+  try {
+    const nowIso = new Date().toISOString();
+    let userRow = db
+      .prepare('SELECT id FROM users WHERE id = ? LIMIT 1')
+      .get(vault.uid) as { id?: string } | undefined;
+
+    if (!userRow?.id) {
+      const cleanEmail = (vault.em || `${vault.uid}@restored.liveconnect.local`).trim().toLowerCase();
+      const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(vault.ec);
+      const assignedRole = isSuperAdmin ? 'admin' : vault.rl || 'user';
+      const assignedAdminRole = isSuperAdmin ? 'super_admin' : vault.ar || 'none';
+      const metaObj = {
+        full_name: vault.dn || vault.un || cleanEmail.split('@')[0],
+        display_name: vault.dn || vault.un || cleanEmail.split('@')[0],
+        ...(vault.av ? { avatar_url: vault.av } : {}),
+      };
+      db.prepare(
+        `INSERT OR IGNORE INTO users (
+          id, email, password_hash, email_confirmed, user_metadata, role, admin_role, is_verified, last_active_at, created_at, updated_at
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        vault.uid,
+        cleanEmail,
+        vault.ec ? 1 : 0,
+        JSON.stringify(metaObj),
+        assignedRole,
+        assignedAdminRole,
+        vault.iv ? 1 : 0,
+        nowIso,
+        vault.pk.ca || nowIso,
+        nowIso
+      );
+      userRow = db.prepare('SELECT id FROM users WHERE id = ? LIMIT 1').get(vault.uid) as { id?: string } | undefined;
+    }
+
+    if (userRow?.id && vault.un) {
+      const existingProf = db
+        .prepare('SELECT id FROM profiles WHERE id = ? LIMIT 1')
+        .get(userRow.id) as { id?: string } | undefined;
+      if (!existingProf) {
+        let safeUsername = vault.un;
+        const taken = db
+          .prepare('SELECT id FROM profiles WHERE LOWER(username) = LOWER(?) LIMIT 1')
+          .get(safeUsername) as { id?: string } | undefined;
+        if (taken && taken.id !== userRow.id) {
+          safeUsername = `${vault.un}_${userRow.id.slice(0, 4)}`.slice(0, 32);
+        }
+        try {
+          db.prepare(
+            `INSERT OR IGNORE INTO profiles (
+              id, username, display_name, avatar_url, bio, email, is_verified, is_online, last_seen, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+          ).run(
+            userRow.id,
+            safeUsername,
+            vault.dn || vault.un,
+            vault.av || null,
+            'Hey there! I am using LiveConnect.',
+            vault.em || null,
+            vault.iv ? 1 : 0,
+            nowIso,
+            vault.pk.ca || nowIso,
+            nowIso
+          );
+        } catch {}
+      }
+    }
+
+    const effectiveUserId = userRow?.id || vault.uid;
+    db.prepare(
+      `INSERT OR IGNORE INTO passkeys (id, user_id, credential_id, public_key, counter, transports, name, created_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+    ).run(
+      vault.pk.id || `pk_${generateId().replace(/-/g, '').slice(0, 20)}`,
+      effectiveUserId,
+      vault.pk.cid,
+      vault.pk.pub,
+      Number(vault.pk.cnt || 0),
+      vault.pk.tr || null,
+      String(vault.pk.nm || 'Passkey').slice(0, 64),
+      vault.pk.ca || nowIso
+    );
+    return true;
   } catch {
     return false;
   }

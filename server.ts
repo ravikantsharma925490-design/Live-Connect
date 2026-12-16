@@ -29,6 +29,7 @@ import {
   isSessionTokenRevoked,
   hydrateWipedUserAndProfileFromSignedPayload,
   restoreUserSecurityFromSnapshotBlob,
+  restoreUserCredentialsFromSnapshotBlob,
   findPermanentBanByIdentifier,
   findUserByEmail,
   findUserById,
@@ -62,6 +63,8 @@ import {
   getUnusedBackupCodesCount,
   restoreTwoStepFromFirestoreIfMissing,
   hasRecentTwoStepCloudVerification,
+  restoreCredentialsFromFirestoreIfMissing,
+  hasRecentCredentialsCloudVerification,
   dispatchEmailLinkChallenge,
   TwoStepMethod,
 } from './server/securityService';
@@ -1401,15 +1404,30 @@ app.use('/api', async (req, res, next) => {
         const secRow = db
           .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
           .get(uid) as { two_step_enabled?: number } | undefined;
-        if (!secRow || !secRow.two_step_enabled || !hasRecentTwoStepCloudVerification(uid)) {
-          const restoredTwoStep = await restoreTwoStepFromFirestoreIfMissing(
-            req,
-            uid,
-            resolvedFbToken,
-            resolvedFbUid,
-            readEnvSetting
-          ).catch(() => false);
-          if (restoredTwoStep) {
+        const needTwoStepCheck = !secRow || !secRow.two_step_enabled || !hasRecentTwoStepCloudVerification(uid);
+        const needCredsCheck = !hasRecentCredentialsCloudVerification(uid);
+        if (needTwoStepCheck || needCredsCheck) {
+          const [restoredTwoStep, restoredCreds] = await Promise.all([
+            needTwoStepCheck
+              ? restoreTwoStepFromFirestoreIfMissing(
+                  req,
+                  uid,
+                  resolvedFbToken,
+                  resolvedFbUid,
+                  readEnvSetting
+                ).catch(() => false)
+              : Promise.resolve(false),
+            needCredsCheck
+              ? restoreCredentialsFromFirestoreIfMissing(
+                  req,
+                  uid,
+                  resolvedFbToken,
+                  resolvedFbUid,
+                  readEnvSetting
+                ).catch(() => false)
+              : Promise.resolve(false),
+          ]);
+          if (restoredTwoStep || restoredCreds) {
             const candidateTok =
               restoredHeaderSessionToken ||
               (headerSessionInfo?.userRow?.id === uid ? headerSessionInfo.session.access_token : '') ||
@@ -3706,7 +3724,10 @@ app.post('/api/auth/login-with-username', async (req, res) => {
 
     if (fbLoginIdToken && fbLoginUid) {
       cacheUserFirebaseToken(userRow.id, fbLoginIdToken, fbLoginUid);
-      await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, fbLoginIdToken, fbLoginUid, readEnvSetting);
+      await Promise.all([
+        restoreTwoStepFromFirestoreIfMissing(req, userRow.id, fbLoginIdToken, fbLoginUid, readEnvSetting),
+        restoreCredentialsFromFirestoreIfMissing(req, userRow.id, fbLoginIdToken, fbLoginUid, readEnvSetting),
+      ]);
     } else {
       const hdrFbTok = typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
       if (hdrFbTok) {
@@ -3721,14 +3742,18 @@ app.post('/api/auth/login-with-username', async (req, res) => {
         );
         if (matchesUser && hdrClaims?.uid) {
           cacheUserFirebaseToken(userRow.id, hdrFbTok, hdrClaims.uid);
-          await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting);
+          await Promise.all([
+            restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting),
+            restoreCredentialsFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting),
+          ]);
         }
       }
       const hdrSessTok = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
       if (hdrSessTok.startsWith('lcs1.')) {
         const parsedTok = verifySignedSessionToken(hdrSessTok);
-        if (parsedTok && parsedTok.uid === userRow.id && parsedTok.ts && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
-          restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+        if (parsedTok && parsedTok.uid === userRow.id && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
+          if (parsedTok.ts) restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+          if (parsedTok.cr) restoreUserCredentialsFromSnapshotBlob(userRow.id, parsedTok.cr);
         }
       }
     }
@@ -3862,14 +3887,18 @@ app.post('/api/auth/login', async (req, res) => {
       );
       if (matchesUser && hdrClaims?.uid) {
         cacheUserFirebaseToken(userRow.id, hdrFbTok, hdrClaims.uid);
-        await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting);
+        await Promise.all([
+          restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting),
+          restoreCredentialsFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting),
+        ]);
       }
     }
     const hdrSessTok = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
     if (hdrSessTok.startsWith('lcs1.')) {
       const parsedTok = verifySignedSessionToken(hdrSessTok);
-      if (parsedTok && parsedTok.uid === userRow.id && parsedTok.ts && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
-        restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+      if (parsedTok && parsedTok.uid === userRow.id && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
+        if (parsedTok.ts) restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+        if (parsedTok.cr) restoreUserCredentialsFromSnapshotBlob(userRow.id, parsedTok.cr);
       }
     }
 
@@ -4018,14 +4047,18 @@ app.post('/api/auth/google', async (req, res) => {
       );
       if (matchesUser && hdrClaims?.uid) {
         cacheUserFirebaseToken(userRow.id, hdrFbTok, hdrClaims.uid);
-        await restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting);
+        await Promise.all([
+          restoreTwoStepFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting),
+          restoreCredentialsFromFirestoreIfMissing(req, userRow.id, hdrFbTok, hdrClaims.uid, readEnvSetting),
+        ]);
       }
     }
     const hdrSessTok = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
     if (hdrSessTok.startsWith('lcs1.')) {
       const parsedTok = verifySignedSessionToken(hdrSessTok);
-      if (parsedTok && parsedTok.uid === userRow.id && parsedTok.ts && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
-        restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+      if (parsedTok && parsedTok.uid === userRow.id && !isSessionTokenRevoked(hdrSessTok, userRow.id, parsedTok.iat * 1000)) {
+        if (parsedTok.ts) restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+        if (parsedTok.cr) restoreUserCredentialsFromSnapshotBlob(userRow.id, parsedTok.cr);
       }
     }
 

@@ -56,14 +56,17 @@ async function getOptionalIdToken(): Promise<string | null> {
   }
 }
 
-async function buildHeaders(includeJsonContentType = false): Promise<Record<string, string>> {
+async function buildHeaders(
+  includeJsonContentType = false,
+  overrideIdToken?: string | null
+): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'x-goog-api-key': firebaseConfig.apiKey,
   };
   if (includeJsonContentType) {
     headers['Content-Type'] = 'application/json';
   }
-  const token = await getOptionalIdToken();
+  const token = (overrideIdToken && overrideIdToken.trim()) || (await getOptionalIdToken());
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -222,7 +225,10 @@ export interface RestWriteOperation {
   updateMaskFields?: string[];
 }
 
-export async function restCommitWrites(ops: RestWriteOperation[]): Promise<void> {
+export async function restCommitWrites(
+  ops: RestWriteOperation[],
+  overrideIdToken?: string | null
+): Promise<void> {
   if (ops.length === 0) return;
 
   const docNamePrefix = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
@@ -261,7 +267,7 @@ export async function restCommitWrites(ops: RestWriteOperation[]): Promise<void>
     return writeObj;
   });
 
-  const headers = await buildHeaders(true);
+  const headers = await buildHeaders(true, overrideIdToken);
   const res = await fetchWithTimeout(
     `${FIRESTORE_BASE_URL}:commit`,
     {

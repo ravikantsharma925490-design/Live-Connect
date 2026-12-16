@@ -53,7 +53,21 @@ import {
   syncTwoStepToFirestoreIfPossible,
   restoreTwoStepFromFirestoreIfMissing,
   hasRecentTwoStepCloudVerification,
+  isTwoStepCloudSyncedForCurrentVersion,
+  markTwoStepCloudSynced,
   buildTwoStepFirestorePayload,
+  touchUserPasswordUpdatedAt,
+  touchUserPasskeysUpdatedAt,
+  buildCredentialsFirestorePayload,
+  syncCredentialsToFirestoreIfPossible,
+  restoreCredentialsFromFirestoreIfMissing,
+  hasRecentCredentialsCloudVerification,
+  isCredentialsCloudSyncedForCurrentVersion,
+  markCredentialsCloudSynced,
+  sealPasskeyVaultEntry,
+  listPasskeyVaultEntriesForUser,
+  unsealPasskeyVaultEntry,
+  hydratePasskeyVaultUserAndRow,
   timingSafeEqualStr,
   maskEmailAddress,
   hashStepUpLinkSecret,
@@ -677,16 +691,27 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       if (!userRow) return res.status(404).json({ error: 'Account not found.' });
 
       const fbCreds = resolveRequestFirebaseCredentials(req, userId);
-      const restored = await restoreTwoStepFromFirestoreIfMissing(
-        req,
-        userId,
-        fbCreds.token,
-        fbCreds.uid,
-        deps.readEnvSetting
-      );
-      if (restored) {
+      const [restoredTwoStep, restoredCreds] = await Promise.all([
+        restoreTwoStepFromFirestoreIfMissing(
+          req,
+          userId,
+          fbCreds.token,
+          fbCreds.uid,
+          deps.readEnvSetting
+        ),
+        restoreCredentialsFromFirestoreIfMissing(
+          req,
+          userId,
+          fbCreds.token,
+          fbCreds.uid,
+          deps.readEnvSetting
+        ),
+      ]);
+      if (restoredTwoStep || restoredCreds) {
         refreshAndAttachSessionSnapshot(req, res, userId, false);
       }
+
+      const liveUserRow = findUserById(userId) || userRow;
 
       const prof = db
         .prepare('SELECT phone_number FROM profiles WHERE id = ? LIMIT 1')
@@ -696,19 +721,47 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
         .get(userId) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
 
+      const pkCountRow = db
+        .prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
+        .get(userId) as { cnt?: number } | undefined;
+      const hasAnyCreds = Boolean(liveUserRow.password_hash) || Number(pkCountRow?.cnt || 0) > 0;
+
+      let credentialsSynced = true;
+      let credentialsPayload: ReturnType<typeof buildCredentialsFirestorePayload> | undefined;
+      if (hasAnyCreds) {
+        if (fbCreds.token && fbCreds.uid && !isCredentialsCloudSyncedForCurrentVersion(userId)) {
+          credentialsSynced = await syncCredentialsToFirestoreIfPossible(
+            req,
+            userId,
+            fbCreds.token,
+            fbCreds.uid,
+            deps.readEnvSetting
+          ).catch(() => false);
+        } else {
+          credentialsSynced = isCredentialsCloudSyncedForCurrentVersion(userId);
+        }
+        if (!credentialsSynced) {
+          credentialsPayload = buildCredentialsFirestorePayload(
+            userId,
+            fbCreds.uid || userId,
+            deps.readEnvSetting
+          );
+        }
+      }
+
       const passkeyAvailability = getSimpleWebAuthn();
-      const adminRole = resolveEffectiveAdminRole(userRow);
+      const adminRole = resolveEffectiveAdminRole(liveUserRow);
 
       const emailOtpReady = deps.isSmtpConfigured() && !deps.isDailySmtpOtpExhausted();
       const emailAvailable =
-        Boolean(userRow.email) && (deps.isSmtpConfigured() || Boolean(deps.getFirebaseWebApiKey()));
+        Boolean(liveUserRow.email) && (deps.isSmtpConfigured() || Boolean(deps.getFirebaseWebApiKey()));
       const emailMode: 'otp' | 'verification_link' = emailOtpReady ? 'otp' : 'verification_link';
 
       return res.json({
-        email: userRow.email || '',
+        email: liveUserRow.email || '',
         maskedPhone: prof?.phone_number ? maskPhoneNumber(prof.phone_number) : null,
         hasPhoneNumber: Boolean(prof?.phone_number),
-        hasPassword: Boolean(userRow.password_hash),
+        hasPassword: Boolean(liveUserRow.password_hash),
         twoStepEnabled: Boolean(secRow?.two_step_enabled),
         twoStepMethod: secRow?.two_step_enabled ? ((secRow.two_step_method || 'email') as TwoStepMethod) : null,
         totpAvailable: isTotpKeyConfigured(deps.readEnvSetting),
@@ -718,10 +771,12 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         smtpAvailable: emailOtpReady,
         emailAvailable,
         emailMode,
-        googleAvailable: Boolean(userRow.email),
+        googleAvailable: Boolean(liveUserRow.email),
+        credentialsSynced,
+        ...(credentialsPayload ? { credentialsPayload } : {}),
         isSuperAdmin:
           adminRole === 'super_admin' ||
-          String(userRow.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL,
+          String(liveUserRow.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load account security state.' });
@@ -901,6 +956,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       db.prepare(
         'UPDATE users SET password_hash = ?, password_failed_attempts = 0, password_locked_until = NULL, updated_at = ? WHERE id = ?'
       ).run(newHash, nowIso, userId);
+      touchUserPasswordUpdatedAt(userId, nowIso);
 
       const currentSessionToken = (req as any).currentSessionToken as string | null | undefined;
       revokeOtherSessionsForUser(userId, currentSessionToken);
@@ -917,16 +973,32 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const credentialsSynced = await syncCredentialsToFirestoreIfPossible(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const credentialsPayload = !credentialsSynced
+        ? buildCredentialsFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting)
+        : undefined;
+
       return res.json({
         success: true,
         message: 'Password changed. Other devices were logged out.',
+        sessionToken: refreshedToken || undefined,
+        credentialsSynced,
+        ...(credentialsPayload ? { credentialsPayload } : {}),
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to change password.' });
     }
   });
 
-  router.post('/account/password/set', deps.requireAuth, (req, res) => {
+  router.post('/account/password/set', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const userRow = findUserById(userId);
@@ -956,6 +1028,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       db.prepare(
         'UPDATE users SET password_hash = ?, password_failed_attempts = 0, password_locked_until = NULL, updated_at = ? WHERE id = ?'
       ).run(newHash, nowIso, userId);
+      touchUserPasswordUpdatedAt(userId, nowIso);
 
       const currentSessionToken = (req as any).currentSessionToken as string | null | undefined;
       revokeOtherSessionsForUser(userId, currentSessionToken);
@@ -972,9 +1045,25 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const credentialsSynced = await syncCredentialsToFirestoreIfPossible(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const credentialsPayload = !credentialsSynced
+        ? buildCredentialsFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting)
+        : undefined;
+
       return res.json({
         success: true,
         message: 'Password set. Other devices were logged out.',
+        sessionToken: refreshedToken || undefined,
+        credentialsSynced,
+        ...(credentialsPayload ? { credentialsPayload } : {}),
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to set password.' });
@@ -984,9 +1073,21 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   // ====================================================================
   // PART B: PASSKEYS (WEBAUTHN - WEB & ANDROID CAPACITOR)
   // ====================================================================
-  router.get('/passkeys', deps.requireAuth, (req, res) => {
+  router.get('/passkeys', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const restored = await restoreCredentialsFromFirestoreIfMissing(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      if (restored) {
+        refreshAndAttachSessionSnapshot(req, res, userId, false);
+      }
+
       const rows = db
         .prepare('SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC')
         .all(userId) as Array<{
@@ -995,7 +1096,32 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         created_at: string;
         last_used_at: string | null;
       }>;
+
+      let credentialsSynced = true;
+      let credentialsPayload: ReturnType<typeof buildCredentialsFirestorePayload> | undefined;
+      if (rows.length > 0) {
+        if (fbCreds.token && fbCreds.uid && !isCredentialsCloudSyncedForCurrentVersion(userId)) {
+          credentialsSynced = await syncCredentialsToFirestoreIfPossible(
+            req,
+            userId,
+            fbCreds.token,
+            fbCreds.uid,
+            deps.readEnvSetting
+          ).catch(() => false);
+        } else {
+          credentialsSynced = isCredentialsCloudSyncedForCurrentVersion(userId);
+        }
+        if (!credentialsSynced) {
+          credentialsPayload = buildCredentialsFirestorePayload(
+            userId,
+            fbCreds.uid || userId,
+            deps.readEnvSetting
+          );
+        }
+      }
+
       const sw = getSimpleWebAuthn();
+      const vaultEntries = listPasskeyVaultEntriesForUser(userId, deps.readEnvSetting);
       return res.json({
         available: sw.ok,
         passkeys: rows.map((r) => ({
@@ -1004,6 +1130,9 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
           createdAt: r.created_at,
           lastUsedAt: r.last_used_at,
         })),
+        vaultEntries,
+        credentialsSynced,
+        ...(credentialsPayload ? { credentialsPayload } : {}),
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load passkeys.' });
@@ -1143,6 +1272,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         `INSERT INTO passkeys (id, user_id, credential_id, public_key, counter, transports, name, created_at, last_used_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
       ).run(passkeyId, userId, credentialId, publicKeyB64, counter, transportsJson, cleanName, nowIso);
+      touchUserPasskeysUpdatedAt(userId, nowIso);
 
       recordSecurityAlert({
         userId,
@@ -1155,6 +1285,32 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const credentialsSynced = await syncCredentialsToFirestoreIfPossible(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const credentialsPayload = !credentialsSynced
+        ? buildCredentialsFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting)
+        : undefined;
+      const vaultEntry = sealPasskeyVaultEntry(
+        userId,
+        {
+          id: passkeyId,
+          credential_id: credentialId,
+          public_key: publicKeyB64,
+          counter,
+          transports: transportsJson,
+          name: cleanName,
+          created_at: nowIso,
+        },
+        deps.readEnvSetting
+      );
+
       return res.json({
         success: true,
         passkey: {
@@ -1163,13 +1319,17 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
           createdAt: nowIso,
           lastUsedAt: null,
         },
+        ...(vaultEntry ? { vaultEntry } : {}),
+        sessionToken: refreshedToken || undefined,
+        credentialsSynced,
+        ...(credentialsPayload ? { credentialsPayload } : {}),
       });
     } catch (err: any) {
       return res.status(400).json({ error: err?.message || 'Failed to register passkey.' });
     }
   });
 
-  router.delete('/passkeys/:id', deps.requireAuth, (req, res) => {
+  router.delete('/passkeys/:id', deps.requireAuth, async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const userRow = findUserById(userId);
@@ -1186,14 +1346,16 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       }
 
       const existing = db
-        .prepare('SELECT id, name FROM passkeys WHERE id = ? AND user_id = ? LIMIT 1')
-        .get(passkeyId, userId) as { id: string; name: string } | undefined;
+        .prepare('SELECT id, name, credential_id FROM passkeys WHERE id = ? AND user_id = ? LIMIT 1')
+        .get(passkeyId, userId) as { id: string; name: string; credential_id: string } | undefined;
 
       if (!existing) {
         return res.status(404).json({ error: 'Passkey not found.' });
       }
 
+      const nowIso = new Date().toISOString();
       db.prepare('DELETE FROM passkeys WHERE id = ? AND user_id = ?').run(passkeyId, userId);
+      touchUserPasskeysUpdatedAt(userId, nowIso);
 
       const deviceInfo = parseDeviceInfoFromRequest(req);
       recordSecurityAlert({
@@ -1207,7 +1369,26 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         readEnv: deps.readEnvSetting,
       });
 
-      return res.json({ success: true });
+      const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+      const credentialsSynced = await syncCredentialsToFirestoreIfPossible(
+        req,
+        userId,
+        fbCreds.token,
+        fbCreds.uid,
+        deps.readEnvSetting
+      );
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const credentialsPayload = !credentialsSynced
+        ? buildCredentialsFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting)
+        : undefined;
+
+      return res.json({
+        success: true,
+        deletedCredentialId: existing.credential_id,
+        sessionToken: refreshedToken || undefined,
+        credentialsSynced,
+        ...(credentialsPayload ? { credentialsPayload } : {}),
+      });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to delete passkey.' });
     }
@@ -1253,7 +1434,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         return res.status(429).json({ error: 'Too many sign-in attempts. Please try again later.' });
       }
 
-      const { challengeId, response } = req.body || {};
+      const { challengeId, response, vaultToken } = req.body || {};
       if (!challengeId || !response?.id) {
         return res.status(400).json({ error: 'Challenge id and passkey response are required.' });
       }
@@ -1276,7 +1457,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         return res.status(400).json({ error: 'Passkey sign-in timed out. Please try again.' });
       }
 
-      const pkRow = db
+      let pkRow = db
         .prepare('SELECT * FROM passkeys WHERE credential_id = ? LIMIT 1')
         .get(String(response.id)) as
         | {
@@ -1288,6 +1469,16 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
             transports?: string | null;
           }
         | undefined;
+
+      if (!pkRow && typeof vaultToken === 'string' && vaultToken.trim()) {
+        const unsealed = unsealPasskeyVaultEntry(vaultToken.trim(), deps.readEnvSetting);
+        if (unsealed && unsealed.pk.cid === String(response.id)) {
+          hydratePasskeyVaultUserAndRow(unsealed);
+          pkRow = db
+            .prepare('SELECT * FROM passkeys WHERE credential_id = ? LIMIT 1')
+            .get(String(response.id)) as typeof pkRow;
+        }
+      }
 
       if (!pkRow) {
         return res.status(401).json({ error: 'This passkey is not linked to any active LiveConnect account.' });
@@ -1575,7 +1766,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
             deps.readEnvSetting
           ).catch(() => false);
         } else {
-          firestoreSynced = false;
+          firestoreSynced = isTwoStepCloudSyncedForCurrentVersion(userId);
         }
         if (!firestoreSynced) {
           firestorePayload = buildTwoStepFirestorePayload(userId, fbCreds.uid || userId, deps.readEnvSetting);
@@ -1602,6 +1793,113 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load 2-step status.' });
+    }
+  });
+
+  router.post('/security/two-step/sync-cloud', deps.requireAuth, async (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const userRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
+      if (!userRow) return res.status(404).json({ error: 'Account not found.' });
+
+      const { idToken, clientSynced, credentialsClientSynced } = req.body || {};
+      let tokenToUse: string | null = null;
+      let uidToUse: string | null = null;
+
+      if (typeof idToken === 'string' && idToken.trim()) {
+        const claims = await deps.verifyFirebaseClaims(idToken.trim());
+        if (!claims?.uid || !claims?.email) {
+          return res.status(401).json({ error: 'Could not verify your Google confirmation. Please try again.' });
+        }
+        const emailMatches =
+          claims.email.toLowerCase() === String(userRow.email || '').trim().toLowerCase();
+        const uidMatches = claims.uid === userId;
+        if (!emailMatches && !uidMatches) {
+          return res.status(403).json({
+            error: 'Please select the same Google account registered to this LiveConnect account.',
+          });
+        }
+        if (claims.signInProvider !== 'google.com' && !claims.emailVerified && !uidMatches) {
+          return res.status(403).json({
+            error: 'Please confirm using a verified Google account.',
+          });
+        }
+        tokenToUse = idToken.trim();
+        uidToUse = claims.uid;
+        cacheUserFirebaseToken(userId, tokenToUse, uidToUse);
+      } else {
+        const fbCreds = resolveRequestFirebaseCredentials(req, userId);
+        tokenToUse = fbCreds.token;
+        uidToUse = fbCreds.uid;
+      }
+
+      if (!tokenToUse || !uidToUse) {
+        return res.status(400).json({
+          error: 'Google confirmation is required to verify cloud backup.',
+          code: 'FIREBASE_TOKEN_REQUIRED',
+        });
+      }
+
+      await Promise.all([
+        restoreTwoStepFromFirestoreIfMissing(
+          req,
+          userId,
+          tokenToUse,
+          uidToUse,
+          deps.readEnvSetting
+        ).catch(() => false),
+        restoreCredentialsFromFirestoreIfMissing(
+          req,
+          userId,
+          tokenToUse,
+          uidToUse,
+          deps.readEnvSetting
+        ).catch(() => false),
+      ]);
+
+      let firestoreSynced = await syncTwoStepToFirestoreIfPossible(
+        req,
+        userId,
+        tokenToUse,
+        uidToUse,
+        deps.readEnvSetting
+      ).catch(() => false);
+
+      let credentialsSynced = await syncCredentialsToFirestoreIfPossible(
+        req,
+        userId,
+        tokenToUse,
+        uidToUse,
+        deps.readEnvSetting
+      ).catch(() => false);
+
+      if (!firestoreSynced && clientSynced === true) {
+        markTwoStepCloudSynced(userId);
+        firestoreSynced = true;
+      }
+      if (!credentialsSynced && credentialsClientSynced === true) {
+        markCredentialsCloudSynced(userId);
+        credentialsSynced = true;
+      }
+
+      const refreshedToken = refreshAndAttachSessionSnapshot(req, res, userId, true);
+      const firestorePayload = !firestoreSynced
+        ? buildTwoStepFirestorePayload(userId, uidToUse, deps.readEnvSetting)
+        : undefined;
+      const credentialsPayload = !credentialsSynced
+        ? buildCredentialsFirestorePayload(userId, uidToUse, deps.readEnvSetting)
+        : undefined;
+
+      return res.json({
+        success: true,
+        firestoreSynced,
+        credentialsSynced,
+        ...(firestorePayload ? { firestorePayload } : {}),
+        ...(credentialsPayload ? { credentialsPayload } : {}),
+        sessionToken: refreshedToken || undefined,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to verify cloud backup.' });
     }
   });
 
@@ -1700,13 +1998,14 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       const nowIso = new Date().toISOString();
       db.prepare(
-        `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
-         VALUES (?, 1, ?, ?, ?)
+        `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at, cloud_synced_at)
+         VALUES (?, 1, ?, ?, ?, NULL)
          ON CONFLICT(user_id) DO UPDATE SET
            two_step_enabled = 1,
            two_step_method = excluded.two_step_method,
            totp_secret_enc = excluded.totp_secret_enc,
-           updated_at = excluded.updated_at`
+           updated_at = excluded.updated_at,
+           cloud_synced_at = NULL`
       ).run(userId, method, storedTotpEnc, nowIso);
 
       const existingUnusedCount = getUnusedBackupCodesCount(userId);
@@ -1779,13 +2078,14 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       const nowIso = new Date().toISOString();
       db.prepare(
-        `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
-         VALUES (?, 0, NULL, NULL, ?)
+        `INSERT INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at, cloud_synced_at)
+         VALUES (?, 0, NULL, NULL, ?, NULL)
          ON CONFLICT(user_id) DO UPDATE SET
            two_step_enabled = 0,
            two_step_method = NULL,
            totp_secret_enc = NULL,
-           updated_at = excluded.updated_at`
+           updated_at = excluded.updated_at,
+           cloud_synced_at = NULL`
       ).run(userId, nowIso);
       db.prepare('DELETE FROM backup_codes WHERE user_id = ?').run(userId);
 
@@ -1869,6 +2169,12 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       }
 
       const backupCodes = generateBackupCodesForUser(userId, deps.readEnvSetting);
+      try {
+        db.prepare('UPDATE user_security SET updated_at = ?, cloud_synced_at = NULL WHERE user_id = ?').run(
+          new Date().toISOString(),
+          userId
+        );
+      } catch {}
       const deviceInfo = parseDeviceInfoFromRequest(req);
       recordSecurityAlert({
         userId,
@@ -2060,6 +2366,24 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
       db.prepare('UPDATE users SET two_step_failed_attempts = 0, two_step_locked_until = NULL WHERE id = ?').run(
         userRow.id
       );
+
+      cacheUserFirebaseToken(userRow.id, idToken, claims.uid);
+      await Promise.all([
+        restoreTwoStepFromFirestoreIfMissing(
+          req,
+          userRow.id,
+          idToken,
+          claims.uid,
+          deps.readEnvSetting
+        ).catch(() => false),
+        restoreCredentialsFromFirestoreIfMissing(
+          req,
+          userRow.id,
+          idToken,
+          claims.uid,
+          deps.readEnvSetting
+        ).catch(() => false),
+      ]);
 
       if (userRow.status === 'suspended' || userRow.status === 'disabled') {
         revokeAllSessionsForUser(userRow.id);
@@ -2522,14 +2846,23 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       cacheUserFirebaseToken(userRow.id, bearer, claims.uid);
 
-      const restoredTwoStep = await restoreTwoStepFromFirestoreIfMissing(
-        req,
-        userRow.id,
-        bearer,
-        claims.uid,
-        deps.readEnvSetting
-      );
-      if (restoredTwoStep) {
+      const [restoredTwoStep, restoredCreds] = await Promise.all([
+        restoreTwoStepFromFirestoreIfMissing(
+          req,
+          userRow.id,
+          bearer,
+          claims.uid,
+          deps.readEnvSetting
+        ),
+        restoreCredentialsFromFirestoreIfMissing(
+          req,
+          userRow.id,
+          bearer,
+          claims.uid,
+          deps.readEnvSetting
+        ),
+      ]);
+      if (restoredTwoStep || restoredCreds) {
         isBrandNewUser = false;
       }
 
@@ -2544,13 +2877,31 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         isBrandNewUser = false;
       }
 
-      // If hydrateFirebaseProfileFromFirestore restored user_security from lcs1. token AFTER the initial check,
-      // make sure Firestore users/{uid}/security/two_step is verified and backfilled before returning.
+      // If hydrateFirebaseProfileFromFirestore restored user_security or credentials from lcs1. token AFTER the initial check,
+      // make sure Firestore users/{uid}/security/{two_step,credentials} are verified and backfilled before returning.
       const postHydrateSec = db
         .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
         .get(userRow.id) as { two_step_enabled?: number } | undefined;
       if (postHydrateSec?.two_step_enabled && !hasRecentTwoStepCloudVerification(userRow.id)) {
         await restoreTwoStepFromFirestoreIfMissing(
+          req,
+          userRow.id,
+          bearer,
+          claims.uid,
+          deps.readEnvSetting
+        ).catch(() => false);
+      }
+      const postHydrateUser = db
+        .prepare('SELECT password_hash FROM users WHERE id = ? LIMIT 1')
+        .get(userRow.id) as { password_hash?: string | null } | undefined;
+      const postHydratePk = db
+        .prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
+        .get(userRow.id) as { cnt?: number } | undefined;
+      if (
+        (postHydrateUser?.password_hash || Number(postHydratePk?.cnt || 0) > 0) &&
+        !hasRecentCredentialsCloudVerification(userRow.id)
+      ) {
+        await restoreCredentialsFromFirestoreIfMissing(
           req,
           userRow.id,
           bearer,
