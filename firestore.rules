@@ -43,12 +43,11 @@ service cloud.firestore {
     }
 
     function isCompositeIdParticipant(compositeId, uid) {
-      return uid is string &&
-             compositeId is string &&
-             compositeId.size() >= uid.size() + 2 &&
+      return isValidId(uid) &&
+             isValidCompositeId(compositeId) &&
              (
-               compositeId[0 : uid.size() + 1] == (uid + '_') ||
-               compositeId[compositeId.size() - uid.size() - 1 : compositeId.size()] == ('_' + uid)
+               compositeId.matches('^' + uid + '_[a-zA-Z0-9_\\-]+$') ||
+               compositeId.matches('^[a-zA-Z0-9_\\-]+_' + uid + '$')
              );
     }
 
@@ -811,7 +810,7 @@ service cloud.firestore {
                        exists(/databases/$(database)/documents/public_profiles/$(incoming().blockedId));
       allow update: if false;
       allow delete: if isSignedIn() && isValidCompositeId(blockId) && (
-                       (resource == null && blockId.size() >= request.auth.uid.size() + 2 && blockId[0 : request.auth.uid.size() + 1] == (request.auth.uid + '_')) ||
+                       (resource == null && isValidId(request.auth.uid) && blockId.matches('^' + request.auth.uid + '_[a-zA-Z0-9_\\-]+$')) ||
                        (resource != null && existing().blockerId == request.auth.uid)
                      );
     }

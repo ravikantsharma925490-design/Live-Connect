@@ -1238,7 +1238,7 @@ export async function followUserFs(
     throw new Error('Invalid user identifier.');
   }
 
-  void ensureSelfPublicProfileDocFs(userId, userMeta);
+  await ensureSelfPublicProfileDocFs(userId, userMeta);
 
   const rel = await fetchRelationStatusFs(userId, targetUserId);
   if (rel.isBlocked) {
@@ -1254,7 +1254,9 @@ export async function followUserFs(
   if (targetSnap.exists && targetSnap.data) {
     isTargetPrivate = Boolean(targetSnap.data.isPrivate ?? targetSnap.data.is_private);
   } else if (!targetSnap.exists && !rel.isFollowing) {
-    throw new Error('This profile is unavailable.');
+    const missingErr = new Error('This profile is unavailable.') as Error & { code?: string };
+    missingErr.code = 'target-profile-missing';
+    throw missingErr;
   }
 
   const actorName = userMeta?.display_name || userMeta?.username || 'Someone';
@@ -1515,7 +1517,27 @@ export async function cancelFollowRequestFs(requesterId: string, targetUserId: s
       await restCommitWrites([{ type: 'delete', path }]).catch(() => {});
       return;
     }
+    const existing = await getDocDataFromServerWithRestFallback(path, 'follow_requests', reqId).catch(() => ({
+      exists: false,
+    }));
+    if (!existing.exists) {
+      return;
+    }
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+
+  // Sweep any stray non-canonical follow_requests docs for this requester -> target pair
+  try {
+    const snap = await withFirestoreTimeout(
+      getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', requesterId))),
+      4000
+    );
+    const extras = snap.docs.filter((d) => d.id !== reqId && d.data()?.targetId === targetUserId);
+    if (extras.length > 0) {
+      await Promise.all(extras.map((d) => deleteDoc(d.ref).catch(() => {})));
+    }
+  } catch {
+    // Best-effort cleanup
   }
 }
 
@@ -1662,11 +1684,12 @@ export async function autoAcceptAllFollowRequestsFs(
 ): Promise<void> {
   try {
     const snap = await getDocs(
-      query(collection(db, 'follow_requests'), where('targetId', '==', targetId), where('status', '==', 'pending'))
+      query(collection(db, 'follow_requests'), where('targetId', '==', targetId))
     );
-    if (snap.empty) return;
+    const pendingDocs = snap.docs.filter((d) => (d.data()?.status ?? 'pending') === 'pending');
+    if (pendingDocs.length === 0) return;
     await Promise.all(
-      snap.docs.map((d) => {
+      pendingDocs.map((d) => {
         const reqId = d.data()?.requesterId;
         if (!reqId) return Promise.resolve();
         return respondFollowRequestFs(targetId, reqId, 'accept', targetProfile).catch(() => {});
@@ -1682,6 +1705,7 @@ export async function unfollowUserFs(userId: string, targetUserId: string): Prom
   const followId = `${userId}_${targetUserId}`;
   const path = `follows/${followId}`;
   const reqPath = `follow_requests/${followId}`;
+
   try {
     await Promise.all([
       withFirestoreTimeout(deleteDoc(doc(db, 'follows', followId)), 6000),
@@ -1692,10 +1716,46 @@ export async function unfollowUserFs(userId: string, targetUserId: string): Prom
       await restCommitWrites([
         { type: 'delete', path },
         { type: 'delete', path: reqPath },
-      ]).catch(() => {});
-      return;
+      ]);
+    } else {
+      const existing = await getDocDataFromServerWithRestFallback(path, 'follows', followId).catch(() => ({
+        exists: true,
+      }));
+      if (existing.exists) {
+        handleFirestoreError(err, OperationType.DELETE, path);
+      }
     }
-    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+
+  // Sweep any stray non-canonical follow/request docs between userId and targetUserId
+  try {
+    const [extraFollowsSnap, extraReqSnap] = await Promise.all([
+      withFirestoreTimeout(
+        getDocs(query(collection(db, 'follows'), where('followerId', '==', userId))),
+        4000
+      ).catch(() => null),
+      withFirestoreTimeout(
+        getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', userId))),
+        4000
+      ).catch(() => null),
+    ]);
+
+    const extraDeletes: Promise<void>[] = [];
+    extraFollowsSnap?.docs.forEach((d) => {
+      if (d.id !== followId && d.data()?.followingId === targetUserId) {
+        extraDeletes.push(deleteDoc(d.ref).catch(() => {}));
+      }
+    });
+    extraReqSnap?.docs.forEach((d) => {
+      if (d.id !== followId && d.data()?.targetId === targetUserId) {
+        extraDeletes.push(deleteDoc(d.ref).catch(() => {}));
+      }
+    });
+    if (extraDeletes.length > 0) {
+      await Promise.all(extraDeletes);
+    }
+  } catch {
+    // Best-effort sweep
   }
 }
 

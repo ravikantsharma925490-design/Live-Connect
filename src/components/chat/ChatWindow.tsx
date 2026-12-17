@@ -208,6 +208,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     localFollowed ||
     (liveRelation !== null ? liveRelation.isFollowing : relationStatus?.isFollowing)
   );
+  const isRequestedUser = Boolean(
+    !isBlocked &&
+    !isFollowingUser &&
+    (liveRelation !== null ? liveRelation.isRequested : relationStatus?.isRequested)
+  );
   const isFollowedByUser = Boolean(
     liveRelation !== null ? liveRelation.isFollowedBy : relationStatus?.isFollowedBy
   );
@@ -584,6 +589,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const currentConvIdRef = useRef<string | null>(null);
 
+  useEffect(() => {
+    const explicitlyUnfollowed =
+      (liveRelation !== null && !liveRelation.isFollowing) ||
+      (liveRelation === null && relationStatus && !relationStatus.isFollowing);
+    if (explicitlyUnfollowed && localFollowed) {
+      setLocalFollowed(false);
+    }
+  }, [liveRelation?.isFollowing, relationStatus?.isFollowing, liveRelation, relationStatus, localFollowed]);
+
   // Direct Live Relation Check from backend (only updates state when relation flags change)
   const updateLiveRelationIfChanged = useCallback((data: UserRelationStatus) => {
     setLiveRelation((prev) => {
@@ -593,6 +607,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         Boolean(prev.isBlockedByMe) === Boolean(data.isBlockedByMe) &&
         Boolean(prev.isBlockedByThem) === Boolean(data.isBlockedByThem) &&
         Boolean(prev.isFollowing) === Boolean(data.isFollowing) &&
+        Boolean(prev.isRequested) === Boolean(data.isRequested) &&
         Boolean(prev.isFollowedBy) === Boolean(data.isFollowedBy) &&
         Boolean(prev.isMutual) === Boolean(data.isMutual)
       ) {
@@ -1908,7 +1923,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             </div>
 
             {/* Interactive Action Button */}
-            {!isFollowingUser ? (
+            {isRequestedUser ? (
+              <span className="px-3 py-1.5 text-xs font-semibold rounded-xl bg-neutral-200 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-300 shrink-0">
+                Requested
+              </span>
+            ) : !isFollowingUser ? (
               <button
                 type="button"
                 onClick={handleFollowAction}
@@ -1927,7 +1946,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           /* Active Messaging Form with Rich Inputs (Photos, Voice Notes, Stickers, Text) */
           <div className="space-y-2">
             {/* Optional gentle Follow Back banner if user is followed but hasn't followed back */}
-            {!isSelf && isFollowedByUser && !isFollowingUser && (
+            {!isSelf && isFollowedByUser && !isFollowingUser && !isRequestedUser && (
               <div className="px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200/60 dark:border-blue-900/40 flex items-center justify-between text-xs">
                 <span className="text-[11px] text-blue-700 dark:text-blue-300 font-medium">
                   @{otherUser?.username || 'user'}

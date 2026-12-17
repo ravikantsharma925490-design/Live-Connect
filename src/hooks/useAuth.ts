@@ -1613,6 +1613,10 @@ export function useAuth() {
       return { success: false, banned: true };
     }
     try {
+      const nextUid = payload.user?.id || payload.profile?.id;
+      if (auth.currentUser && (!nextUid || auth.currentUser.uid !== nextUid)) {
+        await firebaseSignOut(auth).catch(() => {});
+      }
       applyServerAuthPayload({
         session: payload.session,
         user: payload.user,
@@ -2212,6 +2216,9 @@ export function useAuth() {
           return { success: false, two_step_required: true };
         }
         if (res.ok && data?.success && data.session) {
+          if (auth.currentUser && (!data.user?.id || auth.currentUser.uid !== data.user.id)) {
+            await firebaseSignOut(auth).catch(() => {});
+          }
           applyServerAuthPayload(data);
           if (data.profile && data.user?.id) {
             await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
@@ -2307,6 +2314,9 @@ export function useAuth() {
       }
 
       if (data.session) {
+        if (auth.currentUser && (!data.user?.id || auth.currentUser.uid !== data.user.id)) {
+          await firebaseSignOut(auth).catch(() => {});
+        }
         applyServerAuthPayload(data);
         if (data.profile && data.user?.id) {
           await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
@@ -2329,6 +2339,9 @@ export function useAuth() {
         return { success: false, banned: true };
       }
       setTwoStepChallenge(null);
+      if (auth.currentUser && (!data?.user?.id || auth.currentUser.uid !== data.user.id)) {
+        await firebaseSignOut(auth).catch(() => {});
+      }
       applyServerAuthPayload(data);
       if (data?.profile && data?.user?.id && data?.session?.access_token) {
         await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
@@ -2441,6 +2454,9 @@ export function useAuth() {
       return { success: false, banned: true, error: data.error };
     }
     setTwoStepChallenge(null);
+    if (auth.currentUser && (!data?.user?.id || auth.currentUser.uid !== data.user.id)) {
+      await firebaseSignOut(auth).catch(() => {});
+    }
     applyServerAuthPayload(data);
     if (data?.profile && data?.user?.id && data?.session?.access_token) {
       await loadSelfMetaAndSyncLocation(data.user.id, data.session.access_token);
