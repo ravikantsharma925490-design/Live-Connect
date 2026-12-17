@@ -229,6 +229,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           followers: nextFollowers.size,
           following: nextFollowing.size,
         };
+        followingSetRef.current = nextFollowing;
+        followerSetRef.current = nextFollowers;
         setFollowingSet(nextFollowing);
         setFollowerSet(nextFollowers);
         setBlockedByMeSet(nextBlockedByMe);
@@ -748,9 +750,9 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       }
       inFlightRef.current.add(targetId);
 
-      const previousFollowing = new Set<string>(followingSet);
-      const previousRequested = new Set<string>(requestedToSet);
-      const previousCounts = { ...countsMap };
+      const previousFollowing = new Set<string>(followingSetRef.current);
+      const previousRequested = new Set<string>(requestedToSetRef.current);
+      const previousCounts = { ...countsMapRef.current };
       const targetMeta = typeof targetUser === 'object' && targetUser !== null ? targetUser : undefined;
       const isKnownPrivateTarget = Boolean(targetMeta?.is_private);
 
@@ -788,6 +790,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             [targetId]: { ...curTarget, followers: Math.max(1, curTarget.followers + 1) },
             [currentUserId]: { ...curMe, following: Math.max(curMe.following + 1, followingSetRef.current.size) },
           };
+          countsMapRef.current = updated;
           saveCachedCountsMap(currentUserId, updated);
           return updated;
         });
@@ -796,6 +799,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       const applyRequestedState = () => {
         followingSetRef.current = previousFollowing;
         setFollowingSet(previousFollowing);
+        countsMapRef.current = previousCounts;
         setCountsMap(previousCounts);
         saveLocalFollows(currentUserId, {
           following: Array.from(previousFollowing),
@@ -872,37 +876,39 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           }),
         });
 
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.requested) {
-            applyRequestedState();
-            socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
-            fetchRelations();
-            return true;
-          }
-          if (data?.isFollowedBy || data?.isMutual) {
-            setFollowerSet((prev: Set<string>) => {
-              const next = new Set<string>(prev);
-              next.add(targetId);
-              followerSetRef.current = next;
-              saveLocalFollows(currentUserId, {
-                following: Array.from(followingSetRef.current),
-                followers: Array.from(next),
-              });
-              return next;
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Failed to follow user');
+        }
+
+        if (data?.requested) {
+          applyRequestedState();
+          socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
+          fetchRelations();
+          return true;
+        }
+        if (data?.isFollowedBy || data?.isMutual) {
+          setFollowerSet((prev: Set<string>) => {
+            const next = new Set<string>(prev);
+            next.add(targetId);
+            followerSetRef.current = next;
+            saveLocalFollows(currentUserId, {
+              following: Array.from(followingSetRef.current),
+              followers: Array.from(next),
             });
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(
-                new CustomEvent('liveconnect_conversation_created', {
-                  detail: {
-                    conversationId: data.conversationId,
-                    conversation: data.conversation,
-                    targetUserId: targetId,
-                    targetProfile: targetMeta,
-                  },
-                })
-              );
-            }
+            return next;
+          });
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('liveconnect_conversation_created', {
+                detail: {
+                  conversationId: data.conversationId,
+                  conversation: data.conversation,
+                  targetUserId: targetId,
+                  targetProfile: targetMeta,
+                },
+              })
+            );
           }
         }
 
@@ -914,13 +920,19 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         setFollowingSet(previousFollowing);
         requestedToSetRef.current = previousRequested;
         setRequestedToSet(previousRequested);
+        countsMapRef.current = previousCounts;
         setCountsMap(previousCounts);
+        saveLocalFollows(currentUserId, {
+          following: Array.from(previousFollowing),
+          followers: Array.from(followerSetRef.current),
+        });
+        saveCachedCountsMap(currentUserId, previousCounts);
         return false;
       } finally {
         inFlightRef.current.delete(targetId);
       }
     },
-    [currentUserId, currentProfile, followerSet, followingSet, requestedToSet, isBlocked, countsMap, fetchRelations]
+    [currentUserId, currentProfile, isBlocked, fetchRelations]
   );
 
   // 1b. Cancel pending outgoing follow request
@@ -935,7 +947,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       if (inFlightRef.current.has(targetId)) return false;
       inFlightRef.current.add(targetId);
 
-      const prevRequested = new Set(requestedToSet);
+      const prevRequested = new Set<string>(requestedToSetRef.current);
       setRequestedToSet((prev) => {
         const next = new Set<string>(prev);
         next.delete(targetId);
@@ -1074,17 +1086,33 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       }
       inFlightRef.current.add(targetUserId);
 
-      const previousFollowing = new Set<string>(followingSet);
-      const previousCounts = { ...countsMap };
+      const previousFollowing = new Set<string>(followingSetRef.current);
+      const previousRequested = new Set<string>(requestedToSetRef.current);
+      const previousCounts = { ...countsMapRef.current };
+
+      const cachedProfiles = loadCachedProfiles();
+      const targetUsername =
+        (typeof targetUser === 'object' && targetUser?.username) ||
+        cachedProfiles[targetUserId]?.username;
 
       setFollowingSet((prev) => {
         const next = new Set<string>(prev);
         next.delete(targetUserId);
+        if (targetUsername) {
+          next.delete(targetUsername);
+        }
         followingSetRef.current = next;
         saveLocalFollows(currentUserId, {
           following: Array.from(next),
           followers: Array.from(followerSetRef.current),
         });
+        return next;
+      });
+      setRequestedToSet((prev) => {
+        if (!prev.has(targetUserId)) return prev;
+        const next = new Set<string>(prev);
+        next.delete(targetUserId);
+        requestedToSetRef.current = next;
         return next;
       });
 
@@ -1099,6 +1127,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           [targetUserId]: { ...curTarget, followers: Math.max(0, curTarget.followers - 1) },
           [currentUserId]: { ...curMe, following: Math.min(curMe.following > 0 ? curMe.following - 1 : 0, followingSetRef.current.size) },
         };
+        countsMapRef.current = updated;
         saveCachedCountsMap(currentUserId, updated);
         return updated;
       });
@@ -1117,7 +1146,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         }
 
         const authHeaders = await getAuthHeaders();
-        await fetch('/api/relations/unfollow', {
+        const res = await fetch('/api/relations/unfollow', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
@@ -1125,6 +1154,9 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             targetUserId,
           }),
         });
+        if (!res.ok) {
+          throw new Error('Failed to unfollow user');
+        }
 
         socialBusRef.current?.postMessage({ type: 'UNFOLLOW_UPDATED', userId: currentUserId, targetUserId });
         fetchRelations();
@@ -1132,6 +1164,9 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       } catch {
         followingSetRef.current = previousFollowing;
         setFollowingSet(previousFollowing);
+        requestedToSetRef.current = previousRequested;
+        setRequestedToSet(previousRequested);
+        countsMapRef.current = previousCounts;
         setCountsMap(previousCounts);
         saveLocalFollows(currentUserId, {
           following: Array.from(previousFollowing),
@@ -1143,7 +1178,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         inFlightRef.current.delete(targetUserId);
       }
     },
-    [currentUserId, followingSet, countsMap, fetchRelations]
+    [currentUserId, fetchRelations]
   );
 
   // 3. Fetch Followers list (excluding blocked users)

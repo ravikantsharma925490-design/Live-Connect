@@ -24,6 +24,8 @@ import { ForwardMessageModal } from '@/src/components/chat/ForwardMessageModal';
 import { IncomingCallModal } from '@/src/components/calls/IncomingCallModal';
 import { AudioCallScreen } from '@/src/components/calls/AudioCallScreen';
 import { VideoCallScreen } from '@/src/components/calls/VideoCallScreen';
+import { CallEndedPanel } from '@/src/components/calls/CallEndedPanel';
+import { SupportTicketsModal } from '@/src/components/support/SupportTicketsModal';
 import { ProfileModal } from '@/src/components/profile/ProfileModal';
 import { QrScannerModal } from '@/src/components/profile/QrScannerModal';
 import { RequestVerificationModal } from '@/src/components/profile/RequestVerificationModal';
@@ -363,6 +365,7 @@ function LiveConnectApp() {
   const {
     incomingCall,
     activeCallState,
+    endedCallSummary,
     connectionState,
     callError,
     localVideoRef,
@@ -372,6 +375,7 @@ function LiveConnectApp() {
     acceptCall,
     rejectCall,
     endCall,
+    dismissEndedCall,
     toggleMicrophone,
     toggleCamera,
     switchCamera,
@@ -401,6 +405,7 @@ function LiveConnectApp() {
   const [profileLinkToast, setProfileLinkToast] = useState<string | null>(null);
   const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
   const [showAddFriends, setShowAddFriends] = useState(false);
+  const [isAdSupportModalOpen, setIsAdSupportModalOpen] = useState(false);
 
   useEffect(() => {
     if (!bubbleToast) return;
@@ -1174,6 +1179,36 @@ function LiveConnectApp() {
         />
       )}
 
+      {/* 5b. Post-Call Summary Panel (Call ended + gated CallEndedAd) */}
+      {!activeCallState &&
+        endedCallSummary &&
+        !isSettingsOpen &&
+        !isBlockedModalOpen &&
+        !isAccountStatusOpen && (
+        <CallEndedPanel
+          summary={endedCallSummary}
+          onCallAgain={(peer, callType) => {
+            dismissEndedCall();
+            safeStartCall(peer, callType);
+          }}
+          onBackToChat={async (peer) => {
+            dismissEndedCall();
+            handleTabChange('messages');
+            if (peer?.id) {
+              const convId = await safeStartConversation(peer.id, peer);
+              if (convId) {
+                setActiveConversationId(convId);
+              }
+            }
+          }}
+          onClose={dismissEndedCall}
+          onReportAd={() => {
+            dismissEndedCall();
+            setIsAdSupportModalOpen(true);
+          }}
+        />
+      )}
+
       {/* 6. Modals */}
       <NotificationModal
         isOpen={isNotificationOpen}
@@ -1457,6 +1492,14 @@ function LiveConnectApp() {
         onDetectedUserId={(detectedId) => {
           void openProfileByUserId(detectedId);
         }}
+      />
+
+      <SupportTicketsModal
+        isOpen={isAdSupportModalOpen}
+        onClose={() => setIsAdSupportModalOpen(false)}
+        initialView="new"
+        initialCategory="problem"
+        initialSubject="Ad Feedback / Report an Ad"
       />
 
       {bubbleToast && (

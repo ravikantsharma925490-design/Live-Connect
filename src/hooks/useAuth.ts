@@ -1690,18 +1690,25 @@ export function useAuth() {
           String(user?.auth_provider || '').includes('google') ? 'google' : 'password'
         );
         if (auth.currentUser) {
-          void auth.currentUser
-            .getIdToken()
-            .then(async (idTok) => {
+          try {
+            const idTok = await auth.currentUser.getIdToken();
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 5000);
+            try {
               const upRes = await fetch('/api/auth/update-profile', {
                 method: 'POST',
                 headers: buildAuthHeaders(idTok, { 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ userId: user.id, updates }),
+                signal: controller.signal,
               });
               const upData = await upRes.json().catch(() => null);
               syncRefreshedSessionToken(upRes, upData?.sessionToken);
-            })
-            .catch(() => {});
+            } finally {
+              clearTimeout(timer);
+            }
+          } catch {
+            // Firestore update succeeded; ignore transient backend sync failure
+          }
         }
         return mergedProfile;
       } catch (err: any) {

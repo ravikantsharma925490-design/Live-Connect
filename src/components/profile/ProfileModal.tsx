@@ -29,6 +29,10 @@ import {
   Share2,
 } from 'lucide-react';
 import { ShareProfileModal } from './ShareProfileModal';
+import {
+  fetchResolvedProfileForLink,
+  getProfileShareUrl,
+} from '@/src/lib/profileShare';
 import { Profile, SelfProfileMeta, UserRelationStatus } from '@/src/types';
 import { cn, formatJoinedYear } from '@/src/lib/utils';
 import { checkUsernameAvailability } from '@/src/hooks/useAuth';
@@ -117,7 +121,12 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   onOpenQrScanner,
 }) => {
   const { t } = useLanguage();
-  const targetUser = viewingProfile || currentUser;
+  const [freshViewingProfile, setFreshViewingProfile] = useState<Profile | null>(viewingProfile || null);
+  useEffect(() => {
+    setFreshViewingProfile(viewingProfile || null);
+  }, [viewingProfile]);
+
+  const targetUser = freshViewingProfile || currentUser;
   const isEditingSelf = Boolean(currentUser && (!viewingProfile || viewingProfile.id === currentUser.id));
   const isTargetOnline = isEditingSelf ? true : isUserOnline ? isUserOnline(targetUser) : Boolean(targetUser?.is_online);
 
@@ -346,6 +355,21 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     }
     prevOpenRef.current = isOpen;
   }, [currentUser?.id, isEditingSelf, isOpen, selfMeta?.phoneNumber, selfMeta?.age]);
+
+  useEffect(() => {
+    if (!isOpen || isEditingSelf || !viewingProfile?.id) return;
+    let cancelled = false;
+    void fetchResolvedProfileForLink(viewingProfile.id, currentUser).then((res) => {
+      if (!cancelled && res.available && res.profile) {
+        setFreshViewingProfile((prev) =>
+          prev && prev.id === res.profile!.id ? { ...prev, ...res.profile } : res.profile!
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isEditingSelf, viewingProfile?.id, currentUser]);
 
   if (!isOpen || !targetUser) return null;
 
@@ -892,6 +916,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     )}
                   >
                     {usernameFeedback}
+                  </p>
+                )}
+                {username.trim().length >= 3 && (
+                  <p className="text-[11px] mt-1 ps-1 font-mono text-neutral-400 dark:text-neutral-500 truncate">
+                    {getProfileShareUrl({
+                      username: username.trim().toLowerCase().replace(/[^a-z0-9_]/g, ''),
+                      userId: currentUser?.id,
+                    })}
                   </p>
                 )}
               </div>

@@ -65,6 +65,7 @@ export const FollowButton: React.FC<FollowButtonProps> = ({
       console.error('Follow action failed:', err);
     } finally {
       setLoading(false);
+      setIsHovered(false);
     }
   };
 

@@ -15,6 +15,7 @@ import { WebRTCP2PSession } from '@/src/lib/webrtc/p2p-session';
 import { audioTones } from '@/src/lib/audio-tones';
 import { notificationService } from '@/src/lib/notification-service';
 import { Call, CallType, Profile, ActiveCallState, ConnectionState } from '@/src/types';
+import type { EndedCallSummary } from '@/src/components/calls/CallEndedPanel';
 import { recordCallInHistory, updateCallInHistory } from './useCallHistory';
 import { insertCallLogIntoChat, formatCallDurationText } from '@/src/lib/callChatLog';
 import { admobService } from '@/src/lib/admob/admob-service';
@@ -99,6 +100,7 @@ export const HD_CALL_VIDEO_CONSTRAINTS: MediaTrackConstraints = {
 export function useCall(currentUser?: Profile | null) {
   const [incomingCall, setIncomingCall] = useState<Call | null>(null);
   const [activeCallState, setActiveCallState] = useState<ActiveCallState | null>(null);
+  const [endedCallSummary, setEndedCallSummary] = useState<EndedCallSummary | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>(ConnectionState.Disconnected);
   const [callError, setCallError] = useState<string | null>(null);
 
@@ -107,6 +109,16 @@ export function useCall(currentUser?: Profile | null) {
 
   const activeCallStateRef = useRef<ActiveCallState | null>(null);
   activeCallStateRef.current = activeCallState;
+
+  const lastPublishedEndedCallIdRef = useRef<string | null>(null);
+  const publishEndedCallSummary = useCallback((summary: EndedCallSummary) => {
+    if (!summary.callId || lastPublishedEndedCallIdRef.current === summary.callId) return;
+    lastPublishedEndedCallIdRef.current = summary.callId;
+    setEndedCallSummary(summary);
+  }, []);
+  const dismissEndedCall = useCallback(() => {
+    setEndedCallSummary(null);
+  }, []);
 
   const incomingCallRef = useRef<Call | null>(null);
   incomingCallRef.current = incomingCall;
@@ -543,22 +555,42 @@ export function useCall(currentUser?: Profile | null) {
           });
         }
         if (activeCallStateRef.current && activeCallStateRef.current.call.id === data.callId) {
+          const closingActive = activeCallStateRef.current;
           const wasConnected =
-            activeCallStateRef.current.status === 'connected' ||
-            (activeCallStateRef.current.durationSeconds || 0) > 0;
+            closingActive.status === 'connected' ||
+            (closingActive.durationSeconds || 0) > 0;
           const callId = data.callId;
           audioTones.playCallEndedSound();
           const durationSecs =
             typeof data.duration === 'number'
               ? data.duration
-              : activeCallStateRef.current.durationSeconds || 0;
+              : closingActive.durationSeconds || 0;
           const durationFormatted = formatCallDurationText(durationSecs);
+          activeCallStateRef.current = null;
           await cleanupMediaSession();
           setActiveCallState(null);
           updateCallInHistory(currentUser.id, data.callId, {
             status: 'ended',
             ended_at: new Date().toISOString(),
             durationFormatted: durationFormatted || 'Call ended',
+          });
+
+          const terminalStatus: EndedCallSummary['status'] =
+            data.type === 'CALL_REJECTED'
+              ? 'rejected'
+              : data.type === 'CALL_CANCELLED'
+                ? 'cancelled'
+                : wasConnected
+                  ? 'ended'
+                  : 'missed';
+
+          publishEndedCallSummary({
+            callId,
+            peer: closingActive.peer,
+            callType: closingActive.call.call_type,
+            durationSeconds: durationSecs,
+            status: terminalStatus,
+            endedAt: Date.now(),
           });
 
           if (wasConnected) {
@@ -784,6 +816,7 @@ export function useCall(currentUser?: Profile | null) {
           } else if (TERMINAL_CALL_STATUSES.includes(d.status)) {
             const wasConnected =
               currentActive.status === 'connected' || (currentActive.durationSeconds || 0) > 0;
+            activeCallStateRef.current = null;
             audioTones.playCallEndedSound();
             await cleanupMediaSession();
             setActiveCallState(null);
@@ -811,6 +844,28 @@ export function useCall(currentUser?: Profile | null) {
                 isMissed: isMissedStatus,
                 durationFormatted,
               }).catch(() => {});
+
+              const summaryStatus: EndedCallSummary['status'] =
+                d.status === 'rejected'
+                  ? 'rejected'
+                  : d.status === 'cancelled'
+                    ? 'cancelled'
+                    : d.status === 'missed'
+                      ? 'missed'
+                      : d.status === 'failed'
+                        ? 'failed'
+                        : wasConnected
+                          ? 'ended'
+                          : 'missed';
+
+              publishEndedCallSummary({
+                callId,
+                peer: currentActive.peer,
+                callType: currentActive.call.call_type,
+                durationSeconds: durationSecs,
+                status: summaryStatus,
+                endedAt: Date.now(),
+              });
             }
 
             if (wasConnected && d.status === 'ended') {
@@ -868,6 +923,7 @@ export function useCall(currentUser?: Profile | null) {
             } else if (data.exists && ['rejected', 'ended', 'cancelled', 'missed'].includes(data.status)) {
               const wasConnected =
                 currentActive.status === 'connected' || (currentActive.durationSeconds || 0) > 0;
+              activeCallStateRef.current = null;
               audioTones.playCallEndedSound();
               cleanupMediaSession();
               setActiveCallState(null);
@@ -896,6 +952,26 @@ export function useCall(currentUser?: Profile | null) {
                     isMissed: isMissedStatus,
                     durationFormatted,
                   }).catch(() => {});
+
+                  const summaryStatus: EndedCallSummary['status'] =
+                    data.status === 'rejected'
+                      ? 'rejected'
+                      : data.status === 'cancelled'
+                        ? 'cancelled'
+                        : data.status === 'missed'
+                          ? 'missed'
+                          : wasConnected
+                            ? 'ended'
+                            : 'missed';
+
+                  publishEndedCallSummary({
+                    callId,
+                    peer: currentActive.peer,
+                    callType: currentActive.call.call_type,
+                    durationSeconds: durationSecs,
+                    status: summaryStatus,
+                    endedAt: Date.now(),
+                  });
                 }
 
                 if (wasConnected && data.status === 'ended') {
@@ -970,6 +1046,7 @@ export function useCall(currentUser?: Profile | null) {
         updated_at: new Date().toISOString(),
       };
 
+      setEndedCallSummary(null);
       setActiveCallState({
         call: newCall,
         peer: peerProfile,
@@ -1121,8 +1198,17 @@ export function useCall(currentUser?: Profile | null) {
           durationFormatted: 'No answer',
         }).catch(() => {});
 
+        activeCallStateRef.current = null;
         await cleanupMediaSession();
         setActiveCallState(null);
+        publishEndedCallSummary({
+          callId: newCall.id,
+          peer: peerProfile,
+          callType: newCall.call_type,
+          durationSeconds: 0,
+          status: 'missed',
+          endedAt: Date.now(),
+        });
       }, 45000);
     } catch (err: any) {
       console.error('Call initialization error:', err);
@@ -1167,6 +1253,7 @@ export function useCall(currentUser?: Profile | null) {
       isFrontCamera: true,
       durationSeconds: 0,
     };
+    setEndedCallSummary(null);
     setActiveCallState(initialActiveState);
     activeCallStateRef.current = initialActiveState;
 
@@ -1290,6 +1377,7 @@ export function useCall(currentUser?: Profile | null) {
     if (!currentActive) return;
     const callToCancel = currentActive.call;
 
+    activeCallStateRef.current = null;
     setActiveCallState(null);
     audioTones.stop();
     audioTones.playCallEndedSound();
@@ -1299,6 +1387,17 @@ export function useCall(currentUser?: Profile | null) {
     }
 
     cleanupMediaSession();
+
+    if (currentActive.peer) {
+      publishEndedCallSummary({
+        callId: callToCancel.id,
+        peer: currentActive.peer,
+        callType: callToCancel.call_type,
+        durationSeconds: 0,
+        status: 'cancelled',
+        endedAt: Date.now(),
+      });
+    }
 
     if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {
       await safeUpdateFirestoreCall(callToCancel.id, {
@@ -1361,6 +1460,7 @@ export function useCall(currentUser?: Profile | null) {
       callDuration > 0 || currentActive.status === 'connected' || connectionState === ConnectionState.Connected;
     const isMissed = !isAnswered;
 
+    activeCallStateRef.current = null;
     setActiveCallState(null);
     audioTones.stop();
     audioTones.playCallEndedSound();
@@ -1370,6 +1470,17 @@ export function useCall(currentUser?: Profile | null) {
     }
 
     cleanupMediaSession();
+
+    if (currentActive.peer) {
+      publishEndedCallSummary({
+        callId: callToEnd.id,
+        peer: currentActive.peer,
+        callType: callToEnd.call_type,
+        durationSeconds: callDuration,
+        status: isMissed ? 'missed' : 'ended',
+        endedAt: Date.now(),
+      });
+    }
 
     if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {
       await safeUpdateFirestoreCall(callToEnd.id, {
@@ -1570,6 +1681,7 @@ export function useCall(currentUser?: Profile | null) {
   return {
     incomingCall,
     activeCallState,
+    endedCallSummary,
     connectionState,
     callError,
     localVideoRef,
@@ -1580,6 +1692,7 @@ export function useCall(currentUser?: Profile | null) {
     rejectCall,
     cancelCall,
     endCall,
+    dismissEndedCall,
     toggleMicrophone,
     toggleCamera,
     switchCamera,

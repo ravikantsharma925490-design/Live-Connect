@@ -1097,19 +1097,33 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     if (!otherUser || !currentUser || followLoading) return;
     setFollowLoading(true);
     try {
-      setLocalFollowed(true);
       if (onFollow) {
-        await onFollow(otherUser);
+        const ok = await onFollow(otherUser);
+        if (ok === false) {
+          onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+          return;
+        }
       }
       if (isFirebaseSessionActive(currentUser.id)) {
         const followData = onFollow
           ? await fetchRelationStatusFs(currentUser.id, otherUser.id)
           : await followUserFs(currentUser.id, otherUser.id, currentUser, otherUser);
+        const nowFollowing =
+          'isFollowing' in followData
+            ? Boolean(followData.isFollowing)
+            : !Boolean(followData.requested);
+        const nowRequested =
+          'isRequested' in followData
+            ? Boolean(followData.isRequested)
+            : 'requested' in followData
+              ? Boolean(followData.requested)
+              : false;
         const wasFollowed = Boolean(
           followData.isFollowedBy ||
           relationStatus?.isFollowedBy ||
           liveRelation?.isFollowedBy
         );
+        setLocalFollowed(nowFollowing);
         setLiveRelation((prev) => ({
           ...(prev || {
             isBlockedByMe: false,
@@ -1118,9 +1132,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             followersCount: 0,
             followingCount: 0,
           }),
-          isFollowing: true,
+          isFollowing: nowFollowing,
+          isRequested: nowRequested,
           isFollowedBy: wasFollowed,
-          isMutual: Boolean(followData.isMutual || wasFollowed),
+          isMutual: nowFollowing && Boolean(followData.isMutual || wasFollowed),
         }));
       } else {
         const res = await fetch('/api/relations/follow', {

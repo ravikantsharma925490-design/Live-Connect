@@ -125,7 +125,7 @@ export const LegalModal: React.FC<LegalModalProps> = ({
                   4. Infrastructure, Media &amp; Third-Party Services
                 </h3>
                 <p>
-                  LiveConnect relies on Firebase Authentication &amp; Cloud Firestore, backend APIs, Cloudinary media storage, SMTP email delivery (for sign-up OTPs and password reset links), WebRTC peer-to-peer calling, and Google AdMob for advertisements. Your use of the app is subject to standard compliance with these infrastructure providers.
+                  LiveConnect relies on Firebase Authentication &amp; Cloud Firestore, backend APIs, Cloudinary media storage, SMTP email delivery (for sign-up OTPs and password reset links), WebRTC peer-to-peer calling, and Google AdMob or third-party ad providers (which may show ads on the call-ended screen using cookies or similar technologies, without receiving chat or personal profile data). Your use of the app is subject to standard compliance with these providers. For ad issues or questions, contact supportliveconnect@gmail.com.
                 </p>
               </div>
 
@@ -181,7 +181,7 @@ export const LegalModal: React.FC<LegalModalProps> = ({
                   4. Advertising, Controls &amp; Permanent Deletion
                 </h3>
                 <p>
-                  Google AdMob may display ads in supported builds according to Google privacy policies. Inside LiveConnect, you can toggle Private Account mode, manage online status and Find Friends visibility, block or report users, and permanently erase your account and associated records at any time.
+                  LiveConnect may show third-party ads on the post-call (&quot;Call ended&quot;) screen (or via Google AdMob in mobile builds). Ad providers may use cookies or similar technologies to deliver and measure ads, while no chat content or personal profile data is shared with advertisers. For ad inquiries, contact supportliveconnect@gmail.com or Help Center &rarr; Contact Support. Inside LiveConnect, you can also toggle Private Account mode, manage Find Friends visibility, block or report users, and permanently erase your account at any time.
                 </p>
               </div>
             </>

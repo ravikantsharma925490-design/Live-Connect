@@ -48,13 +48,14 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
     { id: 'suspension-termination', label: '11. Account Suspension & Termination', icon: ShieldAlert },
     { id: 'intellectual-property', label: '12. Intellectual Property', icon: Scale },
     { id: 'third-party-services', label: '13. Third-Party Services', icon: ExternalLink },
-    { id: 'service-availability', label: '14. Service Availability', icon: Server },
-    { id: 'disclaimer', label: '15. Disclaimer', icon: AlertTriangle },
-    { id: 'limitation-liability', label: '16. Limitation of Liability', icon: Scale },
-    { id: 'account-deletion', label: '17. Account Deletion', icon: Trash2 },
-    { id: 'changes-terms', label: '18. Changes to Terms', icon: FileText },
-    { id: 'family-group-rules', label: '19. Family Group Rules', icon: Users },
-    { id: 'contact-us', label: '20. Contact Us', icon: Mail },
+    { id: 'advertising', label: '14. Advertising', icon: FileCheck2 },
+    { id: 'service-availability', label: '15. Service Availability', icon: Server },
+    { id: 'disclaimer', label: '16. Disclaimer', icon: AlertTriangle },
+    { id: 'limitation-liability', label: '17. Limitation of Liability', icon: Scale },
+    { id: 'account-deletion', label: '18. Account Deletion', icon: Trash2 },
+    { id: 'changes-terms', label: '19. Changes to Terms', icon: FileText },
+    { id: 'family-group-rules', label: '20. Family Group Rules', icon: Users },
+    { id: 'contact-us', label: '21. Contact Us', icon: Mail },
   ];
 
   const scrollToSection = (id: string) => {
@@ -412,12 +413,27 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 14: Service Availability */}
+            {/* Section 14: Advertising */}
+            <section id="advertising" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
+              <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
+                <FileCheck2 className="w-5 h-5" />
+                <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
+                  14. Advertising
+                </h3>
+              </div>
+              <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
+                <p>
+                  LiveConnect may display third-party advertisements on the post-call (&quot;Call ended&quot;) screen to support operating costs. Advertising providers may use cookies or similar technologies inside an isolated frame to serve and measure ads, while no chat content or personal profile data is shared with advertisers. External websites linked from ads are governed by their own terms and privacy policies. To report an ad issue or contact support, use the in-app <strong>Report ad</strong> option, <strong>Help Center &rarr; Contact Support</strong>, or email <a href="mailto:supportliveconnect@gmail.com" className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline">supportliveconnect@gmail.com</a>.
+                </p>
+              </div>
+            </section>
+
+            {/* Section 15: Service Availability */}
             <section id="service-availability" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
                 <Server className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  14. Service Availability &amp; Modifications
+                  15. Service Availability &amp; Modifications
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
@@ -427,12 +443,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 15: Disclaimer */}
+            {/* Section 16: Disclaimer */}
             <section id="disclaimer" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-amber-600 dark:text-amber-400">
                 <AlertTriangle className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  15. Disclaimer of Warranties
+                  16. Disclaimer of Warranties
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
@@ -448,12 +464,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 16: Limitation of Liability */}
+            {/* Section 17: Limitation of Liability */}
             <section id="limitation-liability" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
                 <Scale className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  16. Limitation of Liability
+                  17. Limitation of Liability
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
@@ -463,12 +479,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 17: Account Deletion */}
+            {/* Section 18: Account Deletion */}
             <section id="account-deletion" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-rose-600 dark:text-rose-400">
                 <Trash2 className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  17. Account Deletion &amp; Termination by User
+                  18. Account Deletion &amp; Termination by User
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
@@ -478,12 +494,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 18: Changes to Terms */}
+            {/* Section 19: Changes to Terms */}
             <section id="changes-terms" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
                 <FileText className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  18. Changes to Terms of Use
+                  19. Changes to Terms of Use
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
@@ -493,12 +509,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 19: Family Group Rules */}
+            {/* Section 20: Family Group Rules */}
             <section id="family-group-rules" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
                 <Users className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  19. Family Group Rules
+                  20. Family Group Rules
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
@@ -514,12 +530,12 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 20: Contact Us */}
+            {/* Section 21: Contact Us */}
             <section id="contact-us" className="p-6 md:p-8 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
               <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
                 <Mail className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  20. Contact Us &amp; Inquiries
+                  21. Contact Us &amp; Inquiries
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-3">

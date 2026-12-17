@@ -726,32 +726,77 @@ export async function updateUserProfileDocsFs(
   const restPublicData: Record<string, unknown> = {};
   const publicServerTsFields: string[] = ['updatedAt'];
 
+  let committedNewUsername: string | null = null;
   if (updates.username !== undefined) {
     const newUsername = sanitizeUsername(updates.username);
     if (!FIREBASE_CONSTRAINTS.USERNAME_REGEX.test(newUsername)) {
       throw new Error('Username must be 3-32 characters (letters, numbers, underscores).');
     }
-    if (currentProfile?.username && newUsername !== currentProfile.username) {
+    committedNewUsername = newUsername;
+
+    let rawOldUsername = currentProfile?.username || '';
+    if (!rawOldUsername) {
+      try {
+        const currentPubSnap = await getDocDataWithRestFallback(path, 'public_profiles', userId);
+        if (currentPubSnap.exists && currentPubSnap.data?.username) {
+          rawOldUsername = String(currentPubSnap.data.username);
+        }
+      } catch {
+        // Ignore lookup error
+      }
+    }
+    const oldUsername = rawOldUsername ? sanitizeUsername(rawOldUsername) : '';
+
+    if (newUsername !== oldUsername) {
       const check = await checkUsernameAvailabilityFs(newUsername, userId);
       if (!check.available) {
         throw new Error(check.message || 'Username is already taken.');
       }
-      batch.delete(doc(db, 'usernames', currentProfile.username));
-      batch.set(doc(db, 'usernames', newUsername), {
-        uid: userId,
-        username: newUsername,
-        createdAt: serverTimestamp(),
-      });
-      restOps.push({
-        type: 'delete',
-        path: `usernames/${currentProfile.username}`,
-      });
-      restOps.push({
-        type: 'set',
-        path: `usernames/${newUsername}`,
-        data: { uid: userId, username: newUsername },
-        serverTimestampFields: ['createdAt'],
-      });
+
+      if (oldUsername && FIREBASE_CONSTRAINTS.USERNAME_REGEX.test(oldUsername)) {
+        try {
+          const oldClaim = await getDocDataWithRestFallback(
+            `usernames/${oldUsername}`,
+            'usernames',
+            oldUsername
+          );
+          if (oldClaim.exists && oldClaim.data?.uid === userId) {
+            batch.delete(doc(db, 'usernames', oldUsername));
+            restOps.push({
+              type: 'delete',
+              path: `usernames/${oldUsername}`,
+            });
+          }
+        } catch {
+          // Skip deleting old claim if unreadable/missing
+        }
+      }
+
+      let newClaimExistsForSelf = false;
+      try {
+        const newClaim = await getDocDataWithRestFallback(
+          `usernames/${newUsername}`,
+          'usernames',
+          newUsername
+        );
+        newClaimExistsForSelf = Boolean(newClaim.exists && newClaim.data?.uid === userId);
+      } catch {
+        newClaimExistsForSelf = false;
+      }
+
+      if (!newClaimExistsForSelf) {
+        batch.set(doc(db, 'usernames', newUsername), {
+          uid: userId,
+          username: newUsername,
+          createdAt: serverTimestamp(),
+        });
+        restOps.push({
+          type: 'set',
+          path: `usernames/${newUsername}`,
+          data: { uid: userId, username: newUsername },
+          serverTimestampFields: ['createdAt'],
+        });
+      }
     }
     publicPatch.username = newUsername;
     restPublicData.username = newUsername;
@@ -836,6 +881,12 @@ export async function updateUserProfileDocsFs(
   const refreshed = await fetchPublicProfileFs(userId);
   if (!refreshed) {
     throw new Error('Failed to reload updated profile.');
+  }
+  if (committedNewUsername && refreshed.username !== committedNewUsername) {
+    return {
+      ...refreshed,
+      username: committedNewUsername,
+    };
   }
   return refreshed;
 }
@@ -1130,21 +1181,31 @@ export async function followUserFs(
   }
 
   let isTargetPrivate = Boolean(targetMeta?.is_private);
-  if (targetMeta?.is_private === undefined) {
-    const targetSnap = await getDocDataWithRestFallback(
-      `public_profiles/${targetUserId}`,
-      'public_profiles',
-      targetUserId
-    ).catch(() => ({ exists: false, data: undefined }));
-    if (targetSnap.exists && targetSnap.data) {
-      isTargetPrivate = Boolean(targetSnap.data.isPrivate ?? targetSnap.data.is_private);
-    }
+  const targetSnap = await getDocDataWithRestFallback(
+    `public_profiles/${targetUserId}`,
+    'public_profiles',
+    targetUserId
+  ).catch(() => ({ exists: false, data: undefined }));
+  if (targetSnap.exists && targetSnap.data) {
+    isTargetPrivate = Boolean(targetSnap.data.isPrivate ?? targetSnap.data.is_private);
+  } else if (!targetSnap.exists && !rel.isFollowing) {
+    throw new Error('This profile is unavailable.');
   }
 
   const actorName = userMeta?.display_name || userMeta?.username || 'Someone';
 
   // If target account is private and viewer isn't already following, create a pending follow request instead
   if (isTargetPrivate && !rel.isFollowing) {
+    if (rel.isRequested) {
+      return {
+        requested: true,
+        isFollowedBy: rel.isFollowedBy,
+        isMutual: false,
+        conversationId: null,
+        conversation: null,
+      };
+    }
+
     const reqId = `${userId}_${targetUserId}`;
     const reqPath = `follow_requests/${reqId}`;
     const reqPayload = {
@@ -1206,32 +1267,36 @@ export async function followUserFs(
   const path = `follows/${followId}`;
 
   try {
-    const followData = {
-      id: followId,
-      followerId: userId,
-      followingId: targetUserId,
-    };
-    try {
-      await setDoc(doc(db, 'follows', followId), {
-        ...followData,
-        createdAt: serverTimestamp(),
-      });
-    } catch (writeErr) {
-      if (isOfflineOrUnavailableError(writeErr)) {
-        await restCommitWrites([
-          {
-            type: 'set',
-            path,
-            data: followData,
-            serverTimestampFields: ['createdAt'],
-          },
-        ]);
-      } else {
-        throw writeErr;
+    if (!rel.isFollowing) {
+      const followData = {
+        id: followId,
+        followerId: userId,
+        followingId: targetUserId,
+      };
+      try {
+        await setDoc(doc(db, 'follows', followId), {
+          ...followData,
+          createdAt: serverTimestamp(),
+        });
+      } catch (writeErr) {
+        if (isOfflineOrUnavailableError(writeErr)) {
+          await restCommitWrites([
+            {
+              type: 'set',
+              path,
+              data: followData,
+              serverTimestampFields: ['createdAt'],
+            },
+          ]);
+        } else {
+          throw writeErr;
+        }
       }
     }
 
-    await deleteDoc(doc(db, 'follow_requests', followId)).catch(() => {});
+    if (rel.isRequested) {
+      await deleteDoc(doc(db, 'follow_requests', followId)).catch(() => {});
+    }
 
     let isFollowedBy = false;
     const reverseSnap = await getDoc(doc(db, 'follows', `${targetUserId}_${userId}`)).catch(() => null);
@@ -1314,6 +1379,10 @@ export async function cancelFollowRequestFs(requesterId: string, targetUserId: s
   const reqId = `${requesterId}_${targetUserId}`;
   const path = `follow_requests/${reqId}`;
   try {
+    const existing = await getDocDataWithRestFallback(path, 'follow_requests', reqId).catch(() => ({
+      exists: false,
+    }));
+    if (!existing.exists) return;
     await deleteDoc(doc(db, 'follow_requests', reqId));
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
@@ -1437,8 +1506,25 @@ export async function unfollowUserFs(userId: string, targetUserId: string): Prom
   const followId = `${userId}_${targetUserId}`;
   const path = `follows/${followId}`;
   try {
-    await deleteDoc(doc(db, 'follows', followId));
+    const existing = await getDocDataWithRestFallback(path, 'follows', followId).catch(() => ({
+      exists: false,
+    }));
+    if (existing.exists) {
+      await deleteDoc(doc(db, 'follows', followId));
+    }
+    const existingReq = await getDocDataWithRestFallback(
+      `follow_requests/${followId}`,
+      'follow_requests',
+      followId
+    ).catch(() => ({ exists: false }));
+    if (existingReq.exists) {
+      await deleteDoc(doc(db, 'follow_requests', followId)).catch(() => {});
+    }
   } catch (err) {
+    if (isOfflineOrUnavailableError(err)) {
+      await restCommitWrites([{ type: 'delete', path }]).catch(() => {});
+      return;
+    }
     handleFirestoreError(err, OperationType.DELETE, path);
   }
 }

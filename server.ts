@@ -9,6 +9,11 @@ import nodemailer from 'nodemailer';
 import dns from 'dns';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
+  ADS_ENABLED,
+  ADS_BANNER_HTML_DESKTOP,
+  ADS_BANNER_HTML_MOBILE,
+} from './src/config/ads';
+import {
   db,
   UPLOADS_DIR,
   generateId,
@@ -4412,7 +4417,16 @@ app.post('/api/auth/update-profile', async (req, res) => {
     });
 
     serverProfilesStore.set(targetUserId, profile);
-    registeredUsernames.set(profile.username.toLowerCase(), targetUserId);
+    const nextLower = profile.username.toLowerCase();
+    if (existing?.username && existing.username.toLowerCase() !== nextLower) {
+      registeredUsernames.delete(existing.username.toLowerCase());
+    }
+    for (const [uname, uid] of registeredUsernames.entries()) {
+      if (uid === targetUserId && uname !== nextLower) {
+        registeredUsernames.delete(uname);
+      }
+    }
+    registeredUsernames.set(nextLower, targetUserId);
 
     const headerSessTok =
       typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
@@ -7932,7 +7946,39 @@ app.get('/api/users/profile/:userId', async (req, res) => {
         }
 
         if (fsPub && (viewerId === resolvedUserId || viewerIsMod || fsPub.isPublic !== false)) {
+          const fsUsername = String(fsPub.username || 'user');
+          const fsDisplayName = String(fsPub.displayName || fsPub.display_name || fsUsername || 'User');
+          const fsAvatarUrl = fsPub.avatarUrl ?? fsPub.avatar_url ?? null;
           const isPrivate = Boolean(fsPub.isPrivate ?? fsPub.is_private);
+
+          // Keep SQLite + in-memory username registry synced with the latest Firestore profile
+          try {
+            const existingRow = db.prepare('SELECT id, username FROM profiles WHERE id = ? LIMIT 1').get(resolvedUserId) as
+              | { id: string; username?: string }
+              | undefined;
+            if (!existingRow || (existingRow.username || '').toLowerCase() !== fsUsername.toLowerCase()) {
+              upsertProfile({
+                id: resolvedUserId,
+                username: fsUsername,
+                display_name: fsDisplayName,
+                avatar_url: fsAvatarUrl,
+                bio: fsPub.bio ?? null,
+                gender: fsPub.gender || null,
+                country: fsPub.country || null,
+                is_private: isPrivate,
+                is_verified: Boolean(fsPub.isVerified ?? fsPub.is_verified),
+              });
+              for (const [uname, uid] of registeredUsernames.entries()) {
+                if (uid === resolvedUserId && uname !== fsUsername.toLowerCase()) {
+                  registeredUsernames.delete(uname);
+                }
+              }
+              registeredUsernames.set(fsUsername.toLowerCase(), resolvedUserId);
+            }
+          } catch {
+            // Non-fatal SQLite sync error
+          }
+
           let fsFollows = false;
           if (isPrivate && viewerId && viewerId !== resolvedUserId) {
             const fDoc = await fsRestGetDoc(fbToken, `follows/${viewerId}_${resolvedUserId}`).catch(() => null);
@@ -7947,9 +7993,9 @@ app.get('/api/users/profile/:userId', async (req, res) => {
           const nowIso = new Date().toISOString();
           const safeProfile = {
             id: resolvedUserId,
-            username: String(fsPub.username || 'user'),
-            display_name: String(fsPub.displayName || fsPub.display_name || fsPub.username || 'User'),
-            avatar_url: fsPub.avatarUrl ?? fsPub.avatar_url ?? null,
+            username: fsUsername,
+            display_name: fsDisplayName,
+            avatar_url: fsAvatarUrl,
             bio: viewerCanSeeFull ? (fsPub.bio ?? 'Hey there! I am using LiveConnect.') : null,
             gender: viewerCanSeeFull ? (fsPub.gender || null) : null,
             country: viewerCanSeeFull ? (fsPub.country || null) : null,
@@ -7972,7 +8018,47 @@ app.get('/api/users/profile/:userId', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const resolvedUserId = rawRow.id;
+    let activeRow = rawRow;
+    const resolvedUserId = activeRow.id;
+    const matchedByUsername = activeRow.id !== rawIdentifier;
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    if (fbToken) {
+      const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${resolvedUserId}`).catch(() => null);
+      if (fsPub) {
+        const fsUsername = fsPub.username ? String(fsPub.username).trim() : '';
+        if (fsUsername && fsUsername.toLowerCase() !== (activeRow.username || '').toLowerCase()) {
+          upsertProfile({
+            id: resolvedUserId,
+            username: fsUsername,
+            display_name: String(fsPub.displayName || fsPub.display_name || activeRow.display_name || fsUsername),
+            avatar_url: fsPub.avatarUrl !== undefined ? fsPub.avatarUrl : activeRow.avatar_url,
+            bio: fsPub.bio !== undefined ? fsPub.bio : activeRow.bio,
+            gender: fsPub.gender !== undefined ? fsPub.gender : activeRow.gender,
+            country: fsPub.country !== undefined ? fsPub.country : activeRow.country,
+            is_private: fsPub.isPrivate !== undefined ? Boolean(fsPub.isPrivate) : Boolean(activeRow.is_private),
+            is_verified: fsPub.isVerified !== undefined ? Boolean(fsPub.isVerified) : Boolean(activeRow.is_verified),
+          });
+          for (const [uname, uid] of registeredUsernames.entries()) {
+            if (uid === resolvedUserId && uname !== fsUsername.toLowerCase()) {
+              registeredUsernames.delete(uname);
+            }
+          }
+          registeredUsernames.set(fsUsername.toLowerCase(), resolvedUserId);
+
+          if (matchedByUsername && fsUsername.toLowerCase() !== rawIdentifier.toLowerCase()) {
+            return res.status(404).json({ error: 'User not found' });
+          }
+
+          const refreshedRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(resolvedUserId) as unknown as
+            | DbProfileRow
+            | undefined;
+          if (refreshedRow) {
+            activeRow = refreshedRow;
+          }
+        }
+      }
+    }
+
     if (viewerId !== resolvedUserId && !viewerIsMod && isTargetUserHidden(resolvedUserId)) {
       return res.status(404).json({ error: 'User not found' });
     }
@@ -7983,10 +8069,10 @@ app.get('/api/users/profile/:userId', async (req, res) => {
     const viewerCanSeeFull =
       viewerId === resolvedUserId ||
       viewerIsMod ||
-      !rawRow.is_private ||
+      !activeRow.is_private ||
       (viewerId ? isFollowing(viewerId, resolvedUserId) : false);
 
-    const profile = formatProfile(rawRow, { viewerCanSeeFull });
+    const profile = formatProfile(activeRow, { viewerCanSeeFull });
     const isRequested = Boolean(
       viewerId &&
         viewerId !== resolvedUserId &&
@@ -10865,6 +10951,80 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/favicon.ico', (_req, res) => {
   res.redirect(302, '/icons/favicon-32x32.png');
+});
+
+/**
+ * Allowed third-party ad-network hosts for /ad-frame ONLY (never applied globally to the app).
+ * Derived from the Adsterra banner snippets configured in src/config/ads.ts (plus any hosts
+ * dynamically extracted from ADS_BANNER_HTML_DESKTOP and ADS_BANNER_HTML_MOBILE).
+ *
+ * Allowed hosts currently configured:
+ * - https://bicea.org (Adsterra 300x250 desktop & 320x50 mobile banner script host)
+ */
+const AD_FRAME_EXPLICIT_ALLOWED_HOSTS: string[] = ['https://bicea.org'];
+
+function extractAdFrameHosts(htmlSnippet: string): string[] {
+  const hosts = new Set<string>(AD_FRAME_EXPLICIT_ALLOWED_HOSTS);
+  const urlMatches = htmlSnippet.match(/(?:https:)?\/\/([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g) || [];
+  for (const rawMatch of urlMatches) {
+    const normalized = rawMatch.startsWith('//') ? `https:${rawMatch}` : rawMatch;
+    try {
+      const parsed = new URL(normalized);
+      if (
+        parsed.protocol === 'https:' &&
+        parsed.hostname &&
+        parsed.hostname.includes('.') &&
+        !parsed.hostname.endsWith('.')
+      ) {
+        hosts.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+  return Array.from(hosts);
+}
+
+// Dedicated isolated ad-frame endpoint with its own route-scoped CSP.
+// Existing app-wide security headers remain untouched.
+app.get('/ad-frame', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  const slot = req.query?.slot === 'mobile' ? 'mobile' : 'desktop';
+  const snippet = (slot === 'mobile' ? ADS_BANNER_HTML_MOBILE : ADS_BANNER_HTML_DESKTOP).trim();
+
+  if (!ADS_ENABLED || !snippet) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'self'");
+    return res.status(204).end();
+  }
+
+  const allowedHosts = extractAdFrameHosts(`${ADS_BANNER_HTML_DESKTOP}\n${ADS_BANNER_HTML_MOBILE}`);
+  const hostList = allowedHosts.join(' ');
+  const scriptSrc = allowedHosts.length > 0 ? `'unsafe-inline' ${hostList}` : "'none'";
+  const imgSrc = allowedHosts.length > 0 ? `${hostList} data:` : "'none'";
+  const frameSrc = allowedHosts.length > 0 ? hostList : "'none'";
+  const connectSrc = allowedHosts.length > 0 ? hostList : "'none'";
+
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'none'",
+      `script-src ${scriptSrc}`,
+      `img-src ${imgSrc}`,
+      `frame-src ${frameSrc}`,
+      `connect-src ${connectSrc}`,
+      "style-src 'unsafe-inline'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "frame-ancestors 'self'",
+    ].join('; ')
+  );
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.send(
+    `<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;display:flex;align-items:center;justify-content:center;}</style></head><body>${snippet}</body></html>`
+  );
 });
 
 async function startServer() {

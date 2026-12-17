@@ -49,9 +49,10 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
     { id: 'children-privacy', label: '12. Children’s Privacy', icon: AlertTriangle },
     { id: 'cookies-analytics', label: '13. Cookies & Local Storage', icon: Server },
     { id: 'third-party', label: '14. Third-Party Services', icon: ExternalLink },
-    { id: 'changes-policy', label: '15. Changes to Privacy Policy', icon: FileText },
-    { id: 'family-groups', label: '16. Family Groups Privacy', icon: Users },
-    { id: 'contact-us', label: '17. Contact Us', icon: Mail },
+    { id: 'advertising', label: '15. Advertising', icon: Sparkles },
+    { id: 'changes-policy', label: '16. Changes to Privacy Policy', icon: FileText },
+    { id: 'family-groups', label: '17. Family Groups Privacy', icon: Users },
+    { id: 'contact-us', label: '18. Contact Us', icon: Mail },
   ];
 
   const scrollToSection = (id: string) => {
@@ -530,12 +531,33 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
             </section>
 
-            {/* Section 15: Changes to Privacy Policy */}
+            {/* Section 15: Advertising */}
+            <section id="advertising" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
+              <div className="flex items-center gap-2.5 text-blue-600 dark:text-blue-400">
+                <Sparkles className="w-5 h-5" />
+                <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
+                  15. Advertising
+                </h3>
+              </div>
+              <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
+                <p>
+                  To help keep LiveConnect free to use, the Application may occasionally display third-party advertisements on the post-call (&quot;Call ended&quot;) screen after eligible completed calls. Ads are never displayed during active calls, inside your chats, or on login, settings, or security screens.
+                </p>
+                <p>
+                  Third-party ad providers may use cookies, device identifiers, or similar technologies within their own isolated frame to deliver and measure advertisements. LiveConnect never shares your chat content, call audio/video, user identifiers, phone numbers, or personal profile data with advertisers.
+                </p>
+                <p>
+                  If you encounter an inappropriate or broken advertisement, or have questions about advertising practices, please report it via the in-app <strong>Report ad</strong> option, <strong>Help Center &rarr; Contact Support</strong>, or by emailing <a href="mailto:supportliveconnect@gmail.com" className="text-blue-600 dark:text-blue-400 font-semibold hover:underline">supportliveconnect@gmail.com</a>.
+                </p>
+              </div>
+            </section>
+
+            {/* Section 16: Changes to Privacy Policy */}
             <section id="changes-policy" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-blue-600 dark:text-blue-400">
                 <FileText className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  15. Changes to this Privacy Policy
+                  16. Changes to this Privacy Policy
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
@@ -548,12 +570,12 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
             </section>
 
-            {/* Section 16: Family Groups Privacy */}
+            {/* Section 17: Family Groups Privacy */}
             <section id="family-groups" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-blue-600 dark:text-blue-400">
                 <Users className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  16. Family Groups Privacy
+                  17. Family Groups Privacy
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
@@ -569,12 +591,12 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
             </section>
 
-            {/* Section 17: Contact Us */}
+            {/* Section 18: Contact Us */}
             <section id="contact-us" className="p-6 md:p-8 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
               <div className="flex items-center gap-2.5 text-blue-600 dark:text-blue-400">
                 <Mail className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  17. Contact Us &amp; Support
+                  18. Contact Us &amp; Support
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-3">

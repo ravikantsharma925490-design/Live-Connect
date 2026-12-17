@@ -28,6 +28,9 @@ interface SupportTicketItem {
 interface SupportTicketsModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialView?: 'list' | 'new';
+  initialCategory?: string;
+  initialSubject?: string;
 }
 
 const TICKET_CATEGORIES = [
@@ -37,16 +40,22 @@ const TICKET_CATEGORIES = [
   { id: 'feedback', label: 'Feedback & Suggestion' },
 ];
 
-export const SupportTicketsModal: React.FC<SupportTicketsModalProps> = ({ isOpen, onClose }) => {
-  const [view, setView] = useState<'list' | 'new' | 'detail'>('list');
+export const SupportTicketsModal: React.FC<SupportTicketsModalProps> = ({
+  isOpen,
+  onClose,
+  initialView = 'list',
+  initialCategory = 'problem',
+  initialSubject = '',
+}) => {
+  const [view, setView] = useState<'list' | 'new' | 'detail'>(initialView);
   const [tickets, setTickets] = useState<SupportTicketItem[]>([]);
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // New ticket form
-  const [category, setCategory] = useState('problem');
-  const [subject, setSubject] = useState('');
+  const [category, setCategory] = useState(initialCategory);
+  const [subject, setSubject] = useState(initialSubject);
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -72,8 +81,11 @@ export const SupportTicketsModal: React.FC<SupportTicketsModalProps> = ({ isOpen
 
   useEffect(() => {
     if (!isOpen) return;
+    setView(initialView);
+    setCategory(initialCategory);
+    setSubject(initialSubject);
     void loadTickets();
-  }, [isOpen, loadTickets]);
+  }, [isOpen, initialView, initialCategory, initialSubject, loadTickets]);
 
   if (!isOpen) return null;
 
