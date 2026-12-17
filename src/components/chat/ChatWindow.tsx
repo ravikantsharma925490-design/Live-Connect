@@ -1138,24 +1138,35 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           isMutual: nowFollowing && Boolean(followData.isMutual || wasFollowed),
         }));
       } else {
-        const res = await fetch('/api/relations/follow', {
+        const authHeaders = await getAuthHeaders();
+        const res = await fetch(onFollow ? '/api/relations/status' : '/api/relations/follow', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             userId: currentUser.id,
             targetUserId: otherUser.id,
-            userMeta: currentUser,
-            targetMeta: otherUser,
+            ...(onFollow ? {} : { userMeta: currentUser, targetMeta: otherUser }),
           }),
         });
         if (res.ok) {
           const followData = await res.json();
           if (followData) {
+            const nowFollowing =
+              'isFollowing' in followData
+                ? Boolean(followData.isFollowing)
+                : !Boolean(followData.requested);
+            const nowRequested =
+              'isRequested' in followData
+                ? Boolean(followData.isRequested)
+                : 'requested' in followData
+                  ? Boolean(followData.requested)
+                  : false;
             const wasFollowed = Boolean(
               followData.isFollowedBy ||
               relationStatus?.isFollowedBy ||
               liveRelation?.isFollowedBy
             );
+            setLocalFollowed(nowFollowing);
             setLiveRelation((prev) => ({
               ...(prev || {
                 isBlockedByMe: false,
@@ -1164,11 +1175,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 followersCount: 0,
                 followingCount: 0,
               }),
-              isFollowing: true,
+              isFollowing: nowFollowing,
+              isRequested: nowRequested,
               isFollowedBy: wasFollowed,
-              isMutual: Boolean(followData.isMutual || wasFollowed),
+              isMutual: nowFollowing && Boolean(followData.isMutual || wasFollowed),
             }));
-            if (followData.isMutual && typeof window !== 'undefined') {
+            if (followData.isMutual && !onFollow && typeof window !== 'undefined') {
               window.dispatchEvent(
                 new CustomEvent('liveconnect_conversation_created', {
                   detail: {

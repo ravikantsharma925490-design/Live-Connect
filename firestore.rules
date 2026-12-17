@@ -25,7 +25,8 @@ service cloud.firestore {
     function isEmailVerified() {
       return isSignedIn() && (
         request.auth.token.email_verified == true ||
-        request.auth.token.firebase.sign_in_provider == 'password'
+        request.auth.token.firebase.sign_in_provider == 'password' ||
+        (request.auth.token.firebase.sign_in_provider == 'phone' && request.auth.token.phone_number != null)
       );
     }
 
@@ -35,6 +36,20 @@ service cloud.firestore {
 
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCompositeId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 260 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isCompositeIdParticipant(compositeId, uid) {
+      return uid is string &&
+             compositeId is string &&
+             compositeId.size() >= uid.size() + 2 &&
+             (
+               compositeId[0 : uid.size() + 1] == (uid + '_') ||
+               compositeId[compositeId.size() - uid.size() - 1 : compositeId.size()] == ('_' + uid)
+             );
     }
 
     function isOptionalString(data, field, maxLen) {
@@ -199,7 +214,7 @@ service cloud.firestore {
     function isValidFollow(data, followId) {
       return data.keys().hasAll(['id', 'followerId', 'followingId', 'createdAt']) &&
              data.keys().hasOnly(['id', 'followerId', 'followingId', 'createdAt']) &&
-             data.id == followId && isValidId(data.id) &&
+             data.id == followId && isValidCompositeId(data.id) &&
              isValidId(data.followerId) && isValidId(data.followingId) &&
              data.id == (data.followerId + '_' + data.followingId) &&
              data.followerId != data.followingId &&
@@ -213,7 +228,7 @@ service cloud.firestore {
                'requesterDisplayName', 'requesterUsername', 'requesterAvatarUrl',
                'createdAt', 'updatedAt'
              ]) &&
-             data.id == requestId && isValidId(data.id) &&
+             data.id == requestId && isValidCompositeId(data.id) &&
              isValidId(data.requesterId) && isValidId(data.targetId) &&
              data.id == (data.requesterId + '_' + data.targetId) &&
              data.requesterId != data.targetId &&
@@ -228,7 +243,7 @@ service cloud.firestore {
     function isValidBlock(data, blockId) {
       return data.keys().hasAll(['id', 'blockerId', 'blockedId', 'createdAt']) &&
              data.keys().hasOnly(['id', 'blockerId', 'blockedId', 'reason', 'createdAt']) &&
-             data.id == blockId && isValidId(data.id) &&
+             data.id == blockId && isValidCompositeId(data.id) &&
              isValidId(data.blockerId) && isValidId(data.blockedId) &&
              data.id == (data.blockerId + '_' + data.blockedId) &&
              data.blockerId != data.blockedId &&
@@ -728,17 +743,20 @@ service cloud.firestore {
 
     // Follow graph
     match /follows/{followId} {
-      allow get: if isSignedIn() && isValidId(followId) &&
-                    (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid);
+      allow get: if isSignedIn() && isValidCompositeId(followId) && (
+                    (resource == null && isCompositeIdParticipant(followId, request.auth.uid)) ||
+                    (resource != null && (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid))
+                  );
       allow list: if isSignedIn() &&
                      (resource.data.followerId == request.auth.uid || resource.data.followingId == request.auth.uid);
-      allow create: if isEmailVerified() && isValidId(followId) &&
+      allow create: if isEmailVerified() && isValidCompositeId(followId) &&
                        isValidFollow(incoming(), followId) &&
-                       exists(/databases/$(database)/documents/public_profiles/$(incoming().followingId)) &&
-                       exists(/databases/$(database)/documents/public_profiles/$(incoming().followerId)) &&
+                       incoming().createdAt == request.time &&
+                       !isBlockedPair(incoming().followerId, incoming().followingId) &&
                        (
                          (
                            incoming().followerId == request.auth.uid &&
+                           exists(/databases/$(database)/documents/public_profiles/$(incoming().followingId)) &&
                            (
                              !('isPrivate' in get(/databases/$(database)/documents/public_profiles/$(incoming().followingId)).data) ||
                              get(/databases/$(database)/documents/public_profiles/$(incoming().followingId)).data.isPrivate != true
@@ -748,45 +766,54 @@ service cloud.firestore {
                            incoming().followingId == request.auth.uid &&
                            exists(/databases/$(database)/documents/follow_requests/$(incoming().followerId + '_' + request.auth.uid))
                          )
-                       ) &&
-                       incoming().createdAt == request.time &&
-                       !isBlockedPair(incoming().followerId, incoming().followingId);
+                       );
       allow update: if false;
-      allow delete: if isSignedIn() && isValidId(followId) &&
-                       (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid);
+      allow delete: if isSignedIn() && isValidCompositeId(followId) && (
+                       (resource == null && isCompositeIdParticipant(followId, request.auth.uid)) ||
+                       (resource != null && (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid))
+                     );
     }
 
     // Pending private-account follow requests
     match /follow_requests/{requestId} {
-      allow get: if isSignedIn() && isValidId(requestId) &&
-                    (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid);
+      allow get: if isSignedIn() && isValidCompositeId(requestId) && (
+                    (resource == null && isCompositeIdParticipant(requestId, request.auth.uid)) ||
+                    (resource != null && (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid))
+                  );
       allow list: if isSignedIn() &&
                      (resource.data.requesterId == request.auth.uid || resource.data.targetId == request.auth.uid);
-      allow create: if isEmailVerified() && isValidId(requestId) &&
+      allow create: if isEmailVerified() && isValidCompositeId(requestId) &&
                        isValidFollowRequest(incoming(), requestId) &&
                        incoming().requesterId == request.auth.uid &&
                        incoming().createdAt == request.time &&
                        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
-                       !isBlockedPair(incoming().requesterId, incoming().targetId) &&
-                       exists(/databases/$(database)/documents/public_profiles/$(incoming().targetId));
+                       exists(/databases/$(database)/documents/public_profiles/$(incoming().targetId)) &&
+                       !isBlockedPair(incoming().requesterId, incoming().targetId);
       allow update: if false;
-      allow delete: if isSignedIn() && isValidId(requestId) &&
-                       (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid);
+      allow delete: if isSignedIn() && isValidCompositeId(requestId) && (
+                       (resource == null && isCompositeIdParticipant(requestId, request.auth.uid)) ||
+                       (resource != null && (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid))
+                     );
     }
 
     // Block graph
     match /blocks/{blockId} {
-      allow get: if isSignedIn() && isValidId(blockId) &&
-                    (existing().blockerId == request.auth.uid || existing().blockedId == request.auth.uid);
+      allow get: if isSignedIn() && isValidCompositeId(blockId) && (
+                    (resource == null && isCompositeIdParticipant(blockId, request.auth.uid)) ||
+                    (resource != null && (existing().blockerId == request.auth.uid || existing().blockedId == request.auth.uid))
+                  );
       allow list: if isSignedIn() &&
                      (resource.data.blockerId == request.auth.uid || resource.data.blockedId == request.auth.uid);
-      allow create: if isEmailVerified() && isValidId(blockId) &&
+      allow create: if isEmailVerified() && isValidCompositeId(blockId) &&
                        isValidBlock(incoming(), blockId) &&
                        incoming().blockerId == request.auth.uid &&
                        incoming().createdAt == request.time &&
                        exists(/databases/$(database)/documents/public_profiles/$(incoming().blockedId));
       allow update: if false;
-      allow delete: if isSignedIn() && isValidId(blockId) && existing().blockerId == request.auth.uid;
+      allow delete: if isSignedIn() && isValidCompositeId(blockId) && (
+                       (resource == null && blockId.size() >= request.auth.uid.size() + 2 && blockId[0 : request.auth.uid.size() + 1] == (request.auth.uid + '_')) ||
+                       (resource != null && existing().blockerId == request.auth.uid)
+                     );
     }
 
     // Conversations (Authoritative metadata + Master Gate membership subcollection)

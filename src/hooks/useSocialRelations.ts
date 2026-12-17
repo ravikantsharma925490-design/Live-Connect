@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { FollowRequestItem, Profile, UserRelationStatus } from '@/src/types';
 import { FollowStatus } from '@/src/components/profile/FollowButton';
@@ -14,6 +15,7 @@ import {
   saveMultipleCachedProfiles,
 } from '@/src/lib/social-cache';
 import {
+  auth,
   db,
   isFirebaseSessionActive,
 } from '@/src/lib/firebase/client';
@@ -104,6 +106,14 @@ export function useSocialRelations(currentProfile?: Profile | null) {
   const inFlightRef = useRef<Set<string>>(new Set());
   const socialBusRef = useRef<BroadcastChannel | null>(null);
   const prevHydratedUserRef = useRef<string | undefined>(currentUserId);
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid || null);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseUid(fbUser?.uid || null);
+    });
+    return () => unsub();
+  }, []);
 
   // Re-hydrate immediately when currentUserId transitions from undefined -> uid or switches user
   useEffect(() => {
@@ -496,7 +506,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         socialBusRef.current = null;
       }
     };
-  }, [currentUserId, fetchRelations]);
+  }, [currentUserId, firebaseUid, fetchRelations]);
 
   // Authorization & status checks
   const isBlocked = useCallback(
@@ -915,7 +925,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
         fetchRelations();
         return true;
-      } catch {
+      } catch (err) {
+        console.warn('Follow action failed:', err);
         followingSetRef.current = previousFollowing;
         setFollowingSet(previousFollowing);
         requestedToSetRef.current = previousRequested;
@@ -970,7 +981,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
         fetchRelations();
         return true;
-      } catch {
+      } catch (err) {
+        console.warn('Cancel follow request failed:', err);
         requestedToSetRef.current = prevRequested;
         setRequestedToSet(prevRequested);
         return false;
@@ -1059,7 +1071,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId: requesterId });
         fetchRelations();
         return true;
-      } catch {
+      } catch (err) {
+        console.warn('Respond follow request failed:', err);
         fetchRelations();
         return false;
       }
@@ -1161,7 +1174,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         socialBusRef.current?.postMessage({ type: 'UNFOLLOW_UPDATED', userId: currentUserId, targetUserId });
         fetchRelations();
         return true;
-      } catch {
+      } catch (err) {
+        console.warn('Unfollow action failed:', err);
         followingSetRef.current = previousFollowing;
         setFollowingSet(previousFollowing);
         requestedToSetRef.current = previousRequested;

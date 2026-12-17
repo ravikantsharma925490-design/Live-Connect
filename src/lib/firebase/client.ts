@@ -73,6 +73,7 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 // Blueprint constraint constants synchronized with firebase-blueprint.json & firestore.rules
 export const FIREBASE_CONSTRAINTS = {
   ID_REGEX: /^[a-zA-Z0-9_-]{1,128}$/,
+  COMPOSITE_ID_REGEX: /^[a-zA-Z0-9_-]{3,260}$/,
   USERNAME_REGEX: /^[a-z0-9_]{3,32}$/,
   MAX_DISPLAY_NAME: 80,
   MAX_AVATAR_URL: 1024,
@@ -202,4 +203,8 @@ export function sanitizeUsername(value: unknown): string {
 
 export function isValidFirestoreId(value: string): boolean {
   return FIREBASE_CONSTRAINTS.ID_REGEX.test(value);
+}
+
+export function isValidCompositeFirestoreId(value: string): boolean {
+  return FIREBASE_CONSTRAINTS.COMPOSITE_ID_REGEX.test(value);
 }
