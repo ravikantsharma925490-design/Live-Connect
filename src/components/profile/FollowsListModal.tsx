@@ -71,23 +71,15 @@ export const FollowsListModal: React.FC<FollowsListModalProps> = ({
 
       if (fRes.status === 'fulfilled' && Array.isArray(fRes.value)) {
         const fData = fRes.value;
-        const isUnreadableNonSelfZero =
-          userId !== currentUserId && fData.length === 0 && followersCount > 0;
-        if (!isUnreadableNonSelfZero) {
-          setFollowersList(fData);
-          setFollowersLoaded(true);
-          saveCachedFollowersList(userId, fData);
-        }
+        setFollowersList(fData);
+        setFollowersLoaded(true);
+        saveCachedFollowersList(userId, fData);
       }
       if (fgRes.status === 'fulfilled' && Array.isArray(fgRes.value)) {
         const fgData = fgRes.value;
-        const isUnreadableNonSelfZero =
-          userId !== currentUserId && fgData.length === 0 && followingCount > 0;
-        if (!isUnreadableNonSelfZero) {
-          setFollowingList(fgData);
-          setFollowingLoaded(true);
-          saveCachedFollowingList(userId, fgData);
-        }
+        setFollowingList(fgData);
+        setFollowingLoaded(true);
+        saveCachedFollowingList(userId, fgData);
       }
     } catch (err) {
       console.error('Error fetching list:', err);
@@ -97,7 +89,7 @@ export const FollowsListModal: React.FC<FollowsListModalProps> = ({
         setLoading(false);
       }
     }
-  }, [isOpen, userId, currentUserId, followersCount, followingCount, fetchFollowers, fetchFollowing]);
+  }, [isOpen, userId, fetchFollowers, fetchFollowing]);
 
   useEffect(() => {
     if (isOpen) {
@@ -151,6 +143,13 @@ export const FollowsListModal: React.FC<FollowsListModalProps> = ({
   const handleUnfollowItem = async (target: Profile | string) => {
     if (onUnfollow) {
       await onUnfollow(target);
+      loadData(true);
+    }
+  };
+
+  const handleCancelRequestItem = async (target: Profile | string) => {
+    if (onCancelRequest) {
+      await onCancelRequest(target);
       loadData(true);
     }
   };
@@ -310,7 +309,7 @@ export const FollowsListModal: React.FC<FollowsListModalProps> = ({
                       followStatus={status}
                       onFollow={handleFollowItem}
                       onUnfollow={handleUnfollowItem}
-                      onCancelRequest={onCancelRequest}
+                      onCancelRequest={onCancelRequest ? handleCancelRequestItem : undefined}
                       size="sm"
                     />
                   )}

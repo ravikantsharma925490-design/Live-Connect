@@ -986,6 +986,7 @@ function LiveConnectApp() {
             getUserLastSeen={getUserLastSeen}
             getRelationStatus={socialRelations.getRelationStatus}
             onFollow={socialRelations.followUser}
+            onUnfollow={socialRelations.unfollowUser}
             onCancelRequest={socialRelations.cancelFollowRequest}
             onUnblock={socialRelations.unblockUser}
             onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
@@ -1356,6 +1357,7 @@ function LiveConnectApp() {
           setReportingTarget({ user: peer, source: 'profile' });
         }}
         onOpenQrScanner={() => setIsQrScannerOpen(true)}
+        onRefreshUserRelations={socialRelations.refreshUserRelations}
       />
 
       <ReportUserModal

@@ -107,6 +107,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
   const inFlightRef = useRef<Set<string>>(new Set());
   const verifiedPublicReqCheckRef = useRef<Set<string>>(new Set());
   const socialBusRef = useRef<BroadcastChannel | null>(null);
+  const lastSyncSigRef = useRef<{ following?: string; followers?: string }>({});
   const prevHydratedUserRef = useRef<string | undefined>(currentUserId);
   const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid || null);
 
@@ -121,6 +122,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
   useEffect(() => {
     if (prevHydratedUserRef.current === currentUserId) return;
     prevHydratedUserRef.current = currentUserId;
+    lastSyncSigRef.current = {};
 
     if (!currentUserId) {
       setFollowingSet(new Set());
@@ -154,6 +156,225 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     setLoading(!(nextFollowing.size > 0 || nextFollowers.size > 0));
   }, [currentUserId]);
 
+  const fetchPublicCounts = useCallback(async () => {
+    if (!currentUserId) return;
+    try {
+      const res = await fetch('/api/relations/all-counts');
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data?.counts || typeof data.counts !== 'object') return;
+      setCountsMap((prev) => {
+        const merged: Record<string, { followers: number; following: number }> = { ...prev };
+        Object.entries(data.counts).forEach(([uId, c]: [string, any]) => {
+          if (uId === currentUserId && isFirebaseSessionActive(currentUserId)) return;
+          merged[uId] = {
+            followers: Number(c?.followers || 0),
+            following: Number(c?.following || 0),
+          };
+        });
+        if (isFirebaseSessionActive(currentUserId)) {
+          merged[currentUserId] = {
+            followers: Array.from(followerSetRef.current).filter(
+              (id) => !blockedByMeSetRef.current.has(id) && !blockedByThemSetRef.current.has(id)
+            ).length,
+            following: Array.from(followingSetRef.current).filter(
+              (id) => !blockedByMeSetRef.current.has(id) && !blockedByThemSetRef.current.has(id)
+            ).length,
+          };
+        }
+        countsMapRef.current = merged;
+        saveCachedCountsMap(currentUserId, merged);
+        return merged;
+      });
+    } catch {
+      // Non-fatal fallback
+    }
+  }, [currentUserId]);
+
+  const syncDirectionToServer = useCallback(
+    async (
+      direction: 'following' | 'followers',
+      ids: string[],
+      removedIds: string[],
+      isServerAuthoritative: boolean
+    ) => {
+      if (!currentUserId) return;
+      const sortedIds = [...ids].sort();
+      const sortedRemoved = [...removedIds].sort();
+      const sig = `${currentUserId}|${isServerAuthoritative ? 'S' : 'C'}|${sortedIds.join(',')}|-${sortedRemoved.join(',')}`;
+      if (lastSyncSigRef.current[direction] === sig) return;
+      lastSyncSigRef.current[direction] = sig;
+
+      try {
+        const authHeaders = await getAuthHeaders();
+        await fetch('/api/relations/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            userId: currentUserId,
+            ...(direction === 'following'
+              ? {
+                  following: ids,
+                  removedFollowing: removedIds,
+                  authoritativeFollowing: isServerAuthoritative,
+                }
+              : {
+                  followers: ids,
+                  removedFollowers: removedIds,
+                  authoritativeFollowers: isServerAuthoritative,
+                }),
+          }),
+        });
+      } catch {
+        // Retry allowed on next snapshot
+        lastSyncSigRef.current[direction] = undefined;
+      }
+    },
+    [currentUserId]
+  );
+
+  // Refresh live relation status & exact follower/following counts for any target user
+  const refreshUserRelations = useCallback(
+    async (targetUserId: string) => {
+      if (!currentUserId || !targetUserId) return;
+      try {
+        const authHeaders = await getAuthHeaders();
+        const isFb = isFirebaseSessionActive(currentUserId);
+        const [overviewRes, fsStatusRes, sqlStatusRes] = await Promise.all([
+          fetch('/api/relations/user-overview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ userId: targetUserId }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+          isFb && targetUserId !== currentUserId
+            ? fetchRelationStatusFs(currentUserId, targetUserId).catch(() => null)
+            : Promise.resolve(null),
+          !isFb && targetUserId !== currentUserId
+            ? fetch('/api/relations/status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...authHeaders },
+                body: JSON.stringify({ userId: currentUserId, targetUserId }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        const liveRel = fsStatusRes || sqlStatusRes;
+        if (liveRel && targetUserId !== currentUserId) {
+          let followingChanged = false;
+          const nextFollowing = new Set<string>(followingSetRef.current);
+          if (liveRel.isFollowing && !nextFollowing.has(targetUserId)) {
+            nextFollowing.add(targetUserId);
+            followingChanged = true;
+          } else if (!liveRel.isFollowing && !liveRel.isBlocked && nextFollowing.has(targetUserId)) {
+            nextFollowing.delete(targetUserId);
+            followingChanged = true;
+          }
+          if (followingChanged) {
+            followingSetRef.current = nextFollowing;
+            setFollowingSet(nextFollowing);
+          }
+
+          let followersChanged = false;
+          const nextFollowers = new Set<string>(followerSetRef.current);
+          if (liveRel.isFollowedBy && !nextFollowers.has(targetUserId)) {
+            nextFollowers.add(targetUserId);
+            followersChanged = true;
+          } else if (!liveRel.isFollowedBy && !liveRel.isBlocked && nextFollowers.has(targetUserId)) {
+            nextFollowers.delete(targetUserId);
+            followersChanged = true;
+          }
+          if (followersChanged) {
+            followerSetRef.current = nextFollowers;
+            setFollowerSet(nextFollowers);
+          }
+
+          if (followingChanged || followersChanged) {
+            saveLocalFollows(currentUserId, {
+              following: Array.from(nextFollowing),
+              followers: Array.from(nextFollowers),
+            });
+          }
+
+          setRequestedToSet((prev) => {
+            const hasReq = prev.has(targetUserId);
+            const shouldReq = Boolean(liveRel.isRequested && !liveRel.isFollowing && !liveRel.isBlocked);
+            if (hasReq === shouldReq) return prev;
+            const next = new Set(prev);
+            if (shouldReq) next.add(targetUserId);
+            else next.delete(targetUserId);
+            requestedToSetRef.current = next;
+            return next;
+          });
+        }
+
+        if (overviewRes && !overviewRes.isPrivateRestricted) {
+          const nextFollowersCount =
+            typeof overviewRes.followersCount === 'number'
+              ? overviewRes.followersCount
+              : Array.isArray(overviewRes.followers)
+                ? overviewRes.followers.length
+                : undefined;
+          const nextFollowingCount =
+            typeof overviewRes.followingCount === 'number'
+              ? overviewRes.followingCount
+              : Array.isArray(overviewRes.following)
+                ? overviewRes.following.length
+                : undefined;
+
+          if (typeof nextFollowersCount === 'number' && typeof nextFollowingCount === 'number') {
+            setCountsMap((prev) => {
+              const updated = {
+                ...prev,
+                [targetUserId]: {
+                  followers:
+                    targetUserId === currentUserId && isFb
+                      ? followerSetRef.current.size
+                      : nextFollowersCount,
+                  following:
+                    targetUserId === currentUserId && isFb
+                      ? followingSetRef.current.size
+                      : nextFollowingCount,
+                },
+              };
+              countsMapRef.current = updated;
+              saveCachedCountsMap(currentUserId, updated);
+              return updated;
+            });
+          }
+
+          if (Array.isArray(overviewRes.followerProfiles)) {
+            saveCachedFollowersList(targetUserId, overviewRes.followerProfiles);
+            saveMultipleCachedProfiles(overviewRes.followerProfiles);
+          }
+          if (Array.isArray(overviewRes.followingProfiles)) {
+            saveCachedFollowingList(targetUserId, overviewRes.followingProfiles);
+            saveMultipleCachedProfiles(overviewRes.followingProfiles);
+          }
+        } else if (sqlStatusRes && typeof sqlStatusRes.followersCount === 'number') {
+          setCountsMap((prev) => {
+            const updated = {
+              ...prev,
+              [targetUserId]: {
+                followers: Number(sqlStatusRes.followersCount || 0),
+                following: Number(sqlStatusRes.followingCount || 0),
+              },
+            };
+            countsMapRef.current = updated;
+            saveCachedCountsMap(currentUserId, updated);
+            return updated;
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    },
+    [currentUserId]
+  );
+
   // Synchronize relations from SQLite backend when not in a Firebase session
   const fetchRelations = useCallback(async () => {
     if (!currentUserId) {
@@ -166,6 +387,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     }
 
     if (isFirebaseSessionActive(currentUserId)) {
+      await fetchPublicCounts();
       return;
     }
 
@@ -261,6 +483,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       if (hasAllCountsUpdate || fetchedFromNetwork) {
         setCountsMap((prev) => {
           const merged = { ...prev, ...cMap };
+          countsMapRef.current = merged;
           saveCachedCountsMap(currentUserId, merged);
           return merged;
         });
@@ -270,7 +493,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     } finally {
       setLoading(false);
     }
-  }, [currentUserId, currentProfile?.username]);
+  }, [currentUserId, currentProfile?.username, fetchPublicCounts]);
 
   useEffect(() => {
     if (!currentUserId) {
@@ -278,12 +501,43 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       return;
     }
 
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bus = new BroadcastChannel('liveconnect_social_sync');
+      socialBusRef.current = bus;
+      bus.onmessage = (ev) => {
+        if (isFirebaseSessionActive(currentUserId)) {
+          void fetchPublicCounts();
+          const tid = ev?.data?.targetUserId || ev?.data?.targetId;
+          if (tid && tid !== currentUserId) {
+            void refreshUserRelations(tid);
+          }
+        } else {
+          void fetchRelations();
+        }
+      };
+    }
+
     if (isFirebaseSessionActive(currentUserId)) {
+      let hasServerFollowing = false;
+      let hasServerFollowers = false;
+      let hasServerBlockedByMe = false;
+      let hasServerBlockedByThem = false;
+
+      void fetchPublicCounts();
+
+      const countsInterval = setInterval(() => {
+        void fetchPublicCounts();
+      }, 10000);
+
       const unsubFollowing = onSnapshot(
         query(collection(db, 'follows'), where('followerId', '==', currentUserId)),
         (snap) => {
-          // Ignore transient empty cache emissions while offline/reconnecting when we already have known relations
+          if (!snap.metadata.fromCache) {
+            hasServerFollowing = true;
+          }
+          // Ignore ONLY pre-server empty cache emissions so unfollowing the last user updates to 0 properly
           if (
+            !hasServerFollowing &&
             snap.metadata.fromCache &&
             snap.empty &&
             !snap.metadata.hasPendingWrites &&
@@ -292,11 +546,19 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             setLoading(false);
             return;
           }
+          const prevSet = followingSetRef.current;
           const next = new Set<string>();
           snap.forEach((d) => {
             const fid = d.data()?.followingId;
             if (fid) next.add(fid);
           });
+          const removedIds: string[] = [];
+          if (hasServerFollowing || !snap.metadata.fromCache || snap.metadata.hasPendingWrites) {
+            prevSet.forEach((id) => {
+              if (!next.has(id)) removedIds.push(id);
+            });
+          }
+
           followingSetRef.current = next;
           setFollowingSet(next);
           if (requestedToSetRef.current.size > 0) {
@@ -319,17 +581,29 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             following: Array.from(next),
             followers: Array.from(followerSetRef.current),
           });
+          if (next.size === 0) {
+            saveCachedFollowingList(currentUserId, []);
+          }
           setCountsMap((prev) => {
             const updated = {
               ...prev,
               [currentUserId]: {
-                followers: prev[currentUserId]?.followers ?? followerSetRef.current.size,
+                followers: followerSetRef.current.size,
                 following: next.size,
               },
             };
+            countsMapRef.current = updated;
             saveCachedCountsMap(currentUserId, updated);
             return updated;
           });
+          if (!snap.metadata.fromCache || snap.metadata.hasPendingWrites) {
+            void syncDirectionToServer(
+              'following',
+              Array.from(next),
+              removedIds,
+              !snap.metadata.fromCache
+            );
+          }
           setLoading(false);
         },
         (err) => {
@@ -341,7 +615,11 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       const unsubFollowers = onSnapshot(
         query(collection(db, 'follows'), where('followingId', '==', currentUserId)),
         (snap) => {
+          if (!snap.metadata.fromCache) {
+            hasServerFollowers = true;
+          }
           if (
+            !hasServerFollowers &&
             snap.metadata.fromCache &&
             snap.empty &&
             !snap.metadata.hasPendingWrites &&
@@ -350,28 +628,48 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             setLoading(false);
             return;
           }
+          const prevSet = followerSetRef.current;
           const next = new Set<string>();
           snap.forEach((d) => {
             const fid = d.data()?.followerId;
             if (fid) next.add(fid);
           });
+          const removedIds: string[] = [];
+          if (hasServerFollowers || !snap.metadata.fromCache || snap.metadata.hasPendingWrites) {
+            prevSet.forEach((id) => {
+              if (!next.has(id)) removedIds.push(id);
+            });
+          }
+
           followerSetRef.current = next;
           setFollowerSet(next);
           saveLocalFollows(currentUserId, {
             following: Array.from(followingSetRef.current),
             followers: Array.from(next),
           });
+          if (next.size === 0) {
+            saveCachedFollowersList(currentUserId, []);
+          }
           setCountsMap((prev) => {
             const updated = {
               ...prev,
               [currentUserId]: {
                 followers: next.size,
-                following: prev[currentUserId]?.following ?? followingSetRef.current.size,
+                following: followingSetRef.current.size,
               },
             };
+            countsMapRef.current = updated;
             saveCachedCountsMap(currentUserId, updated);
             return updated;
           });
+          if (!snap.metadata.fromCache || snap.metadata.hasPendingWrites) {
+            void syncDirectionToServer(
+              'followers',
+              Array.from(next),
+              removedIds,
+              !snap.metadata.fromCache
+            );
+          }
           setLoading(false);
         },
         (err) => {
@@ -383,7 +681,11 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       const unsubBlockedByMe = onSnapshot(
         query(collection(db, 'blocks'), where('blockerId', '==', currentUserId)),
         (snap) => {
+          if (!snap.metadata.fromCache) {
+            hasServerBlockedByMe = true;
+          }
           if (
+            !hasServerBlockedByMe &&
             snap.metadata.fromCache &&
             snap.empty &&
             !snap.metadata.hasPendingWrites &&
@@ -396,6 +698,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             const bid = d.data()?.blockedId;
             if (bid) next.add(bid);
           });
+          blockedByMeSetRef.current = next;
           setBlockedByMeSet(next);
         },
         (err) => {
@@ -406,7 +709,11 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       const unsubBlockedByThem = onSnapshot(
         query(collection(db, 'blocks'), where('blockedId', '==', currentUserId)),
         (snap) => {
+          if (!snap.metadata.fromCache) {
+            hasServerBlockedByThem = true;
+          }
           if (
+            !hasServerBlockedByThem &&
             snap.metadata.fromCache &&
             snap.empty &&
             !snap.metadata.hasPendingWrites &&
@@ -419,6 +726,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             const bid = d.data()?.blockerId;
             if (bid) next.add(bid);
           });
+          blockedByThemSetRef.current = next;
           setBlockedByThemSet(next);
         },
         (err) => {
@@ -526,24 +834,21 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       );
 
       return () => {
+        clearInterval(countsInterval);
         unsubFollowing();
         unsubFollowers();
         unsubBlockedByMe();
         unsubBlockedByThem();
         unsubOutgoingReq();
         unsubIncomingReq();
+        if (socialBusRef.current) {
+          socialBusRef.current.close();
+          socialBusRef.current = null;
+        }
       };
     }
 
     fetchRelations();
-
-    if (typeof BroadcastChannel !== 'undefined') {
-      const bus = new BroadcastChannel('liveconnect_social_sync');
-      socialBusRef.current = bus;
-      bus.onmessage = () => {
-        fetchRelations();
-      };
-    }
 
     const pollInterval = setInterval(() => {
       fetchRelations();
@@ -556,7 +861,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         socialBusRef.current = null;
       }
     };
-  }, [currentUserId, firebaseUid, fetchRelations]);
+  }, [currentUserId, firebaseUid, fetchRelations, fetchPublicCounts, refreshUserRelations, syncDirectionToServer]);
 
   // Authorization & status checks
   const isBlocked = useCallback(
@@ -914,9 +1219,10 @@ export function useSocialRelations(currentProfile?: Profile | null) {
               }
             }
 
-            // Mirror authoritative follow/request result into SQLite in background
-            void getAuthHeaders().then((hdrs) =>
-              fetch('/api/relations/follow', {
+            // Mirror authoritative follow/request result into SQLite and apply exact target counts
+            try {
+              const hdrs = await getAuthHeaders();
+              const mirrorRes = await fetch('/api/relations/follow', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', ...hdrs },
                 body: JSON.stringify({
@@ -928,8 +1234,32 @@ export function useSocialRelations(currentProfile?: Profile | null) {
                     : { id: targetId, is_private: Boolean(data?.requested) },
                   authoritativeIsPrivate: Boolean(data?.requested),
                 }),
-              }).catch(() => {})
-            );
+              });
+              const mirrorData = await mirrorRes.json().catch(() => null);
+              if (mirrorRes.ok && mirrorData && !mirrorData.requested && typeof mirrorData.targetFollowersCount === 'number') {
+                setCountsMap((prev) => {
+                  const updated = {
+                    ...prev,
+                    [targetId]: {
+                      followers: Number(mirrorData.targetFollowersCount),
+                      following: Number(mirrorData.targetFollowingCount ?? prev[targetId]?.following ?? 0),
+                    },
+                    [currentUserId]: {
+                      followers: followerSetRef.current.size,
+                      following: followingSetRef.current.size,
+                    },
+                  };
+                  countsMapRef.current = updated;
+                  saveCachedCountsMap(currentUserId, updated);
+                  return updated;
+                });
+              }
+            } catch {
+              // SQLite mirror is best-effort
+            }
+
+            socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
+            void refreshUserRelations(targetId);
 
             return true;
           } catch (fsErr: any) {
@@ -967,6 +1297,24 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           }
 
           applyFollowingState(Boolean(data?.isFollowedBy || data?.isMutual));
+          if (typeof data?.targetFollowersCount === 'number') {
+            setCountsMap((prev) => {
+              const updated = {
+                ...prev,
+                [targetId]: {
+                  followers: Number(data.targetFollowersCount),
+                  following: Number(data.targetFollowingCount ?? prev[targetId]?.following ?? 0),
+                },
+                [currentUserId]: {
+                  followers: Number(data.userFollowersCount ?? followerSetRef.current.size),
+                  following: Number(data.userFollowingCount ?? followingSetRef.current.size),
+                },
+              };
+              countsMapRef.current = updated;
+              saveCachedCountsMap(currentUserId, updated);
+              return updated;
+            });
+          }
 
           if ((data?.isFollowedBy || data?.isMutual) && typeof window !== 'undefined') {
             window.dispatchEvent(
@@ -1004,7 +1352,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         inFlightRef.current.delete(targetId);
       }
     },
-    [currentUserId, currentProfile, isBlocked, fetchRelations]
+    [currentUserId, currentProfile, isBlocked, fetchRelations, refreshUserRelations]
   );
 
   // 1b. Cancel pending outgoing follow request
@@ -1030,7 +1378,9 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       try {
         if (isFirebaseSessionActive(currentUserId)) {
           await cancelFollowRequestFs(currentUserId, targetId);
-          void cancelFollowRequestApi(targetId);
+          await cancelFollowRequestApi(targetId).catch(() => {});
+          socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId });
+          void refreshUserRelations(targetId);
           return true;
         }
         const ok = await cancelFollowRequestApi(targetId);
@@ -1051,7 +1401,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         inFlightRef.current.delete(targetId);
       }
     },
-    [currentUserId, requestedToSet, fetchRelations]
+    [currentUserId, fetchRelations, refreshUserRelations]
   );
 
   // 1c. Accept or reject an incoming follow request
@@ -1071,6 +1421,23 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             followers: Array.from(next),
           });
           return next;
+        });
+        setCountsMap((prev) => {
+          const curTarget = prev[requesterId] || { followers: 0, following: 0 };
+          const updated = {
+            ...prev,
+            [currentUserId]: {
+              followers: followerSetRef.current.size,
+              following: followingSetRef.current.size,
+            },
+            [requesterId]: {
+              ...curTarget,
+              following: curTarget.following + 1,
+            },
+          };
+          countsMapRef.current = updated;
+          saveCachedCountsMap(currentUserId, updated);
+          return updated;
         });
       }
 
@@ -1098,7 +1465,10 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             currentProfile,
             reqProfile
           );
-          void respondFollowRequestApi(requesterId, action);
+          await respondFollowRequestApi(requesterId, action).catch(() => {});
+          socialBusRef.current?.postMessage({ type: 'FOLLOW_UPDATED', userId: currentUserId, targetId: requesterId });
+          void fetchPublicCounts();
+          void refreshUserRelations(requesterId);
           if (action === 'accept' && resFs.isMutual && resFs.conversationId && typeof window !== 'undefined') {
             window.dispatchEvent(
               new CustomEvent('liveconnect_conversation_created', {
@@ -1138,7 +1508,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         return false;
       }
     },
-    [currentUserId, currentProfile, followRequests, fetchRelations]
+    [currentUserId, currentProfile, followRequests, fetchRelations, fetchPublicCounts, refreshUserRelations]
   );
 
   // 2. Unfollow User
@@ -1180,6 +1550,9 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           following: Array.from(next),
           followers: Array.from(followerSetRef.current),
         });
+        if (next.size === 0) {
+          saveCachedFollowingList(currentUserId, []);
+        }
         return next;
       });
       setRequestedToSet((prev) => {
@@ -1191,15 +1564,14 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       });
 
       setCountsMap((prev) => {
-        const curTarget = prev[targetUserId] || { followers: 1, following: 0 };
-        const curMe = prev[currentUserId] || {
-          followers: followerSetRef.current.size,
-          following: followingSetRef.current.size,
-        };
+        const curTarget = prev[targetUserId] || { followers: 0, following: 0 };
         const updated = {
           ...prev,
           [targetUserId]: { ...curTarget, followers: Math.max(0, curTarget.followers - 1) },
-          [currentUserId]: { ...curMe, following: Math.min(curMe.following > 0 ? curMe.following - 1 : 0, followingSetRef.current.size) },
+          [currentUserId]: {
+            followers: followerSetRef.current.size,
+            following: followingSetRef.current.size,
+          },
         };
         countsMapRef.current = updated;
         saveCachedCountsMap(currentUserId, updated);
@@ -1209,13 +1581,37 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       try {
         if (isFirebaseSessionActive(currentUserId)) {
           await unfollowUserFs(currentUserId, targetUserId);
-          void getAuthHeaders().then((hdrs) =>
-            fetch('/api/relations/unfollow', {
+          try {
+            const hdrs = await getAuthHeaders();
+            const mirrorRes = await fetch('/api/relations/unfollow', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', ...hdrs },
               body: JSON.stringify({ userId: currentUserId, targetUserId }),
-            }).catch(() => {})
-          );
+            });
+            const mirrorData = await mirrorRes.json().catch(() => null);
+            if (mirrorRes.ok && mirrorData && typeof mirrorData.targetFollowersCount === 'number') {
+              setCountsMap((prev) => {
+                const updated = {
+                  ...prev,
+                  [targetUserId]: {
+                    followers: Number(mirrorData.targetFollowersCount),
+                    following: Number(mirrorData.targetFollowingCount ?? prev[targetUserId]?.following ?? 0),
+                  },
+                  [currentUserId]: {
+                    followers: followerSetRef.current.size,
+                    following: followingSetRef.current.size,
+                  },
+                };
+                countsMapRef.current = updated;
+                saveCachedCountsMap(currentUserId, updated);
+                return updated;
+              });
+            }
+          } catch {
+            // SQLite mirror is best-effort
+          }
+          socialBusRef.current?.postMessage({ type: 'UNFOLLOW_UPDATED', userId: currentUserId, targetUserId });
+          void refreshUserRelations(targetUserId);
           return true;
         }
 
@@ -1228,8 +1624,27 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             targetUserId,
           }),
         });
+        const data = await res.json().catch(() => null);
         if (!res.ok) {
           throw new Error('Failed to unfollow user');
+        }
+        if (data && typeof data.targetFollowersCount === 'number') {
+          setCountsMap((prev) => {
+            const updated = {
+              ...prev,
+              [targetUserId]: {
+                followers: Number(data.targetFollowersCount),
+                following: Number(data.targetFollowingCount ?? prev[targetUserId]?.following ?? 0),
+              },
+              [currentUserId]: {
+                followers: Number(data.userFollowersCount ?? followerSetRef.current.size),
+                following: Number(data.userFollowingCount ?? followingSetRef.current.size),
+              },
+            };
+            countsMapRef.current = updated;
+            saveCachedCountsMap(currentUserId, updated);
+            return updated;
+          });
         }
 
         socialBusRef.current?.postMessage({ type: 'UNFOLLOW_UPDATED', userId: currentUserId, targetUserId });
@@ -1253,7 +1668,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         inFlightRef.current.delete(targetUserId);
       }
     },
-    [currentUserId, fetchRelations]
+    [currentUserId, fetchRelations, refreshUserRelations]
   );
 
   // 3. Fetch Followers list (excluding blocked users)
@@ -1261,79 +1676,86 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     async (userId: string): Promise<Profile[]> => {
       if (!userId || (userId !== currentUserId && isBlocked(userId))) return [];
 
-      if (isFirebaseSessionActive(currentUserId)) {
-        if (userId === currentUserId) {
-          const visibleIds = Array.from<string>(followerSetRef.current).filter((id) => !isBlocked(id));
-          if (visibleIds.length === 0) {
-            saveCachedFollowersList(userId, []);
-            return [];
-          }
-          const profilesMap = await fetchMultiplePublicProfilesFs(visibleIds).catch(() => ({} as Record<string, Profile>));
-          const cachedProfiles = loadCachedProfiles();
-          const prevListMap = new Map(loadCachedFollowersList(userId).map((p) => [p.id, p]));
-          const nowIso = new Date().toISOString();
-          const list: Profile[] = [];
-          for (const id of visibleIds) {
-            if (isBlocked(id)) continue;
-            const p =
-              profilesMap[id] ||
-              cachedProfiles[id] ||
-              prevListMap.get(id) || {
-                id,
-                username: `user_${id.slice(0, 6).toLowerCase()}`,
-                display_name: 'LiveConnect User',
-                avatar_url: null,
-                bio: null,
-                is_online: false,
-                last_seen: nowIso,
-                created_at: nowIso,
-                updated_at: nowIso,
-              };
-            list.push(p);
-          }
-          saveCachedFollowersList(userId, list);
-          saveMultipleCachedProfiles(list);
-          return list;
+      if (isFirebaseSessionActive(currentUserId) && userId === currentUserId) {
+        const visibleIds = Array.from<string>(followerSetRef.current).filter((id) => !isBlocked(id));
+        if (visibleIds.length === 0) {
+          saveCachedFollowersList(userId, []);
+          return [];
         }
-        try {
-          const authHeaders = await getAuthHeaders();
-          const sRes = await fetch('/api/relations/user-overview', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...authHeaders },
-            body: JSON.stringify({ userId }),
-          });
-          if (sRes.ok) {
-            const sData = await sRes.json();
-            if (Array.isArray(sData.followerProfiles)) {
-              const filtered = (sData.followerProfiles as Profile[]).filter((u) => !isBlocked(u.id));
-              saveCachedFollowersList(userId, filtered);
-              saveMultipleCachedProfiles(filtered);
-              return filtered;
-            }
-          }
-        } catch {
-          // Fall back to cache
+        const profilesMap = await fetchMultiplePublicProfilesFs(visibleIds).catch(() => ({} as Record<string, Profile>));
+        const cachedProfiles = loadCachedProfiles();
+        const prevListMap = new Map(loadCachedFollowersList(userId).map((p) => [p.id, p]));
+        const nowIso = new Date().toISOString();
+        const list: Profile[] = [];
+        for (const id of visibleIds) {
+          if (isBlocked(id)) continue;
+          const p =
+            profilesMap[id] ||
+            cachedProfiles[id] ||
+            prevListMap.get(id) || {
+              id,
+              username: `user_${id.slice(0, 6).toLowerCase()}`,
+              display_name: 'LiveConnect User',
+              avatar_url: null,
+              bio: null,
+              is_online: false,
+              last_seen: nowIso,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+          list.push(p);
         }
-        return loadCachedFollowersList(userId).filter((u) => !isBlocked(u.id));
+        saveCachedFollowersList(userId, list);
+        saveMultipleCachedProfiles(list);
+        return list;
       }
 
-      const authHeaders = await getAuthHeaders();
-      const sRes = await fetch('/api/relations/user-overview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ userId }),
-      });
-      if (!sRes.ok) {
-        throw new Error(`Failed to fetch followers (${sRes.status})`);
+      try {
+        const authHeaders = await getAuthHeaders();
+        const sRes = await fetch('/api/relations/user-overview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ userId }),
+        });
+        if (!sRes.ok) {
+          if (isFirebaseSessionActive(currentUserId)) {
+            return loadCachedFollowersList(userId).filter((u) => !isBlocked(u.id));
+          }
+          throw new Error(`Failed to fetch followers (${sRes.status})`);
+        }
+        const sData = await sRes.json();
+        if (sData.isPrivateRestricted) {
+          return [];
+        }
+        if (Array.isArray(sData.followerProfiles)) {
+          const filtered = (sData.followerProfiles as Profile[]).filter((u) => !isBlocked(u.id));
+          saveCachedFollowersList(userId, filtered);
+          saveMultipleCachedProfiles(filtered);
+          setCountsMap((prev) => {
+            const updated = {
+              ...prev,
+              [userId]: {
+                followers:
+                  typeof sData.followersCount === 'number' ? sData.followersCount : filtered.length,
+                following:
+                  typeof sData.followingCount === 'number'
+                    ? sData.followingCount
+                    : prev[userId]?.following ?? 0,
+              },
+            };
+            countsMapRef.current = updated;
+            saveCachedCountsMap(currentUserId, updated);
+            return updated;
+          });
+          return filtered;
+        }
+      } catch (err) {
+        if (isFirebaseSessionActive(currentUserId)) {
+          return loadCachedFollowersList(userId).filter((u) => !isBlocked(u.id));
+        }
+        throw err;
       }
-      const sData = await sRes.json();
-      if (Array.isArray(sData.followerProfiles)) {
-        const filtered = (sData.followerProfiles as Profile[]).filter((u) => !isBlocked(u.id));
-        saveCachedFollowersList(userId, filtered);
-        saveMultipleCachedProfiles(filtered);
-        return filtered;
-      }
-      throw new Error('Invalid followerProfiles response');
+      return [];
     },
     [currentUserId, isBlocked]
   );
@@ -1343,79 +1765,86 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     async (userId: string): Promise<Profile[]> => {
       if (!userId || (userId !== currentUserId && isBlocked(userId))) return [];
 
-      if (isFirebaseSessionActive(currentUserId)) {
-        if (userId === currentUserId) {
-          const visibleIds = Array.from<string>(followingSetRef.current).filter((id) => !isBlocked(id));
-          if (visibleIds.length === 0) {
-            saveCachedFollowingList(userId, []);
-            return [];
-          }
-          const profilesMap = await fetchMultiplePublicProfilesFs(visibleIds).catch(() => ({} as Record<string, Profile>));
-          const cachedProfiles = loadCachedProfiles();
-          const prevListMap = new Map(loadCachedFollowingList(userId).map((p) => [p.id, p]));
-          const nowIso = new Date().toISOString();
-          const list: Profile[] = [];
-          for (const id of visibleIds) {
-            if (isBlocked(id)) continue;
-            const p =
-              profilesMap[id] ||
-              cachedProfiles[id] ||
-              prevListMap.get(id) || {
-                id,
-                username: `user_${id.slice(0, 6).toLowerCase()}`,
-                display_name: 'LiveConnect User',
-                avatar_url: null,
-                bio: null,
-                is_online: false,
-                last_seen: nowIso,
-                created_at: nowIso,
-                updated_at: nowIso,
-              };
-            list.push(p);
-          }
-          saveCachedFollowingList(userId, list);
-          saveMultipleCachedProfiles(list);
-          return list;
+      if (isFirebaseSessionActive(currentUserId) && userId === currentUserId) {
+        const visibleIds = Array.from<string>(followingSetRef.current).filter((id) => !isBlocked(id));
+        if (visibleIds.length === 0) {
+          saveCachedFollowingList(userId, []);
+          return [];
         }
-        try {
-          const authHeaders = await getAuthHeaders();
-          const sRes = await fetch('/api/relations/user-overview', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...authHeaders },
-            body: JSON.stringify({ userId }),
-          });
-          if (sRes.ok) {
-            const sData = await sRes.json();
-            if (Array.isArray(sData.followingProfiles)) {
-              const filtered = (sData.followingProfiles as Profile[]).filter((u) => !isBlocked(u.id));
-              saveCachedFollowingList(userId, filtered);
-              saveMultipleCachedProfiles(filtered);
-              return filtered;
-            }
-          }
-        } catch {
-          // Fall back to cache
+        const profilesMap = await fetchMultiplePublicProfilesFs(visibleIds).catch(() => ({} as Record<string, Profile>));
+        const cachedProfiles = loadCachedProfiles();
+        const prevListMap = new Map(loadCachedFollowingList(userId).map((p) => [p.id, p]));
+        const nowIso = new Date().toISOString();
+        const list: Profile[] = [];
+        for (const id of visibleIds) {
+          if (isBlocked(id)) continue;
+          const p =
+            profilesMap[id] ||
+            cachedProfiles[id] ||
+            prevListMap.get(id) || {
+              id,
+              username: `user_${id.slice(0, 6).toLowerCase()}`,
+              display_name: 'LiveConnect User',
+              avatar_url: null,
+              bio: null,
+              is_online: false,
+              last_seen: nowIso,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+          list.push(p);
         }
-        return loadCachedFollowingList(userId).filter((u) => !isBlocked(u.id));
+        saveCachedFollowingList(userId, list);
+        saveMultipleCachedProfiles(list);
+        return list;
       }
 
-      const authHeaders = await getAuthHeaders();
-      const sRes = await fetch('/api/relations/user-overview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ userId }),
-      });
-      if (!sRes.ok) {
-        throw new Error(`Failed to fetch following (${sRes.status})`);
+      try {
+        const authHeaders = await getAuthHeaders();
+        const sRes = await fetch('/api/relations/user-overview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ userId }),
+        });
+        if (!sRes.ok) {
+          if (isFirebaseSessionActive(currentUserId)) {
+            return loadCachedFollowingList(userId).filter((u) => !isBlocked(u.id));
+          }
+          throw new Error(`Failed to fetch following (${sRes.status})`);
+        }
+        const sData = await sRes.json();
+        if (sData.isPrivateRestricted) {
+          return [];
+        }
+        if (Array.isArray(sData.followingProfiles)) {
+          const filtered = (sData.followingProfiles as Profile[]).filter((u) => !isBlocked(u.id));
+          saveCachedFollowingList(userId, filtered);
+          saveMultipleCachedProfiles(filtered);
+          setCountsMap((prev) => {
+            const updated = {
+              ...prev,
+              [userId]: {
+                followers:
+                  typeof sData.followersCount === 'number'
+                    ? sData.followersCount
+                    : prev[userId]?.followers ?? 0,
+                following:
+                  typeof sData.followingCount === 'number' ? sData.followingCount : filtered.length,
+              },
+            };
+            countsMapRef.current = updated;
+            saveCachedCountsMap(currentUserId, updated);
+            return updated;
+          });
+          return filtered;
+        }
+      } catch (err) {
+        if (isFirebaseSessionActive(currentUserId)) {
+          return loadCachedFollowingList(userId).filter((u) => !isBlocked(u.id));
+        }
+        throw err;
       }
-      const sData = await sRes.json();
-      if (Array.isArray(sData.followingProfiles)) {
-        const filtered = (sData.followingProfiles as Profile[]).filter((u) => !isBlocked(u.id));
-        saveCachedFollowingList(userId, filtered);
-        saveMultipleCachedProfiles(filtered);
-        return filtered;
-      }
-      throw new Error('Invalid followingProfiles response');
+      return [];
     },
     [currentUserId, isBlocked]
   );
@@ -1598,5 +2027,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     blockUser,
     unblockUser,
     refreshRelations: fetchRelations,
+    refreshUserRelations,
+    fetchPublicCounts,
   };
 }

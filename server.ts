@@ -93,7 +93,7 @@ import {
 } from './server/cloudinaryService';
 import { createFamilyRouter } from './server/familyRoutes';
 import { createAdminRouter, FirebaseJwtClaims } from './server/adminRoutes';
-import { fsRestGetDoc, fsRestSetOrPatchDoc } from './server/firestoreRest';
+import { fsRestGetDoc, fsRestGetDocWithStatus, fsRestSetOrPatchDoc } from './server/firestoreRest';
 import {
   normalizePhoneToE164,
   computePhoneHash,
@@ -6536,6 +6536,7 @@ app.post('/api/relations/user-overview', async (req, res) => {
     }
 
     const viewerId = await getOptionalAuthUserId(req);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
     const viewerRow = viewerId ? findUserById(viewerId) : null;
     const viewerIsMod = viewerRow?.role === 'admin' || viewerRow?.role === 'moderator';
 
@@ -6549,7 +6550,61 @@ app.post('/api/relations/user-overview', async (req, res) => {
     const targetRaw = db
       .prepare('SELECT is_private FROM profiles WHERE id = ? LIMIT 1')
       .get(targetId) as { is_private?: number } | undefined;
-    const targetIsPrivate = Boolean(targetRaw?.is_private);
+    let targetIsPrivate = Boolean(targetRaw?.is_private);
+
+    if (fbToken && targetId) {
+      const [fsPubRes, fsViewerFollowRes, fsTargetFollowRes] = await Promise.all([
+        fsRestGetDocWithStatus(fbToken, `public_profiles/${targetId}`).catch(() => ({ ok: false, notFound: false, status: 0, data: null })),
+        viewerId && viewerId !== targetId
+          ? fsRestGetDocWithStatus(fbToken, `follows/${viewerId}_${targetId}`).catch(() => ({ ok: false, notFound: false, status: 0, data: null }))
+          : Promise.resolve({ ok: false, notFound: false, status: 0, data: null }),
+        viewerId && viewerId !== targetId
+          ? fsRestGetDocWithStatus(fbToken, `follows/${targetId}_${viewerId}`).catch(() => ({ ok: false, notFound: false, status: 0, data: null }))
+          : Promise.resolve({ ok: false, notFound: false, status: 0, data: null }),
+      ]);
+
+      const nowIso = new Date().toISOString();
+      if (fsPubRes.ok && fsPubRes.data) {
+        const fsIsPrivate = Boolean(fsPubRes.data.isPrivate ?? fsPubRes.data.is_private);
+        if (targetIsPrivate !== fsIsPrivate) {
+          targetIsPrivate = fsIsPrivate;
+          if (targetRaw) {
+            db.prepare('UPDATE profiles SET is_private = ?, updated_at = ? WHERE id = ?').run(
+              fsIsPrivate ? 1 : 0,
+              nowIso,
+              targetId
+            );
+            const cached = getProfileById(targetId);
+            if (cached) serverProfilesStore.set(targetId, cached);
+          }
+        }
+      }
+
+      if (viewerId && viewerId !== targetId) {
+        if (fsViewerFollowRes.ok && !isBlocked(viewerId, targetId)) {
+          db.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)').run(
+            viewerId,
+            targetId,
+            nowIso
+          );
+          db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(viewerId, targetId);
+        } else if (fsViewerFollowRes.notFound && fsPubRes.ok) {
+          db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(viewerId, targetId);
+        }
+
+        if (fsTargetFollowRes.ok && !isBlocked(targetId, viewerId)) {
+          db.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)').run(
+            targetId,
+            viewerId,
+            nowIso
+          );
+          db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(targetId, viewerId);
+        } else if (fsTargetFollowRes.notFound && fsPubRes.ok) {
+          db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(targetId, viewerId);
+        }
+      }
+    }
+
     const viewerCanViewPrivate =
       !targetIsPrivate ||
       viewerId === targetId ||
@@ -6593,6 +6648,29 @@ app.post('/api/relations/user-overview', async (req, res) => {
       .filter((id) => !isTargetUserHidden(id) && !isBlocked(targetId, id) && (!viewerId || !isBlocked(viewerId, id)));
     const blockedByMe = blockedByMeRows.map((r) => r.blocked_id);
     const blockedByThem = blockedByThemRows.map((r) => r.blocker_id);
+
+    // Hydrate any missing SQLite profile rows from Firestore public_profiles so list modals show real names
+    if (fbToken) {
+      const allIds = Array.from(new Set([...following, ...followers]));
+      const missingIds = allIds.filter((id) => !getProfileById(id)).slice(0, 30);
+      if (missingIds.length > 0) {
+        await Promise.all(
+          missingIds.map(async (id) => {
+            const fsDoc = await fsRestGetDoc(fbToken, `public_profiles/${id}`).catch(() => null);
+            if (fsDoc && fsDoc.username) {
+              ensureProfileRecord(id, {
+                username: fsDoc.username,
+                display_name: fsDoc.displayName || fsDoc.display_name || fsDoc.username,
+                avatar_url: fsDoc.avatarUrl ?? fsDoc.avatar_url ?? null,
+                bio: fsDoc.bio ?? null,
+                is_private: Boolean(fsDoc.isPrivate ?? fsDoc.is_private),
+                is_verified: Boolean(fsDoc.isVerified ?? fsDoc.is_verified),
+              });
+            }
+          })
+        );
+      }
+    }
 
     const buildMini = (id: string) => {
       const pRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(id) as unknown as
@@ -6685,6 +6763,7 @@ app.get('/api/relations/all-counts', (_req, res) => {
 
 app.post('/api/relations/status', async (req, res) => {
   try {
+    const verifiedUid = await getOptionalAuthUserId(req);
     const { userId, targetUserId } = req.body || {};
     if (!userId || !targetUserId) {
       return res.status(400).json({ error: 'userId and targetUserId are required' });
@@ -6701,6 +6780,41 @@ app.post('/api/relations/status', async (req, res) => {
         followersCount: 0,
         followingCount: 0,
       });
+    }
+
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const nowIso = new Date().toISOString();
+
+    if (fbToken && verifiedUid && (verifiedUid === userId || verifiedUid === targetUserId)) {
+      const [fsTargetPubRes, fsUserPubRes, fsForwardRes, fsReverseRes] = await Promise.all([
+        fsRestGetDocWithStatus(fbToken, `public_profiles/${targetUserId}`).catch(() => ({ ok: false, notFound: false, status: 0, data: null })),
+        fsRestGetDocWithStatus(fbToken, `public_profiles/${userId}`).catch(() => ({ ok: false, notFound: false, status: 0, data: null })),
+        fsRestGetDocWithStatus(fbToken, `follows/${userId}_${targetUserId}`).catch(() => ({ ok: false, notFound: false, status: 0, data: null })),
+        fsRestGetDocWithStatus(fbToken, `follows/${targetUserId}_${userId}`).catch(() => ({ ok: false, notFound: false, status: 0, data: null })),
+      ]);
+
+      const bothFirebaseProfilesExist = fsTargetPubRes.ok && fsUserPubRes.ok;
+      if (fsForwardRes.ok && !isBlocked(userId, targetUserId)) {
+        db.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)').run(
+          userId,
+          targetUserId,
+          nowIso
+        );
+        db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(userId, targetUserId);
+      } else if (fsForwardRes.notFound && bothFirebaseProfilesExist) {
+        db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(userId, targetUserId);
+      }
+
+      if (fsReverseRes.ok && !isBlocked(targetUserId, userId)) {
+        db.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)').run(
+          targetUserId,
+          userId,
+          nowIso
+        );
+        db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(targetUserId, userId);
+      } else if (fsReverseRes.notFound && bothFirebaseProfilesExist) {
+        db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(targetUserId, userId);
+      }
     }
 
     const isBlockedByMe = Boolean(
@@ -6728,7 +6842,6 @@ app.post('/api/relations/status', async (req, res) => {
       | { is_private?: number }
       | undefined;
     let isPrivate = Boolean(targetRaw?.is_private);
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
     if (fbToken) {
       const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${targetUserId}`).catch(() => null);
       if (fsPub) {
@@ -6787,18 +6900,33 @@ app.post('/api/relations/status', async (req, res) => {
   }
 });
 
-app.post('/api/relations/sync', (req, res) => {
+app.post('/api/relations/sync', async (req, res) => {
   try {
-    const { userId, following, followers } = req.body || {};
+    const verifiedUid = await getOptionalAuthUserId(req);
+    const {
+      userId,
+      following,
+      followers,
+      removedFollowing,
+      removedFollowers,
+      authoritativeFollowing,
+      authoritativeFollowers,
+    } = req.body || {};
     const nowIso = new Date().toISOString();
     const stmt = db.prepare(
       'INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)'
     );
+    const delStmt = db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?');
+    const delReqStmt = db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?');
+    const canDelete = Boolean(userId && verifiedUid && verifiedUid === userId);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+
     const peerIds = new Set<string>();
     if (userId && Array.isArray(following)) {
       for (const id of following) {
         if (id && id !== userId && !isBlocked(userId, id)) {
           stmt.run(userId, id, nowIso);
+          delReqStmt.run(userId, id);
           peerIds.add(id);
         }
       }
@@ -6807,10 +6935,67 @@ app.post('/api/relations/sync', (req, res) => {
       for (const id of followers) {
         if (id && id !== userId && !isBlocked(userId, id)) {
           stmt.run(id, userId, nowIso);
+          delReqStmt.run(id, userId);
           peerIds.add(id);
         }
       }
     }
+
+    if (canDelete) {
+      if (Array.isArray(removedFollowing)) {
+        for (const id of removedFollowing) {
+          if (id && id !== userId) {
+            delStmt.run(userId, id);
+          }
+        }
+      }
+      if (Array.isArray(removedFollowers)) {
+        for (const id of removedFollowers) {
+          if (id && id !== userId) {
+            delStmt.run(id, userId);
+          }
+        }
+      }
+
+      if (authoritativeFollowing && Array.isArray(following) && fbToken) {
+        const fsFollowingSet = new Set<string>(following);
+        const existingRows = db
+          .prepare('SELECT following_id FROM follows WHERE follower_id = ?')
+          .all(userId) as { following_id: string }[];
+        const extraIds = existingRows.map((r) => r.following_id).filter((id) => !fsFollowingSet.has(id)).slice(0, 20);
+        await Promise.all(
+          extraIds.map(async (id) => {
+            const [pubRes, followRes] = await Promise.all([
+              fsRestGetDocWithStatus(fbToken, `public_profiles/${id}`).catch(() => ({ ok: false })),
+              fsRestGetDocWithStatus(fbToken, `follows/${userId}_${id}`).catch(() => ({ notFound: false })),
+            ]);
+            if (pubRes.ok && (followRes as any).notFound) {
+              delStmt.run(userId, id);
+            }
+          })
+        );
+      }
+
+      if (authoritativeFollowers && Array.isArray(followers) && fbToken) {
+        const fsFollowerSet = new Set<string>(followers);
+        const existingRows = db
+          .prepare('SELECT follower_id FROM follows WHERE following_id = ?')
+          .all(userId) as { follower_id: string }[];
+        const extraIds = existingRows.map((r) => r.follower_id).filter((id) => !fsFollowerSet.has(id)).slice(0, 20);
+        await Promise.all(
+          extraIds.map(async (id) => {
+            const [pubRes, followRes] = await Promise.all([
+              fsRestGetDocWithStatus(fbToken, `public_profiles/${id}`).catch(() => ({ ok: false })),
+              fsRestGetDocWithStatus(fbToken, `follows/${id}_${userId}`).catch(() => ({ notFound: false })),
+            ]);
+            if (pubRes.ok && (followRes as any).notFound) {
+              delStmt.run(id, userId);
+            }
+          })
+        );
+      }
+    }
+
     if (userId) {
       for (const peerId of peerIds) {
         if (isMutualFollow(userId, peerId)) {

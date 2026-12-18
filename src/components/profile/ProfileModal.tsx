@@ -80,6 +80,7 @@ interface ProfileModalProps {
   onReportUser?: (user: Profile) => void;
   isUserOnline?: (profile?: Profile | null) => boolean;
   onOpenQrScanner?: () => void;
+  onRefreshUserRelations?: (userId: string) => Promise<void> | void;
 }
 
 export const COUNTRIES = WORLD_COUNTRIES;
@@ -119,6 +120,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   onReportUser,
   isUserOnline,
   onOpenQrScanner,
+  onRefreshUserRelations,
 }) => {
   const { t } = useLanguage();
   const [freshViewingProfile, setFreshViewingProfile] = useState<Profile | null>(viewingProfile || null);
@@ -366,10 +368,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         );
       }
     });
+    void onRefreshUserRelations?.(viewingProfile.id);
+    const interval = setInterval(() => {
+      if (!cancelled) {
+        void onRefreshUserRelations?.(viewingProfile.id);
+      }
+    }, 4500);
     return () => {
       cancelled = true;
+      clearInterval(interval);
     };
-  }, [isOpen, isEditingSelf, viewingProfile?.id, currentUser]);
+  }, [isOpen, isEditingSelf, viewingProfile?.id, currentUser, onRefreshUserRelations]);
 
   if (!isOpen || !targetUser) return null;
 

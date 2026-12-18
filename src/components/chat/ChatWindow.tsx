@@ -60,9 +60,11 @@ import {
   cancelFollowRequestFs,
   fetchRelationStatusFs,
   followUserFs,
+  unfollowUserFs,
   pinConversationMessageFs,
   inboxMessageDocToMessage,
 } from '@/src/lib/firebase/services';
+import { FollowButton, FollowStatus } from '../profile/FollowButton';
 import { restGetDocument, isOfflineOrUnavailableError } from '@/src/lib/firebase/restFallback';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -104,6 +106,7 @@ interface ChatWindowProps {
   onOpenForwardModal?: (message: any) => void;
   relationStatus?: UserRelationStatus;
   onFollow?: (peer: Profile) => Promise<boolean>;
+  onUnfollow?: (peer: Profile | string) => Promise<boolean>;
   onCancelRequest?: (peer: Profile | string) => Promise<boolean | void>;
   onUnblock?: (peerId: string) => Promise<boolean>;
   onReportUser?: (
@@ -131,6 +134,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onOpenForwardModal,
   relationStatus,
   onFollow,
+  onUnfollow,
   onUnblock,
   onReportUser,
   onCancelRequest,
@@ -578,7 +582,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
   }, [conversation?.id, currentUser?.id, messages.length, markMessagesAsRead]);
 
-  const currentConvIdRef = useRef<string | null>(null);
+  const currentConvKeyRef = useRef<string | null>(null);
+  const relationCheckSeqRef = useRef<number>(0);
 
   // Direct Live Relation Check from backend (only updates state when relation flags change)
   const updateLiveRelationIfChanged = useCallback((data: UserRelationStatus) => {
@@ -601,14 +606,17 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const checkLiveRelation = useCallback(async () => {
     if (!currentUser?.id || !otherUser?.id || isSelf) return;
+    const seq = ++relationCheckSeqRef.current;
     try {
       if (isFirebaseSessionActive(currentUser.id)) {
         const data = await fetchRelationStatusFs(currentUser.id, otherUser.id);
+        if (seq !== relationCheckSeqRef.current) return;
         updateLiveRelationIfChanged(data);
       } else {
+        const authHeaders = await getAuthHeaders();
         const res = await fetch('/api/relations/status', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             userId: currentUser.id,
             targetUserId: otherUser.id,
@@ -616,6 +624,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             targetUsername: otherUser.username,
           }),
         });
+        if (seq !== relationCheckSeqRef.current) return;
         if (res.ok) {
           const data = await res.json();
           updateLiveRelationIfChanged(data);
@@ -627,19 +636,21 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   }, [currentUser?.id, currentUser?.username, otherUser?.id, otherUser?.username, isSelf, updateLiveRelationIfChanged]);
 
   useEffect(() => {
-    const convId = conversation?.id || null;
-    if (currentConvIdRef.current !== convId) {
-      currentConvIdRef.current = convId;
+    const convKey = `${conversation?.id || ''}:${otherUser?.id || ''}`;
+    if (currentConvKeyRef.current !== convKey) {
+      currentConvKeyRef.current = convKey;
+      relationCheckSeqRef.current += 1;
       setLiveRelation(null);
       setShowOptionsDropdown(false);
       setConfirmAction(null);
     }
     void checkLiveRelation();
-  }, [conversation?.id, checkLiveRelation]);
+  }, [conversation?.id, otherUser?.id, checkLiveRelation]);
 
   // Keep liveRelation synced with upstream relationStatus updates too
   useEffect(() => {
     if (relationStatus) {
+      relationCheckSeqRef.current += 1;
       updateLiveRelationIfChanged(relationStatus);
     }
   }, [relationStatus, updateLiveRelationIfChanged]);
@@ -1174,6 +1185,35 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         await fetch(`/api/relations/follow-request/${encodeURIComponent(otherUser.id)}`, {
           method: 'DELETE',
           headers: authHeaders,
+        });
+      }
+      await checkLiveRelation();
+    } finally {
+      setFollowLoading(false);
+    }
+  };
+
+  const handleUnfollowAction = async () => {
+    if (!otherUser || !currentUser || followLoading) return;
+    setFollowLoading(true);
+    try {
+      if (onUnfollow) {
+        const ok = await onUnfollow(otherUser);
+        if (ok === false) {
+          onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+          return;
+        }
+      } else if (isFirebaseSessionActive(currentUser.id)) {
+        await unfollowUserFs(currentUser.id, otherUser.id);
+      } else {
+        const authHeaders = await getAuthHeaders();
+        await fetch('/api/relations/unfollow', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            userId: currentUser.id,
+            targetUserId: otherUser.id,
+          }),
         });
       }
       await checkLiveRelation();
@@ -1887,30 +1927,33 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               </div>
             </div>
 
-            {/* Interactive Action Button */}
-            {isRequestedUser ? (
-              <button
-                type="button"
-                onClick={handleCancelRequestAction}
-                disabled={followLoading}
-                className="px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-neutral-200 hover:bg-rose-100 dark:bg-neutral-700 dark:hover:bg-rose-950/60 text-neutral-700 hover:text-rose-600 dark:text-neutral-200 dark:hover:text-rose-400 transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
-                title={t('action.cancel', 'Cancel Request')}
-              >
-                {followLoading ? '...' : 'Requested'}
-              </button>
-            ) : !isFollowingUser ? (
-              <button
-                type="button"
-                onClick={handleFollowAction}
-                disabled={followLoading}
-                className="px-4 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-md shadow-blue-500/20 transition-all hover:scale-105 active:scale-95 disabled:opacity-50 shrink-0 cursor-pointer"
-              >
-                {followLoading ? '...' : t('action.follow', 'Follow')}
-              </button>
-            ) : (
-              <span className="px-3 py-1.5 text-xs font-semibold rounded-xl bg-neutral-200 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-300 shrink-0">
-                {t('action.following', 'Following')}
-              </span>
+            {/* Interactive Follow / Follow Back / Requested / Unfollow Action Button */}
+            {otherUser && (
+              <FollowButton
+                currentUserId={currentUser?.id}
+                targetUser={otherUser}
+                followStatus={
+                  (isFollowingUser
+                    ? isFollowedByUser
+                      ? 'mutual'
+                      : 'following'
+                    : isRequestedUser
+                      ? 'requested'
+                      : isFollowedByUser
+                        ? 'followed_by'
+                        : 'not_following') as FollowStatus
+                }
+                onFollow={async () => {
+                  await handleFollowAction();
+                }}
+                onUnfollow={async () => {
+                  await handleUnfollowAction();
+                }}
+                onCancelRequest={async () => {
+                  await handleCancelRequestAction();
+                }}
+                size="sm"
+              />
             )}
           </div>
         ) : (
