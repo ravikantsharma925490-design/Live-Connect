@@ -580,15 +580,39 @@ export function useAuth() {
         }
 
         if (effectiveMeta) {
-          setSelfMeta(effectiveMeta);
+          const isFbActive = isFirebaseSessionActive(userId);
+          // When Firebase session is active, Firestore public_profiles.isPrivate is the source of truth
+          const authoritativePrivate =
+            isFbActive && activePub
+              ? Boolean(activePub.is_private)
+              : Boolean(effectiveMeta.isPrivate);
+
+          const reconciledMeta =
+            authoritativePrivate !== Boolean(effectiveMeta.isPrivate)
+              ? { ...effectiveMeta, isPrivate: authoritativePrivate }
+              : effectiveMeta;
+
+          setSelfMeta(reconciledMeta);
           if (profileRef.current && profileRef.current.id === userId) {
             updateProfileState({
               ...profileRef.current,
-              phone_number: effectiveMeta.phoneNumber ?? profileRef.current.phone_number ?? null,
-              is_private: effectiveMeta.isPrivate,
-              find_friends_enabled: effectiveMeta.findFriendsEnabled,
-              use_my_location: effectiveMeta.useMyLocation,
+              phone_number: reconciledMeta.phoneNumber ?? profileRef.current.phone_number ?? null,
+              is_private: authoritativePrivate,
+              find_friends_enabled: reconciledMeta.findFriendsEnabled,
+              use_my_location: reconciledMeta.useMyLocation,
             });
+          }
+
+          if (isFbActive && activePub) {
+            if (Boolean(effectiveMeta.isPrivate) !== Boolean(activePub.is_private)) {
+              // Push authoritative Firestore privacy state down to SQLite (never overwrite Firestore with stale SQLite)
+              void updateProfilePrivacySettingsApi({
+                isPrivate: Boolean(activePub.is_private),
+              }).catch(() => {});
+            }
+            if (!activePub.is_private) {
+              void autoAcceptAllFollowRequestsFs(userId, activePub).catch(() => {});
+            }
           }
           if (
             effectiveMeta.profileCompleted &&
@@ -1459,45 +1483,77 @@ export function useAuth() {
     useMyLocation?: boolean;
   }) => {
     if (!user) return { success: false, error: 'Not signed in' };
+    const isFbActive = isFirebaseSessionActive(user.id);
     const prevPrivate = selfMeta?.isPrivate ?? Boolean(profileRef.current?.is_private);
-    const res = await updateProfilePrivacySettingsApi(settings);
-    if (!res.success) {
+
+    if (isFbActive && settings.isPrivate !== undefined) {
+      try {
+        const updatedFsProfile = await updateUserProfileDocsFs(user.id, profileRef.current, {
+          is_private: settings.isPrivate,
+        });
+        if (settings.isPrivate === false) {
+          await autoAcceptAllFollowRequestsFs(user.id, updatedFsProfile || profileRef.current).catch(() => {});
+        }
+      } catch (fsErr: any) {
+        return {
+          success: false,
+          error: fsErr?.message || 'Failed to update account privacy settings.',
+        };
+      }
+    }
+
+    const res: {
+      success: boolean;
+      isPrivate?: boolean;
+      findFriendsEnabled?: boolean;
+      useMyLocation?: boolean;
+      error?: string;
+    } = await updateProfilePrivacySettingsApi(settings).catch(() => ({
+      success: false,
+      error: 'Could not reach server settings API',
+    }));
+
+    if (!isFbActive && !res.success) {
       return res;
     }
+
+    const resolvedPrivate =
+      settings.isPrivate !== undefined
+        ? Boolean(settings.isPrivate)
+        : (res.isPrivate ?? prevPrivate ?? false);
+    const resolvedFindFriends =
+      res.findFriendsEnabled ?? settings.findFriendsEnabled ?? selfMeta?.findFriendsEnabled ?? true;
+    const resolvedUseLocation =
+      res.useMyLocation ?? settings.useMyLocation ?? selfMeta?.useMyLocation ?? true;
 
     setSelfMeta((prev) => ({
       hasProfileRow: prev?.hasProfileRow ?? true,
       profileCompleted: prev?.profileCompleted ?? true,
       hasPhoneNumber: prev?.hasPhoneNumber ?? true,
+      phoneNumber: prev?.phoneNumber ?? null,
+      phoneHash: prev?.phoneHash ?? null,
       maskedPhone: prev?.maskedPhone ?? null,
       age: prev?.age ?? null,
-      isPrivate: res.isPrivate ?? settings.isPrivate ?? prev?.isPrivate ?? false,
-      findFriendsEnabled:
-        res.findFriendsEnabled ?? settings.findFriendsEnabled ?? prev?.findFriendsEnabled ?? true,
-      useMyLocation: res.useMyLocation ?? settings.useMyLocation ?? prev?.useMyLocation ?? true,
+      isPrivate: resolvedPrivate,
+      findFriendsEnabled: resolvedFindFriends,
+      useMyLocation: resolvedUseLocation,
     }));
 
     if (profileRef.current) {
       updateProfileState({
         ...profileRef.current,
-        is_private: res.isPrivate ?? settings.isPrivate ?? profileRef.current.is_private,
-        find_friends_enabled:
-          res.findFriendsEnabled ?? settings.findFriendsEnabled ?? profileRef.current.find_friends_enabled,
-        use_my_location:
-          res.useMyLocation ?? settings.useMyLocation ?? profileRef.current.use_my_location,
+        is_private: resolvedPrivate,
+        find_friends_enabled: resolvedFindFriends,
+        use_my_location: resolvedUseLocation,
       });
     }
 
-    if (isFirebaseSessionActive(user.id) && settings.isPrivate !== undefined) {
-      await updateUserProfileDocsFs(user.id, profileRef.current, {
-        is_private: settings.isPrivate,
-      }).catch(() => {});
-      if (prevPrivate && settings.isPrivate === false) {
-        await autoAcceptAllFollowRequestsFs(user.id, profileRef.current).catch(() => {});
-      }
-    }
-
-    return res;
+    return {
+      success: true,
+      isPrivate: resolvedPrivate,
+      findFriendsEnabled: resolvedFindFriends,
+      useMyLocation: resolvedUseLocation,
+    };
   };
 
   const signInWithGoogle = async (payload?: { credential?: string; accessToken?: string }) => {

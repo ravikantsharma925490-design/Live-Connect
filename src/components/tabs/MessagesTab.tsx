@@ -90,6 +90,7 @@ interface MessagesTabProps {
   getUserLastSeen: (profile?: Profile | null) => string;
   getRelationStatus?: (userId: string) => UserRelationStatus;
   onFollow?: (peer: Profile) => Promise<boolean>;
+  onCancelRequest?: (peer: Profile | string) => Promise<boolean | void>;
   onUnblock?: (peerId: string) => Promise<boolean>;
   onReportUser?: (
     peer: Profile,
@@ -144,6 +145,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   getUserLastSeen,
   getRelationStatus,
   onFollow,
+  onCancelRequest,
   onUnblock,
   onReportUser,
   onOpenBubblePicker,
@@ -1211,6 +1213,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
             onOpenForwardModal={onOpenForwardModal}
             relationStatus={activeRelationStatus}
             onFollow={onFollow}
+            onCancelRequest={onCancelRequest}
             onUnblock={onUnblock}
             onReportUser={onReportUser}
             onOpenBubblePicker={onOpenBubblePicker}

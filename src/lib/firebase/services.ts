@@ -4,6 +4,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -61,6 +62,16 @@ import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 // MAPPERS
 // ============================================================================
 
+export function parseBooleanFlag(val: unknown): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const clean = val.trim().toLowerCase();
+    return clean === 'true' || clean === '1' || clean === 'yes';
+  }
+  return false;
+}
+
 export function publicProfileDocToProfile(data: Record<string, any>, fallbackId?: string): Profile {
   const id = data.id || fallbackId || '';
   return {
@@ -71,10 +82,10 @@ export function publicProfileDocToProfile(data: Record<string, any>, fallbackId?
     bio: data.bio ?? null,
     gender: data.gender ?? null,
     country: data.country ?? null,
-    is_verified: Boolean(data.isVerified ?? data.is_verified),
-    is_private: Boolean(data.isPrivate ?? data.is_private),
+    is_verified: parseBooleanFlag(data.isVerified ?? data.is_verified),
+    is_private: parseBooleanFlag(data.isPrivate ?? data.is_private),
     bubble_style: isValidBubbleId(data.bubbleStyle ?? data.bubble_style) ? (data.bubbleStyle ?? data.bubble_style) : 'default',
-    is_online: Boolean(data.isOnline),
+    is_online: parseBooleanFlag(data.isOnline),
     last_seen: tsToIso(data.lastSeen),
     created_at: tsToIso(data.createdAt),
     updated_at: tsToIso(data.updatedAt),
@@ -923,6 +934,107 @@ export async function updateUserProfileDocsFs(
     });
   }
 
+  const repairPublicProfileAndRetry = async (origErr: unknown): Promise<boolean> => {
+    const code = String((origErr as any)?.code || '').toLowerCase();
+    const msg = String((origErr as any)?.message || origErr || '').toLowerCase();
+    const isNotFound = code.includes('not-found') || msg.includes('no document to update') || msg.includes('not found');
+    const isPermDenied = isPermissionDeniedError(origErr);
+    if (!isNotFound && !isPermDenied) return false;
+
+    const existingPub = await getDocDataFromServerWithRestFallback(path, 'public_profiles', userId).catch(
+      () => ({ exists: false, data: undefined as Record<string, any> | undefined })
+    );
+    const ex = existingPub.data || {};
+    const allowedKeys = new Set([
+      'id',
+      'username',
+      'displayName',
+      'avatarUrl',
+      'bio',
+      'gender',
+      'country',
+      'isOnline',
+      'isPublic',
+      'isVerified',
+      'isPrivate',
+      'bubbleStyle',
+      'lastSeen',
+      'createdAt',
+      'updatedAt',
+    ]);
+    const requiredKeys = ['id', 'username', 'displayName', 'isOnline', 'isPublic', 'lastSeen', 'createdAt', 'updatedAt'];
+    const exKeys = Object.keys(ex);
+    const hasInvalidSchema =
+      !existingPub.exists ||
+      ex.id !== userId ||
+      ex.isPublic !== true ||
+      exKeys.some((k) => !allowedKeys.has(k)) ||
+      requiredKeys.some((k) => !(k in ex) || ex[k] === undefined || ex[k] === null);
+
+    if (existingPub.exists && !hasInvalidSchema) {
+      return false;
+    }
+    if (existingPub.exists && parseBooleanFlag(ex.isVerified)) {
+      return false;
+    }
+
+    const rawUname = sanitizeUsername(
+      updates.username ?? (typeof ex.username === 'string' ? ex.username : currentProfile?.username) ?? ''
+    );
+    const safeUsername = FIREBASE_CONSTRAINTS.USERNAME_REGEX.test(rawUname)
+      ? rawUname
+      : `user_${userId.slice(0, 8).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'member'}`;
+    const safeDisplayName =
+      sanitizeStr(
+        updates.display_name ?? ex.displayName ?? currentProfile?.display_name ?? safeUsername,
+        FIREBASE_CONSTRAINTS.MAX_DISPLAY_NAME
+      ) || safeUsername;
+    const safeAvatar = sanitizeOptionalStr(
+      updates.avatar_url !== undefined ? updates.avatar_url : ex.avatarUrl ?? currentProfile?.avatar_url,
+      FIREBASE_CONSTRAINTS.MAX_AVATAR_URL
+    );
+    const safeBio = sanitizeOptionalStr(
+      updates.bio !== undefined ? updates.bio : ex.bio ?? currentProfile?.bio,
+      FIREBASE_CONSTRAINTS.MAX_BIO
+    );
+    const safeGender = sanitizeOptionalStr(
+      updates.gender !== undefined ? updates.gender : ex.gender ?? currentProfile?.gender,
+      FIREBASE_CONSTRAINTS.MAX_GENDER
+    );
+    const safeCountry = sanitizeOptionalStr(
+      updates.country !== undefined ? updates.country : ex.country ?? currentProfile?.country,
+      FIREBASE_CONSTRAINTS.MAX_COUNTRY
+    );
+    const safeBubble = isValidBubbleId(ex.bubbleStyle ?? currentProfile?.bubble_style)
+      ? (ex.bubbleStyle ?? currentProfile?.bubble_style)
+      : 'default';
+    const nextIsPrivate =
+      updates.is_private !== undefined
+        ? Boolean(updates.is_private)
+        : parseBooleanFlag(ex.isPrivate ?? currentProfile?.is_private ?? false);
+
+    if (existingPub.exists) {
+      await deleteDoc(doc(db, 'public_profiles', userId)).catch(() => {});
+    }
+    await setDoc(doc(db, 'public_profiles', userId), {
+      id: userId,
+      username: safeUsername,
+      displayName: safeDisplayName,
+      avatarUrl: safeAvatar,
+      bio: safeBio,
+      gender: safeGender,
+      country: safeCountry,
+      isPrivate: nextIsPrivate,
+      bubbleStyle: safeBubble,
+      isOnline: updates.is_online !== undefined ? Boolean(updates.is_online) : parseBooleanFlag(ex.isOnline ?? true),
+      isPublic: true,
+      lastSeen: serverTimestamp(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  };
+
   try {
     await withFirestoreTimeout(batch.commit(), 5500);
   } catch (err) {
@@ -930,10 +1042,16 @@ export async function updateUserProfileDocsFs(
       try {
         await restCommitWrites(restOps);
       } catch (restErr) {
-        handleFirestoreError(restErr, OperationType.UPDATE, path);
+        const repaired = await repairPublicProfileAndRetry(restErr).catch(() => false);
+        if (!repaired) {
+          handleFirestoreError(restErr, OperationType.UPDATE, path);
+        }
       }
     } else {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      const repaired = await repairPublicProfileAndRetry(err).catch(() => false);
+      if (!repaired) {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     }
   }
 
@@ -1172,6 +1290,55 @@ export async function searchPublicProfilesFs(queryText: string, currentUserId: s
 // SOCIAL RELATIONS (FOLLOWS & BLOCKS)
 // ============================================================================
 
+async function deleteDocWithRestFallback(docPath: string, ...pathSegments: [string, ...string[]]): Promise<void> {
+  try {
+    await withFirestoreTimeout(deleteDoc(doc(db, ...pathSegments)), 6000);
+  } catch (err) {
+    if (isOfflineOrUnavailableError(err)) {
+      await restCommitWrites([{ type: 'delete', path: docPath }]).catch(() => {});
+    }
+  }
+}
+
+async function sweepStrayFollowRequestsForPairFs(requesterId: string, targetUserId: string): Promise<void> {
+  const canonicalId = `${requesterId}_${targetUserId}`;
+  try {
+    const snap = await withFirestoreTimeout(
+      getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', requesterId))),
+      4000
+    );
+    const matches = snap.docs.filter((d) => d.data()?.targetId === targetUserId || d.id === canonicalId);
+    if (matches.length > 0) {
+      await Promise.all(matches.map((d) => deleteDoc(d.ref).catch(() => {})));
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export async function fetchTargetAccountPrivacyFs(
+  targetUserId: string
+): Promise<{ exists: boolean; isPrivate: boolean; profile: Profile | null }> {
+  if (!targetUserId || !isValidFirestoreId(targetUserId)) {
+    return { exists: false, isPrivate: false, profile: null };
+  }
+  const snap = await getDocDataFromServerWithRestFallback(
+    `public_profiles/${targetUserId}`,
+    'public_profiles',
+    targetUserId
+  ).catch(() => ({ exists: false, data: undefined as Record<string, any> | undefined }));
+
+  if (!snap.exists || !snap.data) {
+    return { exists: false, isPrivate: false, profile: null };
+  }
+  const isPrivate = parseBooleanFlag(snap.data.isPrivate ?? snap.data.is_private);
+  return {
+    exists: true,
+    isPrivate,
+    profile: publicProfileDocToProfile(snap.data, targetUserId),
+  };
+}
+
 export async function fetchRelationStatusFs(userId: string, targetUserId: string): Promise<UserRelationStatus> {
   if (!userId || !targetUserId || userId === targetUserId) {
     return {
@@ -1187,13 +1354,17 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
     };
   }
 
+  const forwardId = `${userId}_${targetUserId}`;
+  const reverseId = `${targetUserId}_${userId}`;
+
   try {
-    const [f1, f2, b1, b2, fr] = await Promise.all([
-      getDocDataFromServerWithRestFallback(`follows/${userId}_${targetUserId}`, 'follows', `${userId}_${targetUserId}`).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`follows/${targetUserId}_${userId}`, 'follows', `${targetUserId}_${userId}`).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`blocks/${userId}_${targetUserId}`, 'blocks', `${userId}_${targetUserId}`).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`blocks/${targetUserId}_${userId}`, 'blocks', `${targetUserId}_${userId}`).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`follow_requests/${userId}_${targetUserId}`, 'follow_requests', `${userId}_${targetUserId}`).catch(() => ({ exists: false })),
+    const [f1, f2, b1, b2, fr, targetPrivacy] = await Promise.all([
+      getDocDataFromServerWithRestFallback(`follows/${forwardId}`, 'follows', forwardId).catch(() => ({ exists: false })),
+      getDocDataFromServerWithRestFallback(`follows/${reverseId}`, 'follows', reverseId).catch(() => ({ exists: false })),
+      getDocDataFromServerWithRestFallback(`blocks/${forwardId}`, 'blocks', forwardId).catch(() => ({ exists: false })),
+      getDocDataFromServerWithRestFallback(`blocks/${reverseId}`, 'blocks', reverseId).catch(() => ({ exists: false })),
+      getDocDataFromServerWithRestFallback(`follow_requests/${forwardId}`, 'follow_requests', forwardId).catch(() => ({ exists: false })),
+      fetchTargetAccountPrivacyFs(targetUserId).catch(() => ({ exists: false, isPrivate: false, profile: null })),
     ]);
 
     const isBlockedByMe = Boolean(b1?.exists);
@@ -1201,7 +1372,14 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
     const isBlocked = isBlockedByMe || isBlockedByThem;
     const isFollowing = !isBlocked && Boolean(f1?.exists);
     const isFollowedBy = !isBlocked && Boolean(f2?.exists);
-    const isRequested = !isBlocked && !isFollowing && Boolean(fr?.exists);
+
+    // Self-heal: public accounts NEVER have active pending follow requests
+    const isTargetKnownPublic = targetPrivacy.exists && !targetPrivacy.isPrivate;
+    let isRequested = !isBlocked && !isFollowing && Boolean(fr?.exists);
+    if (fr?.exists && (isBlocked || isFollowing || isTargetKnownPublic)) {
+      isRequested = false;
+      void deleteDocWithRestFallback(`follow_requests/${forwardId}`, 'follow_requests', forwardId);
+    }
 
     return {
       isFollowing,
@@ -1215,7 +1393,7 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
       followingCount: 0,
     };
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `follows/${userId}_${targetUserId}`);
+    handleFirestoreError(err, OperationType.GET, `follows/${forwardId}`);
   }
 }
 
@@ -1225,7 +1403,8 @@ export async function followUserFs(
   userMeta?: Profile | null,
   targetMeta?: Profile | null
 ): Promise<{
-  requested?: boolean;
+  requested: boolean;
+  isFollowing: boolean;
   isFollowedBy: boolean;
   isMutual: boolean;
   conversationId?: string | null;
@@ -1240,38 +1419,54 @@ export async function followUserFs(
 
   await ensureSelfPublicProfileDocFs(userId, userMeta);
 
-  const rel = await fetchRelationStatusFs(userId, targetUserId);
-  if (rel.isBlocked) {
+  const forwardId = `${userId}_${targetUserId}`;
+  const reverseId = `${targetUserId}_${userId}`;
+  const followPath = `follows/${forwardId}`;
+  const reqPath = `follow_requests/${forwardId}`;
+
+  // Fetch live blocks, follow docs, and authoritative target public_profiles privacy from server
+  const [b1, b2, f1, f2, fr, targetPrivacy] = await Promise.all([
+    getDocDataFromServerWithRestFallback(`blocks/${forwardId}`, 'blocks', forwardId).catch(() => ({ exists: false })),
+    getDocDataFromServerWithRestFallback(`blocks/${reverseId}`, 'blocks', reverseId).catch(() => ({ exists: false })),
+    getDocDataFromServerWithRestFallback(followPath, 'follows', forwardId).catch(() => ({ exists: false })),
+    getDocDataFromServerWithRestFallback(`follows/${reverseId}`, 'follows', reverseId).catch(() => ({ exists: false })),
+    getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', forwardId).catch(() => ({ exists: false })),
+    fetchTargetAccountPrivacyFs(targetUserId),
+  ]);
+
+  if (b1?.exists || b2?.exists) {
     throw new Error('Cannot follow this user.');
   }
 
-  let isTargetPrivate = Boolean(targetMeta?.is_private);
-  const targetSnap = await getDocDataFromServerWithRestFallback(
-    `public_profiles/${targetUserId}`,
-    'public_profiles',
-    targetUserId
-  ).catch(() => ({ exists: false, data: undefined }));
-  if (targetSnap.exists && targetSnap.data) {
-    isTargetPrivate = Boolean(targetSnap.data.isPrivate ?? targetSnap.data.is_private);
-  } else if (!targetSnap.exists && !rel.isFollowing) {
+  const alreadyFollowing = Boolean(f1?.exists);
+  const isFollowedBy = Boolean(f2?.exists);
+
+  if (!targetPrivacy.exists && !alreadyFollowing) {
     const missingErr = new Error('This profile is unavailable.') as Error & { code?: string };
     missingErr.code = 'target-profile-missing';
     throw missingErr;
   }
 
+  // Strictly determined from live server public_profiles doc (NEVER from stale targetMeta stub)
+  const isTargetPrivate = targetPrivacy.isPrivate;
+  const liveTargetProfile = targetPrivacy.profile || targetMeta || null;
   const actorName = userMeta?.display_name || userMeta?.username || 'Someone';
 
-  const createFollowRequestDoc = async (): Promise<{
-    requested?: boolean;
-    isFollowedBy: boolean;
-    isMutual: boolean;
-    conversationId?: string | null;
-    conversation?: Conversation | null;
-  }> => {
-    const reqId = `${userId}_${targetUserId}`;
-    const reqPath = `follow_requests/${reqId}`;
+  // Helper: create pending request ONLY when target is confirmed PRIVATE
+  const createPrivateFollowRequest = async () => {
+    if (fr?.exists) {
+      return {
+        requested: true,
+        isFollowing: false,
+        isFollowedBy,
+        isMutual: false,
+        conversationId: null,
+        conversation: null,
+      };
+    }
+
     const reqPayload = {
-      id: reqId,
+      id: forwardId,
       requesterId: userId,
       targetId: targetUserId,
       status: 'pending',
@@ -1279,9 +1474,10 @@ export async function followUserFs(
       requesterUsername: sanitizeOptionalStr(userMeta?.username, 32),
       requesterAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
     };
+
     try {
       await withFirestoreTimeout(
-        setDoc(doc(db, 'follow_requests', reqId), {
+        setDoc(doc(db, 'follow_requests', forwardId), {
           ...reqPayload,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -1290,37 +1486,23 @@ export async function followUserFs(
       );
     } catch (writeErr) {
       if (isOfflineOrUnavailableError(writeErr)) {
-        try {
-          await restCommitWrites([
-            {
-              type: 'set',
-              path: reqPath,
-              data: reqPayload,
-              serverTimestampFields: ['createdAt', 'updatedAt'],
-            },
-          ]);
-        } catch (restErr) {
-          if (isPermissionDeniedError(restErr)) {
-            const existingReq = await getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', reqId).catch(() => ({ exists: false }));
-            if (existingReq.exists) {
-              return {
-                requested: true,
-                isFollowedBy: rel.isFollowedBy,
-                isMutual: false,
-                conversationId: null,
-                conversation: null,
-              };
-            }
-          }
+        await restCommitWrites([
+          {
+            type: 'set',
+            path: reqPath,
+            data: reqPayload,
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+          },
+        ]).catch((restErr) => {
           handleFirestoreError(restErr, OperationType.CREATE, reqPath);
-        }
-      } else if (isPermissionDeniedError(writeErr)) {
-        const existingReq = await getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', reqId).catch(() => ({ exists: false }));
+        });
+      } else {
+        const existingReq = await getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', forwardId).catch(
+          () => ({ exists: false })
+        );
         if (!existingReq.exists) {
           handleFirestoreError(writeErr, OperationType.CREATE, reqPath);
         }
-      } else {
-        handleFirestoreError(writeErr, OperationType.CREATE, reqPath);
       }
     }
 
@@ -1342,40 +1524,30 @@ export async function followUserFs(
 
     return {
       requested: true,
-      isFollowedBy: rel.isFollowedBy,
+      isFollowing: false,
+      isFollowedBy,
       isMutual: false,
       conversationId: null,
       conversation: null,
     };
   };
 
-  // If target account is private and viewer isn't already following, create a pending follow request instead
-  if (isTargetPrivate && !rel.isFollowing) {
-    if (rel.isRequested) {
-      return {
-        requested: true,
-        isFollowedBy: rel.isFollowedBy,
-        isMutual: false,
-        conversationId: null,
-        conversation: null,
-      };
-    }
-    return await createFollowRequestDoc();
+  // Private account & not already following -> send follow request
+  if (isTargetPrivate && !alreadyFollowing) {
+    return await createPrivateFollowRequest();
   }
 
-  const followId = `${userId}_${targetUserId}`;
-  const path = `follows/${followId}`;
-
+  // Public account (or already following): direct follow and clean up any stale request
   try {
-    if (!rel.isFollowing) {
+    if (!alreadyFollowing) {
       const followData = {
-        id: followId,
+        id: forwardId,
         followerId: userId,
         followingId: targetUserId,
       };
       try {
         await withFirestoreTimeout(
-          setDoc(doc(db, 'follows', followId), {
+          setDoc(doc(db, 'follows', forwardId), {
             ...followData,
             createdAt: serverTimestamp(),
           }),
@@ -1383,43 +1555,30 @@ export async function followUserFs(
         );
       } catch (writeErr) {
         if (isOfflineOrUnavailableError(writeErr)) {
-          try {
-            await restCommitWrites([
-              {
-                type: 'set',
-                path,
-                data: followData,
-                serverTimestampFields: ['createdAt'],
-              },
-            ]);
-          } catch (restErr) {
+          await restCommitWrites([
+            {
+              type: 'set',
+              path: followPath,
+              data: followData,
+              serverTimestampFields: ['createdAt'],
+            },
+          ]).catch(async (restErr) => {
             if (isPermissionDeniedError(restErr)) {
-              const existingFollow = await getDocDataFromServerWithRestFallback(path, 'follows', followId).catch(() => ({ exists: false }));
-              if (!existingFollow.exists) {
-                const freshTarget = await getDocDataFromServerWithRestFallback(
-                  `public_profiles/${targetUserId}`,
-                  'public_profiles',
-                  targetUserId
-                ).catch(() => ({ exists: false, data: undefined }));
-                if (freshTarget.exists && (freshTarget.data?.isPrivate ?? freshTarget.data?.is_private) === true) {
-                  return await createFollowRequestDoc();
-                }
-                throw restErr;
+              const recheck = await fetchTargetAccountPrivacyFs(targetUserId).catch(() => null);
+              if (recheck?.exists && recheck.isPrivate) {
+                throw Object.assign(new Error('__TARGET_BECAME_PRIVATE__'), { isPrivateSwitch: true });
               }
-            } else {
-              throw restErr;
             }
-          }
+            throw restErr;
+          });
         } else if (isPermissionDeniedError(writeErr)) {
-          const existingFollow = await getDocDataFromServerWithRestFallback(path, 'follows', followId).catch(() => ({ exists: false }));
+          const existingFollow = await getDocDataFromServerWithRestFallback(followPath, 'follows', forwardId).catch(
+            () => ({ exists: false })
+          );
           if (!existingFollow.exists) {
-            const freshTarget = await getDocDataFromServerWithRestFallback(
-              `public_profiles/${targetUserId}`,
-              'public_profiles',
-              targetUserId
-            ).catch(() => ({ exists: false, data: undefined }));
-            if (freshTarget.exists && (freshTarget.data?.isPrivate ?? freshTarget.data?.is_private) === true) {
-              return await createFollowRequestDoc();
+            const recheck = await fetchTargetAccountPrivacyFs(targetUserId).catch(() => null);
+            if (recheck?.exists && recheck.isPrivate) {
+              return await createPrivateFollowRequest();
             }
             throw writeErr;
           }
@@ -1429,18 +1588,12 @@ export async function followUserFs(
       }
     }
 
-    if (rel.isRequested) {
-      await deleteDoc(doc(db, 'follow_requests', followId)).catch(() => {});
+    // Remove any stale follow_requests doc if this target was previously private
+    if (fr?.exists) {
+      await deleteDocWithRestFallback(reqPath, 'follow_requests', forwardId);
     }
+    void sweepStrayFollowRequestsForPairFs(userId, targetUserId);
 
-    const reverseRes = await getDocDataFromServerWithRestFallback(
-      `follows/${targetUserId}_${userId}`,
-      'follows',
-      `${targetUserId}_${userId}`
-    ).catch(() => ({ exists: false }));
-    const isFollowedBy = Boolean(reverseRes.exists);
-
-    // Create follow/follow_back notification
     const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
     const notifType = isFollowedBy ? 'follow_back' : 'follow';
     await setDoc(doc(db, 'users', targetUserId, 'notifications', notifId), {
@@ -1479,7 +1632,7 @@ export async function followUserFs(
           updated_at: nowIso,
         };
       const peerProf: Profile =
-        targetMeta ||
+        liveTargetProfile ||
         (await fetchPublicProfileFs(targetUserId, userId).catch(() => null)) || {
           id: targetUserId,
           username: 'user',
@@ -1496,49 +1649,41 @@ export async function followUserFs(
 
     return {
       requested: false,
+      isFollowing: true,
       isFollowedBy,
       isMutual: isFollowedBy,
       conversationId: autoConv?.id || convId,
       conversation: autoConv,
     };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
+  } catch (err: any) {
+    if (err?.isPrivateSwitch) {
+      return await createPrivateFollowRequest();
+    }
+    handleFirestoreError(err, OperationType.CREATE, followPath);
   }
 }
 
 export async function cancelFollowRequestFs(requesterId: string, targetUserId: string): Promise<void> {
   if (!requesterId || !targetUserId) return;
   const reqId = `${requesterId}_${targetUserId}`;
-  const path = `follow_requests/${reqId}`;
+  const reqPath = `follow_requests/${reqId}`;
+
   try {
     await withFirestoreTimeout(deleteDoc(doc(db, 'follow_requests', reqId)), 6000);
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
-      await restCommitWrites([{ type: 'delete', path }]).catch(() => {});
-      return;
+      await restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {});
+    } else {
+      const existing = await getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', reqId).catch(() => ({
+        exists: false,
+      }));
+      if (existing.exists) {
+        handleFirestoreError(err, OperationType.DELETE, reqPath);
+      }
     }
-    const existing = await getDocDataFromServerWithRestFallback(path, 'follow_requests', reqId).catch(() => ({
-      exists: false,
-    }));
-    if (!existing.exists) {
-      return;
-    }
-    handleFirestoreError(err, OperationType.DELETE, path);
   }
 
-  // Sweep any stray non-canonical follow_requests docs for this requester -> target pair
-  try {
-    const snap = await withFirestoreTimeout(
-      getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', requesterId))),
-      4000
-    );
-    const extras = snap.docs.filter((d) => d.id !== reqId && d.data()?.targetId === targetUserId);
-    if (extras.length > 0) {
-      await Promise.all(extras.map((d) => deleteDoc(d.ref).catch(() => {})));
-    }
-  } catch {
-    // Best-effort cleanup
-  }
+  await sweepStrayFollowRequestsForPairFs(requesterId, targetUserId);
 }
 
 export async function respondFollowRequestFs(
@@ -1555,14 +1700,9 @@ export async function respondFollowRequestFs(
   const reqId = `${requesterId}_${targetId}`;
   const reqPath = `follow_requests/${reqId}`;
   const followPath = `follows/${reqId}`;
+
   if (action === 'reject') {
-    try {
-      await withFirestoreTimeout(deleteDoc(doc(db, 'follow_requests', reqId)), 6000);
-    } catch (err) {
-      if (isOfflineOrUnavailableError(err)) {
-        await restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {});
-      }
-    }
+    await deleteDocWithRestFallback(reqPath, 'follow_requests', reqId);
     return { isMutual: false, conversationId: null, conversation: null };
   }
 
@@ -1571,13 +1711,7 @@ export async function respondFollowRequestFs(
   }));
 
   if (existingFollow.exists) {
-    try {
-      await withFirestoreTimeout(deleteDoc(doc(db, 'follow_requests', reqId)), 6000);
-    } catch (err) {
-      if (isOfflineOrUnavailableError(err)) {
-        await restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {});
-      }
-    }
+    await deleteDocWithRestFallback(reqPath, 'follow_requests', reqId);
   } else {
     const batch = writeBatch(db);
     batch.set(doc(db, 'follows', reqId), {
@@ -1682,16 +1816,19 @@ export async function autoAcceptAllFollowRequestsFs(
   targetId: string,
   targetProfile?: Profile | null
 ): Promise<void> {
+  if (!targetId || !isValidFirestoreId(targetId)) return;
   try {
-    const snap = await getDocs(
-      query(collection(db, 'follow_requests'), where('targetId', '==', targetId))
+    const q = query(collection(db, 'follow_requests'), where('targetId', '==', targetId));
+    const snap = await withFirestoreTimeout(getDocsFromServer(q), 6000).catch(() =>
+      withFirestoreTimeout(getDocs(q), 4000)
     );
     const pendingDocs = snap.docs.filter((d) => (d.data()?.status ?? 'pending') === 'pending');
     if (pendingDocs.length === 0) return;
+
     await Promise.all(
       pendingDocs.map((d) => {
-        const reqId = d.data()?.requesterId;
-        if (!reqId) return Promise.resolve();
+        const reqId = d.data()?.requesterId || String(d.id).split('_')[0];
+        if (!reqId || reqId === targetId) return Promise.resolve();
         return respondFollowRequestFs(targetId, reqId, 'accept', targetProfile).catch(() => {});
       })
     );
@@ -1703,7 +1840,7 @@ export async function autoAcceptAllFollowRequestsFs(
 export async function unfollowUserFs(userId: string, targetUserId: string): Promise<void> {
   if (!userId || !targetUserId) return;
   const followId = `${userId}_${targetUserId}`;
-  const path = `follows/${followId}`;
+  const followPath = `follows/${followId}`;
   const reqPath = `follow_requests/${followId}`;
 
   try {
@@ -1714,20 +1851,19 @@ export async function unfollowUserFs(userId: string, targetUserId: string): Prom
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
       await restCommitWrites([
-        { type: 'delete', path },
+        { type: 'delete', path: followPath },
         { type: 'delete', path: reqPath },
       ]);
     } else {
-      const existing = await getDocDataFromServerWithRestFallback(path, 'follows', followId).catch(() => ({
+      const existing = await getDocDataFromServerWithRestFallback(followPath, 'follows', followId).catch(() => ({
         exists: true,
       }));
       if (existing.exists) {
-        handleFirestoreError(err, OperationType.DELETE, path);
+        handleFirestoreError(err, OperationType.DELETE, followPath);
       }
     }
   }
 
-  // Sweep any stray non-canonical follow/request docs between userId and targetUserId
   try {
     const [extraFollowsSnap, extraReqSnap] = await Promise.all([
       withFirestoreTimeout(

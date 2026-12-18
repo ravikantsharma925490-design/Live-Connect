@@ -787,6 +787,8 @@ service cloud.firestore {
                        incoming().createdAt == request.time &&
                        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
                        exists(/databases/$(database)/documents/public_profiles/$(incoming().targetId)) &&
+                       ('isPrivate' in get(/databases/$(database)/documents/public_profiles/$(incoming().targetId)).data) &&
+                       get(/databases/$(database)/documents/public_profiles/$(incoming().targetId)).data.isPrivate == true &&
                        !isBlockedPair(incoming().requesterId, incoming().targetId);
       allow update: if false;
       allow delete: if isSignedIn() && isValidCompositeId(requestId) && (

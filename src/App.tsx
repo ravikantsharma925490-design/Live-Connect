@@ -986,6 +986,7 @@ function LiveConnectApp() {
             getUserLastSeen={getUserLastSeen}
             getRelationStatus={socialRelations.getRelationStatus}
             onFollow={socialRelations.followUser}
+            onCancelRequest={socialRelations.cancelFollowRequest}
             onUnblock={socialRelations.unblockUser}
             onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
             onReportUser={(peer, conversationId, reportedMessage) => {

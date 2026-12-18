@@ -57,6 +57,7 @@ import { VerifiedBadge } from '../ui/VerifiedBadge';
 import { useMessages } from '@/src/hooks/useMessages';
 import { db, isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import {
+  cancelFollowRequestFs,
   fetchRelationStatusFs,
   followUserFs,
   pinConversationMessageFs,
@@ -103,6 +104,7 @@ interface ChatWindowProps {
   onOpenForwardModal?: (message: any) => void;
   relationStatus?: UserRelationStatus;
   onFollow?: (peer: Profile) => Promise<boolean>;
+  onCancelRequest?: (peer: Profile | string) => Promise<boolean | void>;
   onUnblock?: (peerId: string) => Promise<boolean>;
   onReportUser?: (
     peer: Profile,
@@ -131,6 +133,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onFollow,
   onUnblock,
   onReportUser,
+  onCancelRequest,
   onOpenBubblePicker,
 }) => {
   const { t, currentLanguage } = useLanguage();
@@ -145,7 +148,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [showThemePicker, setShowThemePicker] = useState(false);
   const [savingOption, setSavingOption] = useState(false);
   const [followLoading, setFollowLoading] = useState(false);
-  const [localFollowed, setLocalFollowed] = useState(false);
   const [liveRelation, setLiveRelation] = useState<UserRelationStatus | null>(null);
   const [viewingImage, setViewingImage] = useState<{ url: string; caption?: string } | null>(null);
   const [livePinnedMessageId, setLivePinnedMessageId] = useState<string | null>(
@@ -203,26 +205,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const username = otherUser?.username || '';
   const avatarUrl = otherUser?.avatar_url;
 
-  const isBlocked = Boolean(liveRelation ? liveRelation.isBlocked : relationStatus?.isBlocked);
-  const isFollowingUser = Boolean(
-    localFollowed ||
-    (liveRelation !== null ? liveRelation.isFollowing : relationStatus?.isFollowing)
-  );
-  const isRequestedUser = Boolean(
-    !isBlocked &&
-    !isFollowingUser &&
-    (liveRelation !== null ? liveRelation.isRequested : relationStatus?.isRequested)
-  );
-  const isFollowedByUser = Boolean(
-    liveRelation !== null ? liveRelation.isFollowedBy : relationStatus?.isFollowedBy
-  );
+  const effectiveRelation = liveRelation || relationStatus;
+  const isBlocked = Boolean(effectiveRelation?.isBlocked);
+  const isFollowingUser = !isBlocked && Boolean(effectiveRelation?.isFollowing);
+  const isRequestedUser = !isBlocked && !isFollowingUser && Boolean(effectiveRelation?.isRequested);
+  const isFollowedByUser = !isBlocked && Boolean(effectiveRelation?.isFollowedBy);
   const isMutual =
     isSelf ||
-    Boolean(
-      (liveRelation && (liveRelation.isMutual || (liveRelation.isFollowing && liveRelation.isFollowedBy))) ||
-      (relationStatus && (relationStatus.isMutual || (relationStatus.isFollowing && relationStatus.isFollowedBy))) ||
-      (isFollowingUser && isFollowedByUser)
-    );
+    (!isBlocked &&
+      Boolean(effectiveRelation?.isMutual || (isFollowingUser && isFollowedByUser)));
 
   const canChat = !isBlocked && (isSelf || isMutual);
   const canCall = !isBlocked && (isSelf || isMutual);
@@ -589,15 +580,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const currentConvIdRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    const explicitlyUnfollowed =
-      (liveRelation !== null && !liveRelation.isFollowing) ||
-      (liveRelation === null && relationStatus && !relationStatus.isFollowing);
-    if (explicitlyUnfollowed && localFollowed) {
-      setLocalFollowed(false);
-    }
-  }, [liveRelation?.isFollowing, relationStatus?.isFollowing, liveRelation, relationStatus, localFollowed]);
-
   // Direct Live Relation Check from backend (only updates state when relation flags change)
   const updateLiveRelationIfChanged = useCallback((data: UserRelationStatus) => {
     setLiveRelation((prev) => {
@@ -648,22 +630,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     const convId = conversation?.id || null;
     if (currentConvIdRef.current !== convId) {
       currentConvIdRef.current = convId;
-      setLocalFollowed(false);
       setLiveRelation(null);
       setShowOptionsDropdown(false);
       setConfirmAction(null);
     }
-    checkLiveRelation();
+    void checkLiveRelation();
   }, [conversation?.id, checkLiveRelation]);
 
-  // Polling check relation while chat window is open
+  // Keep liveRelation synced with upstream relationStatus updates too
   useEffect(() => {
-    if (!otherUser?.id || isSelf) return;
+    if (relationStatus) {
+      updateLiveRelationIfChanged(relationStatus);
+    }
+  }, [relationStatus, updateLiveRelationIfChanged]);
+
+  // Polling fallback when not using live Firebase listeners
+  useEffect(() => {
+    if (!otherUser?.id || isSelf || (currentUser?.id && isFirebaseSessionActive(currentUser.id))) return;
     const interval = setInterval(() => {
-      checkLiveRelation();
-    }, 2000);
+      void checkLiveRelation();
+    }, 3500);
     return () => clearInterval(interval);
-  }, [otherUser?.id, isSelf, checkLiveRelation]);
+  }, [currentUser?.id, otherUser?.id, isSelf, checkLiveRelation]);
 
   // Stable callbacks passed to memoized MessageBubble
   const handleViewImage = useCallback((url: string, caption?: string) => {
@@ -1118,99 +1106,76 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
           return;
         }
-      }
-      if (isFirebaseSessionActive(currentUser.id)) {
-        const followData = onFollow
-          ? await fetchRelationStatusFs(currentUser.id, otherUser.id)
-          : await followUserFs(currentUser.id, otherUser.id, currentUser, otherUser);
-        const nowFollowing =
-          'isFollowing' in followData
-            ? Boolean(followData.isFollowing)
-            : !Boolean(followData.requested);
-        const nowRequested =
-          'isRequested' in followData
-            ? Boolean(followData.isRequested)
-            : 'requested' in followData
-              ? Boolean(followData.requested)
-              : false;
-        const wasFollowed = Boolean(
-          followData.isFollowedBy ||
-          relationStatus?.isFollowedBy ||
-          liveRelation?.isFollowedBy
-        );
-        setLocalFollowed(nowFollowing);
-        setLiveRelation((prev) => ({
-          ...(prev || {
-            isBlockedByMe: false,
-            isBlockedByThem: false,
-            isBlocked: false,
-            followersCount: 0,
-            followingCount: 0,
-          }),
-          isFollowing: nowFollowing,
-          isRequested: nowRequested,
-          isFollowedBy: wasFollowed,
-          isMutual: nowFollowing && Boolean(followData.isMutual || wasFollowed),
-        }));
+      } else if (isFirebaseSessionActive(currentUser.id)) {
+        const followData = await followUserFs(currentUser.id, otherUser.id, currentUser, otherUser);
+        if (followData.isMutual && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('liveconnect_conversation_created', {
+              detail: {
+                conversationId: followData.conversationId,
+                conversation: followData.conversation,
+                targetUserId: otherUser.id,
+                targetProfile: otherUser,
+              },
+            })
+          );
+        }
       } else {
         const authHeaders = await getAuthHeaders();
-        const res = await fetch(onFollow ? '/api/relations/status' : '/api/relations/follow', {
+        const res = await fetch('/api/relations/follow', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             userId: currentUser.id,
             targetUserId: otherUser.id,
-            ...(onFollow ? {} : { userMeta: currentUser, targetMeta: otherUser }),
+            userMeta: currentUser,
+            targetMeta: otherUser,
           }),
         });
-        if (res.ok) {
-          const followData = await res.json();
-          if (followData) {
-            const nowFollowing =
-              'isFollowing' in followData
-                ? Boolean(followData.isFollowing)
-                : !Boolean(followData.requested);
-            const nowRequested =
-              'isRequested' in followData
-                ? Boolean(followData.isRequested)
-                : 'requested' in followData
-                  ? Boolean(followData.requested)
-                  : false;
-            const wasFollowed = Boolean(
-              followData.isFollowedBy ||
-              relationStatus?.isFollowedBy ||
-              liveRelation?.isFollowedBy
-            );
-            setLocalFollowed(nowFollowing);
-            setLiveRelation((prev) => ({
-              ...(prev || {
-                isBlockedByMe: false,
-                isBlockedByThem: false,
-                isBlocked: false,
-                followersCount: 0,
-                followingCount: 0,
-              }),
-              isFollowing: nowFollowing,
-              isRequested: nowRequested,
-              isFollowedBy: wasFollowed,
-              isMutual: nowFollowing && Boolean(followData.isMutual || wasFollowed),
-            }));
-            if (followData.isMutual && !onFollow && typeof window !== 'undefined') {
-              window.dispatchEvent(
-                new CustomEvent('liveconnect_conversation_created', {
-                  detail: {
-                    conversationId: followData.conversationId,
-                    conversation: followData.conversation,
-                    targetUserId: otherUser.id,
-                    targetProfile: otherUser,
-                  },
-                })
-              );
-            }
-          }
+        const followData = await res.json().catch(() => null);
+        if (!res.ok) {
+          onShowToast?.('error', followData?.error || t('desc.actionFailed', 'Could not complete action'));
+          return;
+        }
+        if (followData?.isMutual && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('liveconnect_conversation_created', {
+              detail: {
+                conversationId: followData.conversationId,
+                conversation: followData.conversation,
+                targetUserId: otherUser.id,
+                targetProfile: otherUser,
+              },
+            })
+          );
         }
       }
 
+      await checkLiveRelation();
+    } finally {
+      setFollowLoading(false);
+    }
+  };
+
+  const handleCancelRequestAction = async () => {
+    if (!otherUser || !currentUser || followLoading) return;
+    setFollowLoading(true);
+    try {
+      if (onCancelRequest) {
+        const ok = await onCancelRequest(otherUser);
+        if (ok === false) {
+          onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+          return;
+        }
+      } else if (isFirebaseSessionActive(currentUser.id)) {
+        await cancelFollowRequestFs(currentUser.id, otherUser.id);
+      } else {
+        const authHeaders = await getAuthHeaders();
+        await fetch(`/api/relations/follow-request/${encodeURIComponent(otherUser.id)}`, {
+          method: 'DELETE',
+          headers: authHeaders,
+        });
+      }
       await checkLiveRelation();
     } finally {
       setFollowLoading(false);
@@ -1924,9 +1889,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
             {/* Interactive Action Button */}
             {isRequestedUser ? (
-              <span className="px-3 py-1.5 text-xs font-semibold rounded-xl bg-neutral-200 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-300 shrink-0">
-                Requested
-              </span>
+              <button
+                type="button"
+                onClick={handleCancelRequestAction}
+                disabled={followLoading}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-neutral-200 hover:bg-rose-100 dark:bg-neutral-700 dark:hover:bg-rose-950/60 text-neutral-700 hover:text-rose-600 dark:text-neutral-200 dark:hover:text-rose-400 transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
+                title={t('action.cancel', 'Cancel Request')}
+              >
+                {followLoading ? '...' : 'Requested'}
+              </button>
             ) : !isFollowingUser ? (
               <button
                 type="button"

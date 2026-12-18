@@ -1733,6 +1733,7 @@ function ensureProfileRecord(userId: string, meta?: any) {
     gender: meta?.gender || null,
     email: meta?.email || null,
     phone_number: meta?.phone_number || null,
+    ...(typeof meta?.is_private === 'boolean' ? { is_private: meta.is_private } : {}),
     ...(incomingNonDefaultBubble ? { bubble_style: incomingNonDefaultBubble } : {}),
     is_online: true,
   });
@@ -4777,12 +4778,44 @@ app.post('/api/profile/update-private', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/profile/settings', requireAuth, (req, res) => {
+app.post('/api/profile/settings', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
-    const raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+    const headerSessTok =
+      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+    let raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
       | DbProfileRow
       | undefined;
+
+    if (!raw) {
+      const fbToken = (req as any).firebaseAuthToken as string | null;
+      const fbUid = (req as any).firebaseUid as string | null;
+      await hydrateFirebaseProfileFromFirestore(fbToken, userId, fbUid || userId, headerSessTok || null).catch(
+        () => null
+      );
+      raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+        | DbProfileRow
+        | undefined;
+    }
+
+    if (!raw) {
+      const authRow = (req as any).authUserRow;
+      let parsedMeta: any = {};
+      try {
+        if (authRow?.raw_user_meta_data) parsedMeta = JSON.parse(authRow.raw_user_meta_data);
+      } catch {}
+      ensureProfileRecord(userId, {
+        username: parsedMeta?.username || `user_${userId.slice(0, 8)}`,
+        display_name: parsedMeta?.display_name || parsedMeta?.full_name || authRow?.email?.split('@')[0] || 'User',
+        email: authRow?.email || null,
+        avatar_url: parsedMeta?.avatar_url || null,
+        is_private: Boolean(req.body?.isPrivate ?? false),
+      });
+      raw = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+        | DbProfileRow
+        | undefined;
+    }
+
     if (!raw) {
       return res.status(404).json({ error: 'Profile not found' });
     }
@@ -4821,8 +4854,8 @@ app.post('/api/profile/settings', requireAuth, (req, res) => {
         userId
       );
 
-      // Turning Private Account OFF auto-accepts all pending incoming follow requests
-      if (wasPrivate && !nextPrivate) {
+      // Any public account state auto-accepts and clears all pending incoming follow requests
+      if (!nextPrivate) {
         const pendingRows = db
           .prepare("SELECT requester_id FROM follow_requests WHERE target_id = ? AND status = 'pending'")
           .all(userId) as Array<{ requester_id: string }>;
@@ -4890,8 +4923,6 @@ app.post('/api/profile/settings', requireAuth, (req, res) => {
       );
     }
 
-    const headerSessTok =
-      typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
     const refreshedSessionToken = refreshSessionTokenForUserProfile(
       (req as any).currentSessionToken || headerSessTok || null,
       userId
@@ -6652,7 +6683,7 @@ app.get('/api/relations/all-counts', (_req, res) => {
   }
 });
 
-app.post('/api/relations/status', (req, res) => {
+app.post('/api/relations/status', async (req, res) => {
   try {
     const { userId, targetUserId } = req.body || {};
     if (!userId || !targetUserId) {
@@ -6693,18 +6724,49 @@ app.post('/api/relations/status', (req, res) => {
       });
     }
 
+    const targetRaw = db.prepare('SELECT is_private FROM profiles WHERE id = ? LIMIT 1').get(targetUserId) as
+      | { is_private?: number }
+      | undefined;
+    let isPrivate = Boolean(targetRaw?.is_private);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    if (fbToken) {
+      const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${targetUserId}`).catch(() => null);
+      if (fsPub) {
+        const fsIsPrivate = Boolean(fsPub.isPrivate ?? fsPub.is_private);
+        if (isPrivate !== fsIsPrivate) {
+          isPrivate = fsIsPrivate;
+          if (targetRaw) {
+            db.prepare('UPDATE profiles SET is_private = ?, updated_at = ? WHERE id = ?').run(
+              fsIsPrivate ? 1 : 0,
+              new Date().toISOString(),
+              targetUserId
+            );
+            const cached = getProfileById(targetUserId);
+            if (cached) serverProfilesStore.set(targetUserId, cached);
+          }
+        }
+      }
+    }
+
     const isFollowingThem = isFollowing(userId, targetUserId);
     const isFollowedByThem = isFollowing(targetUserId, userId);
     const isMutual = Boolean(isFollowingThem && isFollowedByThem);
-    const isRequested = Boolean(
+
+    let isRequested = false;
+    const hasPendingReq = Boolean(
       db
         .prepare("SELECT 1 FROM follow_requests WHERE requester_id = ? AND target_id = ? AND status = 'pending' LIMIT 1")
         .get(userId, targetUserId)
     );
-    const targetRaw = db.prepare('SELECT is_private FROM profiles WHERE id = ? LIMIT 1').get(targetUserId) as
-      | { is_private?: number }
-      | undefined;
-    const isPrivate = Boolean(targetRaw?.is_private);
+    if (hasPendingReq) {
+      if (!isPrivate || isFollowingThem) {
+        db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(userId, targetUserId);
+        isRequested = false;
+      } else {
+        isRequested = true;
+      }
+    }
+
     const canSeeCounts = !isPrivate || userId === targetUserId || isFollowingThem;
     const counts = canSeeCounts ? getFollowCounts(targetUserId) : { followersCount: 0, followingCount: 0 };
 
@@ -6783,7 +6845,7 @@ app.post('/api/relations/sync', (req, res) => {
 app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUserId), async (req, res) => {
   try {
     const verifiedUid = await getOptionalAuthUserId(req);
-    const { userId: bodyUserId, targetUserId, userMeta, targetMeta } = req.body || {};
+    const { userId: bodyUserId, targetUserId, userMeta, targetMeta, authoritativeIsPrivate } = req.body || {};
     const userId = verifiedUid || bodyUserId;
     if (!userId || !targetUserId) {
       return res.status(400).json({ error: 'userId and targetUserId are required' });
@@ -6805,10 +6867,48 @@ app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUse
     const targetRaw = db
       .prepare('SELECT is_private FROM profiles WHERE id = ? LIMIT 1')
       .get(targetUserId) as { is_private?: number } | undefined;
-    const targetIsPrivate = Boolean(targetRaw?.is_private);
+    let targetIsPrivate = Boolean(targetRaw?.is_private);
+    let privacySyncedFromFirestore = false;
+
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    if (fbToken) {
+      const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${targetUserId}`).catch(() => null);
+      if (fsPub) {
+        privacySyncedFromFirestore = true;
+        const fsIsPrivate = Boolean(fsPub.isPrivate ?? fsPub.is_private);
+        if (targetIsPrivate !== fsIsPrivate) {
+          targetIsPrivate = fsIsPrivate;
+          if (targetRaw) {
+            db.prepare('UPDATE profiles SET is_private = ?, updated_at = ? WHERE id = ?').run(
+              fsIsPrivate ? 1 : 0,
+              nowIso,
+              targetUserId
+            );
+            const cached = getProfileById(targetUserId);
+            if (cached) serverProfilesStore.set(targetUserId, cached);
+          }
+        }
+      }
+    }
+
+    if (!privacySyncedFromFirestore && typeof authoritativeIsPrivate === 'boolean' && verifiedUid === userId) {
+      if (targetIsPrivate !== authoritativeIsPrivate) {
+        targetIsPrivate = authoritativeIsPrivate;
+        if (targetRaw) {
+          db.prepare('UPDATE profiles SET is_private = ?, updated_at = ? WHERE id = ?').run(
+            authoritativeIsPrivate ? 1 : 0,
+            nowIso,
+            targetUserId
+          );
+          const cached = getProfileById(targetUserId);
+          if (cached) serverProfilesStore.set(targetUserId, cached);
+        }
+      }
+    }
+
     const alreadyFollowing = isFollowing(userId, targetUserId);
 
-    // Server-side private account check: create follow request instead of direct follow
+    // Only private accounts receive pending follow requests; public accounts always get immediate follows
     if (targetIsPrivate && !alreadyFollowing) {
       db.prepare(
         `INSERT INTO follow_requests (requester_id, target_id, status, created_at)
@@ -8008,7 +8108,7 @@ app.get('/api/users/profile/:userId', async (req, res) => {
             updated_at: fsPub.updatedAt || nowIso,
           };
           let isRequested = false;
-          if (viewerId && viewerId !== resolvedUserId) {
+          if (isPrivate && !fsFollows && !(viewerId ? isFollowing(viewerId, resolvedUserId) : false) && viewerId && viewerId !== resolvedUserId) {
             const reqDoc = await fsRestGetDoc(fbToken, `follow_requests/${viewerId}_${resolvedUserId}`).catch(() => null);
             isRequested = Boolean(reqDoc && reqDoc.status === 'pending');
           }
@@ -8026,27 +8126,38 @@ app.get('/api/users/profile/:userId', async (req, res) => {
       const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${resolvedUserId}`).catch(() => null);
       if (fsPub) {
         const fsUsername = fsPub.username ? String(fsPub.username).trim() : '';
-        if (fsUsername && fsUsername.toLowerCase() !== (activeRow.username || '').toLowerCase()) {
+        const usernameChanged = Boolean(
+          fsUsername && fsUsername.toLowerCase() !== (activeRow.username || '').toLowerCase()
+        );
+        const fsIsPrivate = Boolean(fsPub.isPrivate ?? fsPub.is_private);
+        const privacyChanged = fsIsPrivate !== Boolean(activeRow.is_private);
+        const fsDisplayName = String(fsPub.displayName || fsPub.display_name || activeRow.display_name || fsUsername);
+        const displayChanged = Boolean(fsDisplayName && fsDisplayName !== activeRow.display_name);
+
+        if (usernameChanged || privacyChanged || displayChanged) {
+          const effectiveUsername = fsUsername || activeRow.username;
           upsertProfile({
             id: resolvedUserId,
-            username: fsUsername,
-            display_name: String(fsPub.displayName || fsPub.display_name || activeRow.display_name || fsUsername),
+            username: effectiveUsername,
+            display_name: fsDisplayName || effectiveUsername,
             avatar_url: fsPub.avatarUrl !== undefined ? fsPub.avatarUrl : activeRow.avatar_url,
             bio: fsPub.bio !== undefined ? fsPub.bio : activeRow.bio,
             gender: fsPub.gender !== undefined ? fsPub.gender : activeRow.gender,
             country: fsPub.country !== undefined ? fsPub.country : activeRow.country,
-            is_private: fsPub.isPrivate !== undefined ? Boolean(fsPub.isPrivate) : Boolean(activeRow.is_private),
+            is_private: fsIsPrivate,
             is_verified: fsPub.isVerified !== undefined ? Boolean(fsPub.isVerified) : Boolean(activeRow.is_verified),
           });
-          for (const [uname, uid] of registeredUsernames.entries()) {
-            if (uid === resolvedUserId && uname !== fsUsername.toLowerCase()) {
-              registeredUsernames.delete(uname);
+          if (usernameChanged && fsUsername) {
+            for (const [uname, uid] of registeredUsernames.entries()) {
+              if (uid === resolvedUserId && uname !== fsUsername.toLowerCase()) {
+                registeredUsernames.delete(uname);
+              }
             }
-          }
-          registeredUsernames.set(fsUsername.toLowerCase(), resolvedUserId);
+            registeredUsernames.set(fsUsername.toLowerCase(), resolvedUserId);
 
-          if (matchedByUsername && fsUsername.toLowerCase() !== rawIdentifier.toLowerCase()) {
-            return res.status(404).json({ error: 'User not found' });
+            if (matchedByUsername && fsUsername.toLowerCase() !== rawIdentifier.toLowerCase()) {
+              return res.status(404).json({ error: 'User not found' });
+            }
           }
 
           const refreshedRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(resolvedUserId) as unknown as
@@ -8066,20 +8177,29 @@ app.get('/api/users/profile/:userId', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    const viewerFollowsTarget = viewerId ? isFollowing(viewerId, resolvedUserId) : false;
     const viewerCanSeeFull =
       viewerId === resolvedUserId ||
       viewerIsMod ||
       !activeRow.is_private ||
-      (viewerId ? isFollowing(viewerId, resolvedUserId) : false);
+      viewerFollowsTarget;
 
     const profile = formatProfile(activeRow, { viewerCanSeeFull });
-    const isRequested = Boolean(
-      viewerId &&
-        viewerId !== resolvedUserId &&
+    let isRequested = false;
+    if (viewerId && viewerId !== resolvedUserId) {
+      const hasPendingReq = Boolean(
         db
           .prepare("SELECT 1 FROM follow_requests WHERE requester_id = ? AND target_id = ? AND status = 'pending' LIMIT 1")
           .get(viewerId, resolvedUserId)
-    );
+      );
+      if (hasPendingReq) {
+        if (!activeRow.is_private || viewerFollowsTarget) {
+          db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(viewerId, resolvedUserId);
+        } else {
+          isRequested = true;
+        }
+      }
+    }
 
     return res.json({ profile, isRequested, isPrivateRestricted: !viewerCanSeeFull });
   } catch {
