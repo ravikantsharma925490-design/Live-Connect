@@ -107,8 +107,8 @@ export function isEeaUkOrSwitzerlandUser(): boolean {
   try {
     const resolved = Intl.DateTimeFormat().resolvedOptions();
     const tz = resolved?.timeZone || '';
-    if (tz && EEA_UK_CH_TIMEZONES.has(tz)) {
-      return true;
+    if (tz && tz.includes('/') && !tz.startsWith('Etc/')) {
+      return EEA_UK_CH_TIMEZONES.has(tz);
     }
 
     const localeCandidates: string[] = [];
@@ -164,7 +164,7 @@ function shouldDisplayAdForCompletedCall(
       const cadence = Math.max(1, Math.floor(ADS_EVERY_N_CALLS));
       decision = nextCount % cadence === 0;
     } catch {
-      decision = false;
+      decision = true;
     }
   }
 
@@ -174,28 +174,6 @@ function shouldDisplayAdForCompletedCall(
     if (firstKey) callAdDecisions.delete(firstKey);
   }
   return decision;
-}
-
-/**
- * Builds an isolated HTML document for the sandboxed srcdoc iframe.
- * Receives zero user IDs, usernames, phone numbers, or call details.
- * Note: server.ts also exposes a dedicated /ad-frame route with route-scoped CSP
- * if a strict global CSP is added in the future and src="/ad-frame" is needed.
- */
-function buildSandboxedAdSrcDoc(bannerHtml: string): string {
-  return [
-    '<!doctype html>',
-    '<html>',
-    '<head>',
-    '<meta charset="utf-8" />',
-    '<meta name="viewport" content="width=device-width, initial-scale=1.0" />',
-    '<style>',
-    'html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; display: flex; align-items: center; justify-content: center; }',
-    '</style>',
-    '</head>',
-    `<body>${bannerHtml}</body>`,
-    '</html>',
-  ].join('');
 }
 
 export const CallEndedAd: React.FC<CallEndedAdProps> = ({
@@ -230,12 +208,13 @@ export const CallEndedAd: React.FC<CallEndedAdProps> = ({
     [callId, callStatus, durationSeconds, activeBannerHtml]
   );
 
-  const srcDoc = useMemo(() => {
+  const adFrameSrc = useMemo(() => {
     if (!shouldRender) return '';
-    return buildSandboxedAdSrcDoc(activeBannerHtml);
-  }, [shouldRender, activeBannerHtml]);
+    const slot = isDesktopViewport ? 'desktop' : 'mobile';
+    return `/ad-frame?slot=${slot}&v=${encodeURIComponent(callId)}`;
+  }, [shouldRender, isDesktopViewport, callId]);
 
-  if (!shouldRender) {
+  if (!shouldRender || !adFrameSrc) {
     return null;
   }
 
@@ -253,12 +232,11 @@ export const CallEndedAd: React.FC<CallEndedAdProps> = ({
         }
       >
         <iframe
-          key={isDesktopViewport ? 'desktop-300x250' : 'mobile-320x50'}
+          key={`${isDesktopViewport ? 'desktop-300x250' : 'mobile-320x50'}-${callId}`}
           title="Advertisement"
-          srcDoc={srcDoc}
-          sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
-          referrerPolicy="no-referrer"
-          loading="lazy"
+          src={adFrameSrc}
+          sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+          referrerPolicy="strict-origin-when-cross-origin"
           scrolling="no"
           className="w-full h-full border-0 block"
         />

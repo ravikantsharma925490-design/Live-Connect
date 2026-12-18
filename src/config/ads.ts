@@ -28,6 +28,6 @@ export const ADS_BANNER_HTML_MOBILE = `<script>
 </script>
 <script data-cfasync="false" src="https://bicea.org/22/8721dfb4114072f1c9f14592f416b8eb"></script>`;
 
-export const ADS_EVERY_N_CALLS = 3;
+export const ADS_EVERY_N_CALLS = 1;
 
 export const ADS_MIN_CALL_DURATION_SECONDS = 5;

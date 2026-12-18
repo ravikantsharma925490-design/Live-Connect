@@ -11258,43 +11258,11 @@ app.get('/favicon.ico', (_req, res) => {
   res.redirect(302, '/icons/favicon-32x32.png');
 });
 
-/**
- * Allowed third-party ad-network hosts for /ad-frame ONLY (never applied globally to the app).
- * Derived from the Adsterra banner snippets configured in src/config/ads.ts (plus any hosts
- * dynamically extracted from ADS_BANNER_HTML_DESKTOP and ADS_BANNER_HTML_MOBILE).
- *
- * Allowed hosts currently configured:
- * - https://bicea.org (Adsterra 300x250 desktop & 320x50 mobile banner script host)
- */
-const AD_FRAME_EXPLICIT_ALLOWED_HOSTS: string[] = ['https://bicea.org'];
-
-function extractAdFrameHosts(htmlSnippet: string): string[] {
-  const hosts = new Set<string>(AD_FRAME_EXPLICIT_ALLOWED_HOSTS);
-  const urlMatches = htmlSnippet.match(/(?:https:)?\/\/([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g) || [];
-  for (const rawMatch of urlMatches) {
-    const normalized = rawMatch.startsWith('//') ? `https:${rawMatch}` : rawMatch;
-    try {
-      const parsed = new URL(normalized);
-      if (
-        parsed.protocol === 'https:' &&
-        parsed.hostname &&
-        parsed.hostname.includes('.') &&
-        !parsed.hostname.endsWith('.')
-      ) {
-        hosts.add(parsed.origin);
-      }
-    } catch {
-      // Ignore malformed URLs
-    }
-  }
-  return Array.from(hosts);
-}
-
 // Dedicated isolated ad-frame endpoint with its own route-scoped CSP.
 // Existing app-wide security headers remain untouched.
 app.get('/ad-frame', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
   const slot = req.query?.slot === 'mobile' ? 'mobile' : 'desktop';
@@ -11305,22 +11273,16 @@ app.get('/ad-frame', (req, res) => {
     return res.status(204).end();
   }
 
-  const allowedHosts = extractAdFrameHosts(`${ADS_BANNER_HTML_DESKTOP}\n${ADS_BANNER_HTML_MOBILE}`);
-  const hostList = allowedHosts.join(' ');
-  const scriptSrc = allowedHosts.length > 0 ? `'unsafe-inline' ${hostList}` : "'none'";
-  const imgSrc = allowedHosts.length > 0 ? `${hostList} data:` : "'none'";
-  const frameSrc = allowedHosts.length > 0 ? hostList : "'none'";
-  const connectSrc = allowedHosts.length > 0 ? hostList : "'none'";
-
   res.setHeader(
     'Content-Security-Policy',
     [
       "default-src 'none'",
-      `script-src ${scriptSrc}`,
-      `img-src ${imgSrc}`,
-      `frame-src ${frameSrc}`,
-      `connect-src ${connectSrc}`,
-      "style-src 'unsafe-inline'",
+      "script-src 'unsafe-inline' https:",
+      "img-src https: data: blob:",
+      "frame-src https:",
+      "connect-src https:",
+      "style-src 'unsafe-inline' https:",
+      "font-src https: data:",
       "object-src 'none'",
       "base-uri 'none'",
       "frame-ancestors 'self'",
