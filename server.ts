@@ -93,7 +93,14 @@ import {
 } from './server/cloudinaryService';
 import { createFamilyRouter } from './server/familyRoutes';
 import { createAdminRouter, FirebaseJwtClaims } from './server/adminRoutes';
-import { fsRestGetDoc, fsRestGetDocWithStatus, fsRestSetOrPatchDoc } from './server/firestoreRest';
+import {
+  fsRestGetDoc,
+  fsRestGetDocWithStatus,
+  fsRestSetOrPatchDoc,
+  fsRestDeleteDoc,
+  fsRestRunStructuredQuery,
+  fsRestListCollection,
+} from './server/firestoreRest';
 import {
   normalizePhoneToE164,
   computePhoneHash,
@@ -906,7 +913,33 @@ async function verifyAuthToken(token: string): Promise<string | null> {
 
 async function getOptionalAuthUserId(req: express.Request): Promise<string | null> {
   const token = extractBearerToken(req);
+  const rawHeaderFb = req.headers['x-firebase-token'];
+  const headerFbToken = typeof rawHeaderFb === 'string' && rawHeaderFb.trim() ? rawHeaderFb.trim() : '';
+
+  if (headerFbToken && headerFbToken.split('.').length === 3 && !(req as any).firebaseAuthToken) {
+    const fbClaims = await verifyFirebaseClaims(headerFbToken);
+    if (fbClaims?.uid) {
+      (req as any).firebaseAuthToken = headerFbToken;
+      (req as any).firebaseUid = fbClaims.uid;
+      if (!token) {
+        const live = findUserById(fbClaims.uid) || ensureFirebaseUserRowSynced(fbClaims);
+        return live?.id || fbClaims.uid;
+      }
+    }
+  }
+
   if (!token) return null;
+
+  if (token.split('.').length === 3 && !(req as any).firebaseAuthToken) {
+    const claims = await verifyFirebaseClaims(token);
+    if (claims?.uid) {
+      (req as any).firebaseAuthToken = token;
+      (req as any).firebaseUid = claims.uid;
+      const live = findUserById(claims.uid) || ensureFirebaseUserRowSynced(claims);
+      return live?.id || claims.uid;
+    }
+  }
+
   return verifyAuthToken(token);
 }
 
@@ -5747,16 +5780,112 @@ const VALID_USER_REPORT_CATEGORIES = new Set([
 
 const VALID_USER_REPORT_SOURCES = new Set(['profile', 'chat', 'search', 'call', 'family_chat', 'family_profile']);
 
+let lastAppConfigHydrateAt = 0;
+let inFlightAppConfigHydrate: Promise<void> | null = null;
+const APP_CONFIG_HYDRATE_TTL_MS = 30_000;
+
+async function hydrateAppConfigFromFirestoreIfNeeded(fbToken?: string | null): Promise<void> {
+  if (!fbToken || fbToken.split('.').length !== 3) return;
+  if (Date.now() - lastAppConfigHydrateAt < APP_CONFIG_HYDRATE_TTL_MS) return;
+  if (inFlightAppConfigHydrate) {
+    await inFlightAppConfigHydrate;
+    return;
+  }
+
+  inFlightAppConfigHydrate = (async () => {
+    try {
+      const [fsSettings, fsBannedWords, fsAnnouncements] = await Promise.all([
+        fsRestGetDoc(fbToken, 'app_config/settings').catch(() => null),
+        fsRestListCollection(fbToken, 'banned_words', 250).catch(() => []),
+        fsRestListCollection(fbToken, 'announcements', 50).catch(() => []),
+      ]);
+
+      const nowIso = new Date().toISOString();
+      if (fsSettings) {
+        const updatedBy = String(fsSettings.updatedBy || 'firestore_sync');
+        if (typeof fsSettings.maintenanceMode === 'boolean') {
+          setAppSetting('maintenance_mode', fsSettings.maintenanceMode ? 'true' : 'false', updatedBy);
+        }
+        if (typeof fsSettings.maintenanceMessage === 'string' && fsSettings.maintenanceMessage.trim()) {
+          setAppSetting('maintenance_message', fsSettings.maintenanceMessage.trim().slice(0, 500), updatedBy);
+        }
+        if (typeof fsSettings.officialChatModeratorsEnabled === 'boolean') {
+          setAppSetting(
+            'official_chat_moderators_enabled',
+            fsSettings.officialChatModeratorsEnabled ? 'true' : 'false',
+            updatedBy
+          );
+        }
+        if (Array.isArray(fsSettings.socialMediaHandles) && fsSettings.socialMediaHandles.length > 0) {
+          setAppSetting('social_media_handles', JSON.stringify(fsSettings.socialMediaHandles), updatedBy);
+        }
+        if (fsSettings.warningThreshold !== undefined && Number(fsSettings.warningThreshold) >= 1) {
+          setAppSetting('warning_threshold', String(Math.min(20, Math.max(1, Number(fsSettings.warningThreshold)))), updatedBy);
+        }
+        if (fsSettings.warningAutoAction === 'ban' || fsSettings.warningAutoAction === 'suspend') {
+          setAppSetting('warning_auto_action', fsSettings.warningAutoAction, updatedBy);
+        }
+        if (fsSettings.warningSuspendDays !== undefined && Number(fsSettings.warningSuspendDays) >= 1) {
+          setAppSetting('warning_suspend_days', String(Math.min(365, Math.max(1, Number(fsSettings.warningSuspendDays)))), updatedBy);
+        }
+      }
+
+      if (fsBannedWords.length > 0) {
+        const insertWord = db.prepare(
+          `INSERT OR IGNORE INTO banned_words (id, word, word_lower, match_mode, action, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const docItem of fsBannedWords) {
+          const d = docItem.data || {};
+          const word = String(d.word || '').trim();
+          const wordLower = String(d.wordLower || word).trim().toLowerCase();
+          if (!word || !wordLower) continue;
+          const matchMode = d.matchMode === 'exact' ? 'exact' : 'substring';
+          const action = d.action === 'flag' || d.action === 'mask' ? d.action : 'block';
+          const createdAt = typeof d.createdAt === 'string' && d.createdAt ? d.createdAt : nowIso;
+          const updatedAt = typeof d.updatedAt === 'string' && d.updatedAt ? d.updatedAt : createdAt;
+          insertWord.run(docItem.id, word, wordLower, matchMode, action, d.createdBy || 'firestore_sync', createdAt, updatedAt);
+        }
+      }
+
+      if (fsAnnouncements.length > 0) {
+        const insertAnn = db.prepare(
+          `INSERT OR IGNORE INTO announcements (id, title, message, created_by, created_by_email, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        );
+        for (const docItem of fsAnnouncements) {
+          const d = docItem.data || {};
+          const title = String(d.title || '').trim();
+          const message = String(d.message || '').trim();
+          if (!title || !message) continue;
+          const createdAt = typeof d.createdAt === 'string' && d.createdAt ? d.createdAt : nowIso;
+          insertAnn.run(docItem.id, title, message, d.createdBy || 'firestore_sync', d.createdByEmail || null, createdAt);
+        }
+      }
+
+      lastAppConfigHydrateAt = Date.now();
+    } finally {
+      inFlightAppConfigHydrate = null;
+    }
+  })();
+
+  await inFlightAppConfigHydrate;
+}
+
 // Public/User App Config (Maintenance mode, banned words, unread warnings, recent announcements)
 app.get('/api/app/config', async (req, res) => {
   try {
+    const optionalUid = (req as any).authUserId || (await getOptionalAuthUserId(req));
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    await hydrateAppConfigFromFirestoreIfNeeded(fbToken);
+
     const maintenanceMode = getAppSetting('maintenance_mode', 'false') === 'true';
     const maintenanceMessage = getAppSetting(
       'maintenance_message',
       'LiveConnect is currently undergoing scheduled maintenance. Please check back shortly.'
     );
-    const uid = (req as any).authUserId as string | undefined;
-    const liveRow = (req as any).authUserRow as DbUserRow | undefined;
+    const uid = (optionalUid || (req as any).authUserId) as string | undefined;
+    const liveRow = ((req as any).authUserRow || (uid ? findUserById(uid) : undefined)) as DbUserRow | undefined;
     const adminRole = liveRow ? resolveEffectiveAdminRole(liveRow) : 'none';
 
     const words = db
@@ -6519,8 +6648,156 @@ app.get('/api/presence/online', (_req, res) => {
 });
 
 // ====================================================================
-// SOCIAL RELATIONS ENDPOINTS (SQLite Backed)
+// SOCIAL RELATIONS ENDPOINTS (SQLite Backed + Firestore Persistence)
 // ====================================================================
+
+let globalFollowsHydrateAt = 0;
+let inFlightGlobalFollowsHydrate: Promise<void> | null = null;
+const userFollowsHydrateAt = new Map<string, number>();
+const inFlightUserFollowsHydrate = new Map<string, Promise<void>>();
+const FOLLOW_HYDRATE_TTL_MS = 15_000;
+const EMPTY_DB_RETRY_TTL_MS = 3_000;
+
+function getTotalFollowsCount(): number {
+  try {
+    const row = db.prepare('SELECT COUNT(*) as cnt FROM follows').get() as { cnt?: number } | undefined;
+    return Number(row?.cnt || 0);
+  } catch {
+    return 0;
+  }
+}
+
+function upsertFollowEdgesIntoSqlite(docs: Array<{ id: string; data: Record<string, any> }>) {
+  if (!docs.length) return;
+  const nowIso = new Date().toISOString();
+  const insertFollow = db.prepare(
+    'INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)'
+  );
+  const deleteReq = db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?');
+  for (const d of docs) {
+    const data = d?.data || {};
+    const followerId = String(data.followerId || '').trim();
+    const followingId = String(data.followingId || '').trim();
+    if (!followerId || !followingId || followerId === followingId) continue;
+    if (isBlocked(followerId, followingId) || isTargetUserHidden(followerId) || isTargetUserHidden(followingId)) {
+      continue;
+    }
+    const createdAt = typeof data.createdAt === 'string' && data.createdAt ? data.createdAt : nowIso;
+    insertFollow.run(followerId, followingId, createdAt);
+    deleteReq.run(followerId, followingId);
+  }
+}
+
+function upsertFollowRequestsIntoSqlite(docs: Array<{ id: string; data: Record<string, any> }>) {
+  if (!docs.length) return;
+  const nowIso = new Date().toISOString();
+  const insertReq = db.prepare(
+    `INSERT OR IGNORE INTO follow_requests (requester_id, target_id, status, created_at)
+     VALUES (?, ?, 'pending', ?)`
+  );
+  for (const d of docs) {
+    const data = d?.data || {};
+    if ((data.status ?? 'pending') !== 'pending') continue;
+    const requesterId = String(data.requesterId || '').trim();
+    const targetId = String(data.targetId || '').trim();
+    if (!requesterId || !targetId || requesterId === targetId) continue;
+    if (isFollowing(requesterId, targetId)) continue;
+    if (isBlocked(requesterId, targetId) || isTargetUserHidden(requesterId) || isTargetUserHidden(targetId)) {
+      continue;
+    }
+    const createdAt = typeof data.createdAt === 'string' && data.createdAt ? data.createdAt : nowIso;
+    insertReq.run(requesterId, targetId, createdAt);
+  }
+}
+
+function upsertBlocksIntoSqlite(docs: Array<{ id: string; data: Record<string, any> }>) {
+  if (!docs.length) return;
+  const nowIso = new Date().toISOString();
+  const insertBlock = db.prepare(
+    'INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)'
+  );
+  const delFollows = db.prepare(
+    'DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)'
+  );
+  const delReqs = db.prepare(
+    'DELETE FROM follow_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
+  );
+  for (const d of docs) {
+    const data = d?.data || {};
+    const blockerId = String(data.blockerId || '').trim();
+    const blockedId = String(data.blockedId || '').trim();
+    if (!blockerId || !blockedId || blockerId === blockedId) continue;
+    const createdAt = typeof data.createdAt === 'string' && data.createdAt ? data.createdAt : nowIso;
+    insertBlock.run(blockerId, blockedId, createdAt);
+    delFollows.run(blockerId, blockedId, blockedId, blockerId);
+    delReqs.run(blockerId, blockedId, blockedId, blockerId);
+  }
+}
+
+async function hydrateFollowsFromFirestoreIfNeeded(
+  fbToken?: string | null,
+  viewerId?: string | null,
+  force = false
+): Promise<boolean> {
+  if (!fbToken || fbToken.split('.').length !== 3) return false;
+
+  const now = Date.now();
+  const totalFollows = getTotalFollowsCount();
+  const globalTtl = totalFollows === 0 ? EMPTY_DB_RETRY_TTL_MS : FOLLOW_HYDRATE_TTL_MS;
+  const needGlobal = force || now - globalFollowsHydrateAt >= globalTtl;
+
+  const tasks: Promise<void>[] = [];
+
+  if (needGlobal) {
+    if (!inFlightGlobalFollowsHydrate) {
+      inFlightGlobalFollowsHydrate = (async () => {
+        try {
+          const publicDocs = await fsRestRunStructuredQuery(fbToken, 'follows', 'isPublic', true, 1000);
+          upsertFollowEdgesIntoSqlite(publicDocs);
+          globalFollowsHydrateAt = Date.now();
+        } finally {
+          inFlightGlobalFollowsHydrate = null;
+        }
+      })();
+    }
+    tasks.push(inFlightGlobalFollowsHydrate);
+  }
+
+  if (viewerId) {
+    const lastUser = userFollowsHydrateAt.get(viewerId) || 0;
+    const userTtl = totalFollows === 0 ? EMPTY_DB_RETRY_TTL_MS : FOLLOW_HYDRATE_TTL_MS;
+    if (force || now - lastUser >= userTtl) {
+      let existingJob = inFlightUserFollowsHydrate.get(viewerId);
+      if (!existingJob) {
+        existingJob = (async () => {
+          try {
+            const [blockedByMeDocs, blockedByThemDocs, fgDocs, flDocs, outReqDocs, inReqDocs] = await Promise.all([
+              fsRestRunStructuredQuery(fbToken, 'blocks', 'blockerId', viewerId, 200),
+              fsRestRunStructuredQuery(fbToken, 'blocks', 'blockedId', viewerId, 200),
+              fsRestRunStructuredQuery(fbToken, 'follows', 'followerId', viewerId, 500),
+              fsRestRunStructuredQuery(fbToken, 'follows', 'followingId', viewerId, 500),
+              fsRestRunStructuredQuery(fbToken, 'follow_requests', 'requesterId', viewerId, 200),
+              fsRestRunStructuredQuery(fbToken, 'follow_requests', 'targetId', viewerId, 200),
+            ]);
+            upsertBlocksIntoSqlite([...blockedByMeDocs, ...blockedByThemDocs]);
+            upsertFollowEdgesIntoSqlite([...fgDocs, ...flDocs]);
+            upsertFollowRequestsIntoSqlite([...outReqDocs, ...inReqDocs]);
+            userFollowsHydrateAt.set(viewerId, Date.now());
+          } finally {
+            inFlightUserFollowsHydrate.delete(viewerId);
+          }
+        })();
+        inFlightUserFollowsHydrate.set(viewerId, existingJob);
+      }
+      tasks.push(existingJob);
+    }
+  }
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+  return true;
+}
 
 app.post('/api/relations/user-overview', async (req, res) => {
   try {
@@ -6537,6 +6814,7 @@ app.post('/api/relations/user-overview', async (req, res) => {
 
     const viewerId = await getOptionalAuthUserId(req);
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const hydratedFromFirestore = await hydrateFollowsFromFirestoreIfNeeded(fbToken, viewerId);
     const viewerRow = viewerId ? findUserById(viewerId) : null;
     const viewerIsMod = viewerRow?.role === 'admin' || viewerRow?.role === 'moderator';
 
@@ -6700,15 +6978,19 @@ app.post('/api/relations/user-overview', async (req, res) => {
       blockedByMe,
       blockedByThem,
       isPrivateRestricted: false,
+      hydratedFromFirestore,
+      totalDbFollows: getTotalFollowsCount(),
     });
   } catch {
     return res.status(500).json({ error: 'Failed to retrieve user overview' });
   }
 });
 
-function handleGetBlockedList(req: express.Request, res: express.Response) {
+async function handleGetBlockedList(req: express.Request, res: express.Response) {
   try {
     const authUserId = (req as any).authUserId as string;
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    await hydrateFollowsFromFirestoreIfNeeded(fbToken, authUserId);
     const requestedIds = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : null;
 
     const rows = db
@@ -6740,8 +7022,12 @@ function handleGetBlockedList(req: express.Request, res: express.Response) {
 app.get('/api/blocks', requireAuth, handleGetBlockedList);
 app.post('/api/relations/blocked-profiles', requireAuth, handleGetBlockedList);
 
-app.get('/api/relations/all-counts', (_req, res) => {
+app.get('/api/relations/all-counts', async (req, res) => {
   try {
+    const viewerId = await getOptionalAuthUserId(req);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    await hydrateFollowsFromFirestoreIfNeeded(fbToken, viewerId);
+
     const rows = db.prepare('SELECT follower_id, following_id FROM follows').all() as {
       follower_id: string;
       following_id: string;
@@ -6755,7 +7041,7 @@ app.get('/api/relations/all-counts', (_req, res) => {
       counts[r.follower_id].following += 1;
       counts[r.following_id].followers += 1;
     }
-    return res.json({ counts });
+    return res.json({ counts, totalDbFollows: getTotalFollowsCount() });
   } catch {
     return res.status(500).json({ error: 'Failed to retrieve counts' });
   }
@@ -6783,6 +7069,7 @@ app.post('/api/relations/status', async (req, res) => {
     }
 
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    await hydrateFollowsFromFirestoreIfNeeded(fbToken, verifiedUid || userId);
     const nowIso = new Date().toISOString();
 
     if (fbToken && verifiedUid && (verifiedUid === userId || verifiedUid === targetUserId)) {
@@ -7134,6 +7421,22 @@ app.post('/api/relations/follow', requireNotBlocked((req) => req.body?.targetUse
     ).run(userId, targetUserId, nowIso);
     db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(userId, targetUserId);
 
+    if (fbToken && verifiedUid === userId) {
+      const followDocId = `${userId}_${targetUserId}`;
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `follows/${followDocId}`,
+        {
+          id: followDocId,
+          followerId: userId,
+          followingId: targetUserId,
+          isPublic: true,
+        },
+        { serverTimestampKeys: ['createdAt'] }
+      ).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `follow_requests/${followDocId}`).catch(() => {});
+    }
+
     const wasFollowedByTarget = isFollowing(targetUserId, userId);
     const isMutualNow = wasFollowedByTarget;
 
@@ -7219,9 +7522,12 @@ app.delete('/api/relations/follow-request/:targetId', requireAuth, (req, res) =>
 });
 
 // List incoming & outgoing follow requests for current user
-app.get('/api/relations/follow-requests', requireAuth, (req, res) => {
+app.get('/api/relations/follow-requests', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    await hydrateFollowsFromFirestoreIfNeeded(fbToken, userId);
+
     const incomingRows = db
       .prepare(
         `SELECT fr.requester_id, fr.created_at,
@@ -7266,14 +7572,17 @@ app.get('/api/relations/follow-requests', requireAuth, (req, res) => {
 });
 
 // Accept or reject an incoming follow request
-app.post('/api/relations/follow-requests/:requesterId/respond', requireAuth, (req, res) => {
+app.post('/api/relations/follow-requests/:requesterId/respond', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
     const { requesterId } = req.params;
     const { action } = req.body || {};
     if (!requesterId || (action !== 'accept' && action !== 'reject')) {
       return res.status(400).json({ error: 'requesterId and valid action (accept/reject) are required' });
     }
+
+    await hydrateFollowsFromFirestoreIfNeeded(fbToken, userId);
 
     const reqRow = db
       .prepare("SELECT * FROM follow_requests WHERE requester_id = ? AND target_id = ? AND status = 'pending' LIMIT 1")
@@ -7284,6 +7593,9 @@ app.post('/api/relations/follow-requests/:requesterId/respond', requireAuth, (re
 
     if (action === 'reject' || isBlocked(userId, requesterId) || isTargetUserHidden(requesterId)) {
       db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, userId);
+      if (fbToken) {
+        void fsRestDeleteDoc(fbToken, `follow_requests/${requesterId}_${userId}`).catch(() => {});
+      }
       return res.json({ success: true, action: 'reject', requesterId });
     }
 
@@ -7330,6 +7642,22 @@ app.post('/api/relations/follow-requests/:requesterId/respond', requireAuth, (re
       throw txErr;
     }
 
+    if (fbToken) {
+      const followDocId = `${requesterId}_${userId}`;
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `follows/${followDocId}`,
+        {
+          id: followDocId,
+          followerId: requesterId,
+          followingId: userId,
+          isPublic: true,
+        },
+        { serverTimestampKeys: ['createdAt'] }
+      ).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `follow_requests/${followDocId}`).catch(() => {});
+    }
+
     const selfProfile = getProfileById(userId);
     const selfName = selfProfile?.display_name || selfProfile?.username || 'Someone';
     addNotification(
@@ -7360,6 +7688,7 @@ app.post('/api/relations/follow-requests/:requesterId/respond', requireAuth, (re
 app.post('/api/relations/unfollow', async (req, res) => {
   try {
     const verifiedUid = await getOptionalAuthUserId(req);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
     const { userId: bodyUserId, targetUserId } = req.body || {};
     const userId = verifiedUid || bodyUserId;
     if (!userId || !targetUserId) {
@@ -7368,6 +7697,12 @@ app.post('/api/relations/unfollow', async (req, res) => {
 
     db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(userId, targetUserId);
     db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(userId, targetUserId);
+
+    if (fbToken && verifiedUid === userId) {
+      const followDocId = `${userId}_${targetUserId}`;
+      void fsRestDeleteDoc(fbToken, `follows/${followDocId}`).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `follow_requests/${followDocId}`).catch(() => {});
+    }
 
     const isFollowedByThem = isFollowing(targetUserId, userId);
     const targetCounts = getFollowCounts(targetUserId);
@@ -7430,6 +7765,21 @@ function handleBlockUser(req: express.Request, res: express.Response) {
       throw txErr;
     }
 
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    if (fbToken) {
+      const blockDocId = `${authUserId}_${targetUserId}`;
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `blocks/${blockDocId}`,
+        { id: blockDocId, blockerId: authUserId, blockedId: targetUserId },
+        { serverTimestampKeys: ['createdAt'] }
+      ).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `follows/${authUserId}_${targetUserId}`).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `follows/${targetUserId}_${authUserId}`).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `follow_requests/${authUserId}_${targetUserId}`).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `follow_requests/${targetUserId}_${authUserId}`).catch(() => {});
+    }
+
     // Note: Blocked user receives ZERO notifications or emails about the block.
     return res.json({
       success: true,
@@ -7461,6 +7811,10 @@ function handleUnblockUser(req: express.Request, res: express.Response) {
 
     // Only delete the block entry; old follow connections are NOT restored
     db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').run(authUserId, targetUserId);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    if (fbToken) {
+      void fsRestDeleteDoc(fbToken, `blocks/${authUserId}_${targetUserId}`).catch(() => {});
+    }
     const counts = getFollowCounts(targetUserId);
     return res.json({
       success: true,
@@ -7482,12 +7836,15 @@ app.delete('/api/blocks/:targetUserId', requireAuth, blockRateLimiter, handleUnb
 app.post('/api/relations/block', requireAuth, blockRateLimiter, handleBlockUser);
 app.post('/api/relations/unblock', requireAuth, blockRateLimiter, handleUnblockUser);
 
-app.post('/api/relations/check-mutual', (req, res) => {
+app.post('/api/relations/check-mutual', async (req, res) => {
   try {
+    const verifiedUid = await getOptionalAuthUserId(req);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
     const { userA, userB } = req.body || {};
     if (!userA || !userB) {
       return res.status(400).json({ error: 'userA and userB are required' });
     }
+    await hydrateFollowsFromFirestoreIfNeeded(fbToken, verifiedUid || userA);
     const blocked = isBlocked(userA, userB);
     const mutual = !blocked && isMutualFollow(userA, userB);
     return res.json({

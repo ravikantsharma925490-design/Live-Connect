@@ -235,17 +235,65 @@ export async function fsRestDeleteDoc(
   idToken: string | null | undefined,
   docPath: string
 ): Promise<boolean> {
+  const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!base || !idToken || idToken.split('.').length !== 3) return false;
+  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return false;
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
     const resp = await fetch(`${base}/${cleanPath}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${idToken}` },
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
+      },
     });
     return resp.ok;
   } catch {
     return false;
+  }
+}
+
+export async function fsRestRunStructuredQuery(
+  idToken: string | null | undefined,
+  collectionId: string,
+  fieldPath: string,
+  value: any,
+  limit = 1000
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const cfg = getFirestoreConfig();
+  if (!cfg || !idToken || idToken.split('.').length !== 3) return [];
+  try {
+    const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
+    const resp = await fetch(queryUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+        ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath },
+              op: 'EQUAL',
+              value: toFsValue(value),
+            },
+          },
+          limit,
+        },
+      }),
+    });
+    if (!resp.ok) return [];
+    const rows = (await resp.json()) as Array<{ document?: any }>;
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .map((r) => (r?.document ? parseFsDoc(r.document) : null))
+      .filter(Boolean)
+      .map((d) => ({ id: d!.id, data: d!.data }));
+  } catch {
+    return [];
   }
 }
 

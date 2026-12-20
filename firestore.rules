@@ -212,11 +212,12 @@ service cloud.firestore {
 
     function isValidFollow(data, followId) {
       return data.keys().hasAll(['id', 'followerId', 'followingId', 'createdAt']) &&
-             data.keys().hasOnly(['id', 'followerId', 'followingId', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'followerId', 'followingId', 'isPublic', 'createdAt']) &&
              data.id == followId && isValidCompositeId(data.id) &&
              isValidId(data.followerId) && isValidId(data.followingId) &&
              data.id == (data.followerId + '_' + data.followingId) &&
              data.followerId != data.followingId &&
+             (!('isPublic' in data) || data.isPublic is bool) &&
              data.createdAt is timestamp;
     }
 
@@ -744,10 +745,10 @@ service cloud.firestore {
     match /follows/{followId} {
       allow get: if isSignedIn() && isValidCompositeId(followId) && (
                     (resource == null && isCompositeIdParticipant(followId, request.auth.uid)) ||
-                    (resource != null && (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid))
+                    (resource != null && (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid || existing().isPublic == true))
                   );
       allow list: if isSignedIn() &&
-                     (resource.data.followerId == request.auth.uid || resource.data.followingId == request.auth.uid);
+                     (resource.data.followerId == request.auth.uid || resource.data.followingId == request.auth.uid || resource.data.isPublic == true);
       allow create: if isEmailVerified() && isValidCompositeId(followId) &&
                        isValidFollow(incoming(), followId) &&
                        incoming().createdAt == request.time &&
@@ -766,7 +767,16 @@ service cloud.firestore {
                            exists(/databases/$(database)/documents/follow_requests/$(incoming().followerId + '_' + request.auth.uid))
                          )
                        );
-      allow update: if false;
+      allow update: if isSignedIn() && isValidCompositeId(followId) &&
+                       resource != null &&
+                       (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid) &&
+                       isValidFollow(incoming(), followId) &&
+                       incoming().id == existing().id &&
+                       incoming().followerId == existing().followerId &&
+                       incoming().followingId == existing().followingId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().isPublic == true &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['isPublic']);
       allow delete: if isSignedIn() && isValidCompositeId(followId) && (
                        (resource == null && isCompositeIdParticipant(followId, request.auth.uid)) ||
                        (resource != null && (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid))

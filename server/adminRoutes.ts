@@ -2117,6 +2117,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       maintenanceMode,
       maintenanceMessage,
       officialChatModeratorsEnabled: isOfficialChatModeratorsEnabled(),
+      warningThreshold: Number(getAppSetting('warning_threshold', '3')) || 3,
+      warningAutoAction: getAppSetting('warning_auto_action', 'suspend'),
+      warningSuspendDays: Number(getAppSetting('warning_suspend_days', '7')) || 7,
       socialMediaHandles: getSocialMediaHandles(),
       updatedBy: adminId,
       updatedAt: new Date().toISOString(),
@@ -2127,16 +2130,37 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
     const idToken = (req as any).firebaseIdToken as string | null;
     if (idToken) {
       const fsSettings = await fsRestGetDoc(idToken, 'app_config/settings');
-      if (fsSettings && Array.isArray(fsSettings.socialMediaHandles)) {
-        const currentHandles = getSocialMediaHandles();
-        const currentAllBlank = currentHandles.every((h) => !h.url);
-        const fsCheck = normalizeSocialMediaHandlesInput(fsSettings.socialMediaHandles);
-        if (fsCheck.ok && (currentAllBlank || fsCheck.handles.some((h) => Boolean(h.url)))) {
+      if (fsSettings) {
+        const updatedBy = String(fsSettings.updatedBy || 'firestore_sync');
+        if (typeof fsSettings.maintenanceMode === 'boolean') {
+          setAppSetting('maintenance_mode', fsSettings.maintenanceMode ? 'true' : 'false', updatedBy);
+        }
+        if (typeof fsSettings.maintenanceMessage === 'string' && fsSettings.maintenanceMessage.trim()) {
+          setAppSetting('maintenance_message', fsSettings.maintenanceMessage.trim().slice(0, 500), updatedBy);
+        }
+        if (typeof fsSettings.officialChatModeratorsEnabled === 'boolean') {
           setAppSetting(
-            'social_media_handles',
-            JSON.stringify(fsCheck.handles),
-            String(fsSettings.updatedBy || 'firestore_sync')
+            'official_chat_moderators_enabled',
+            fsSettings.officialChatModeratorsEnabled ? 'true' : 'false',
+            updatedBy
           );
+        }
+        if (fsSettings.warningThreshold !== undefined && Number(fsSettings.warningThreshold) >= 1) {
+          setAppSetting('warning_threshold', String(Math.min(20, Math.max(1, Number(fsSettings.warningThreshold)))), updatedBy);
+        }
+        if (fsSettings.warningAutoAction === 'ban' || fsSettings.warningAutoAction === 'suspend') {
+          setAppSetting('warning_auto_action', fsSettings.warningAutoAction, updatedBy);
+        }
+        if (fsSettings.warningSuspendDays !== undefined && Number(fsSettings.warningSuspendDays) >= 1) {
+          setAppSetting('warning_suspend_days', String(Math.min(365, Math.max(1, Number(fsSettings.warningSuspendDays)))), updatedBy);
+        }
+        if (Array.isArray(fsSettings.socialMediaHandles)) {
+          const currentHandles = getSocialMediaHandles();
+          const currentAllBlank = currentHandles.every((h) => !h.url);
+          const fsCheck = normalizeSocialMediaHandlesInput(fsSettings.socialMediaHandles);
+          if (fsCheck.ok && (currentAllBlank || fsCheck.handles.some((h) => Boolean(h.url)))) {
+            setAppSetting('social_media_handles', JSON.stringify(fsCheck.handles), updatedBy);
+          }
         }
       }
     }
@@ -2242,9 +2266,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
     }
   });
 
-  router.post('/settings/warnings', requireRoles('super_admin'), (req, res) => {
+  router.post('/settings/warnings', requireRoles('super_admin'), async (req, res) => {
     try {
       const adminId = (req as any).adminUserId as string;
+      const idToken = (req as any).firebaseIdToken as string | null;
       const { warningThreshold, warningAutoAction, warningSuspendDays } = req.body || {};
 
       const nextThreshold = Math.min(20, Math.max(1, Number(warningThreshold || 3)));
@@ -2254,6 +2279,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       setAppSetting('warning_threshold', String(nextThreshold), adminId);
       setAppSetting('warning_auto_action', nextAction, adminId);
       setAppSetting('warning_suspend_days', String(nextDays), adminId);
+
+      await syncAppConfigToFirestore(idToken, adminId);
 
       writeAuditLog({
         adminId,

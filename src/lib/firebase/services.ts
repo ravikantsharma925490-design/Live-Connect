@@ -1339,6 +1339,129 @@ export async function fetchTargetAccountPrivacyFs(
   };
 }
 
+export interface PublicFollowGraphSnapshot {
+  followingByUser: Record<string, string[]>;
+  followersByUser: Record<string, string[]>;
+  counts: Record<string, { followers: number; following: number }>;
+}
+
+let cachedPublicFollowGraph: { at: number; graph: PublicFollowGraphSnapshot } | null = null;
+let inFlightPublicFollowGraph: Promise<PublicFollowGraphSnapshot | null> | null = null;
+
+export function invalidatePublicFollowGraphCache(): void {
+  cachedPublicFollowGraph = null;
+}
+
+export async function fetchPublicFollowGraphFs(forceRefresh = false): Promise<PublicFollowGraphSnapshot | null> {
+  if (!auth.currentUser) return null;
+  if (!forceRefresh && cachedPublicFollowGraph && Date.now() - cachedPublicFollowGraph.at < 10_000) {
+    return cachedPublicFollowGraph.graph;
+  }
+  if (!forceRefresh && inFlightPublicFollowGraph) {
+    return inFlightPublicFollowGraph;
+  }
+
+  const job = (async (): Promise<PublicFollowGraphSnapshot | null> => {
+    try {
+      const q = query(collection(db, 'follows'), where('isPublic', '==', true), limit(1000));
+      const snap = forceRefresh
+        ? await withFirestoreTimeout(getDocsFromServer(q), 6000).catch(() =>
+            withFirestoreTimeout(getDocs(q), 4000)
+          )
+        : await withFirestoreTimeout(getDocs(q), 5000).catch(() =>
+            withFirestoreTimeout(getDocsFromServer(q), 6000)
+          );
+
+      const followingMap = new Map<string, Set<string>>();
+      const followersMap = new Map<string, Set<string>>();
+
+      snap.forEach((d) => {
+        const data = d.data() || {};
+        const followerId = String(data.followerId || '');
+        const followingId = String(data.followingId || '');
+        if (!followerId || !followingId || followerId === followingId) return;
+
+        let fg = followingMap.get(followerId);
+        if (!fg) {
+          fg = new Set<string>();
+          followingMap.set(followerId, fg);
+        }
+        fg.add(followingId);
+
+        let fl = followersMap.get(followingId);
+        if (!fl) {
+          fl = new Set<string>();
+          followersMap.set(followingId, fl);
+        }
+        fl.add(followerId);
+      });
+
+      const followingByUser: Record<string, string[]> = {};
+      const followersByUser: Record<string, string[]> = {};
+      const counts: Record<string, { followers: number; following: number }> = {};
+
+      followingMap.forEach((set, uId) => {
+        const arr = Array.from(set);
+        followingByUser[uId] = arr;
+        if (!counts[uId]) counts[uId] = { followers: 0, following: 0 };
+        counts[uId].following = arr.length;
+      });
+      followersMap.forEach((set, uId) => {
+        const arr = Array.from(set);
+        followersByUser[uId] = arr;
+        if (!counts[uId]) counts[uId] = { followers: 0, following: 0 };
+        counts[uId].followers = arr.length;
+      });
+
+      const graph: PublicFollowGraphSnapshot = { followingByUser, followersByUser, counts };
+      cachedPublicFollowGraph = { at: Date.now(), graph };
+      return graph;
+    } catch {
+      return cachedPublicFollowGraph?.graph || null;
+    } finally {
+      inFlightPublicFollowGraph = null;
+    }
+  })();
+
+  inFlightPublicFollowGraph = job;
+  return job;
+}
+
+export async function fetchUserFollowsDirectFs(
+  userId: string
+): Promise<{ followingIds: string[]; followerIds: string[] } | null> {
+  if (!userId || !isValidFirestoreId(userId) || !auth.currentUser) return null;
+  try {
+    const qFollowing = query(collection(db, 'follows'), where('followerId', '==', userId), limit(500));
+    const qFollowers = query(collection(db, 'follows'), where('followingId', '==', userId), limit(500));
+    const [snapFollowing, snapFollowers] = await Promise.all([
+      withFirestoreTimeout(getDocsFromServer(qFollowing), 6000).catch(() =>
+        withFirestoreTimeout(getDocs(qFollowing), 4000)
+      ),
+      withFirestoreTimeout(getDocsFromServer(qFollowers), 6000).catch(() =>
+        withFirestoreTimeout(getDocs(qFollowers), 4000)
+      ),
+    ]);
+
+    const followingSet = new Set<string>();
+    snapFollowing.forEach((d) => {
+      const fid = d.data()?.followingId;
+      if (fid && fid !== userId) followingSet.add(fid);
+    });
+    const followerSet = new Set<string>();
+    snapFollowers.forEach((d) => {
+      const fid = d.data()?.followerId;
+      if (fid && fid !== userId) followerSet.add(fid);
+    });
+    return {
+      followingIds: Array.from(followingSet),
+      followerIds: Array.from(followerSet),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchRelationStatusFs(userId: string, targetUserId: string): Promise<UserRelationStatus> {
   if (!userId || !targetUserId || userId === targetUserId) {
     return {
@@ -1540,10 +1663,12 @@ export async function followUserFs(
   // Public account (or already following): direct follow and clean up any stale request
   try {
     if (!alreadyFollowing) {
+      invalidatePublicFollowGraphCache();
       const followData = {
         id: forwardId,
         followerId: userId,
         followingId: targetUserId,
+        isPublic: true,
       };
       try {
         await withFirestoreTimeout(
@@ -1713,11 +1838,13 @@ export async function respondFollowRequestFs(
   if (existingFollow.exists) {
     await deleteDocWithRestFallback(reqPath, 'follow_requests', reqId);
   } else {
+    invalidatePublicFollowGraphCache();
     const batch = writeBatch(db);
     batch.set(doc(db, 'follows', reqId), {
       id: reqId,
       followerId: requesterId,
       followingId: targetId,
+      isPublic: true,
       createdAt: serverTimestamp(),
     });
     batch.delete(doc(db, 'follow_requests', reqId));
@@ -1733,6 +1860,7 @@ export async function respondFollowRequestFs(
               id: reqId,
               followerId: requesterId,
               followingId: targetId,
+              isPublic: true,
             },
             serverTimestampFields: ['createdAt'],
           },
@@ -1839,6 +1967,7 @@ export async function autoAcceptAllFollowRequestsFs(
 
 export async function unfollowUserFs(userId: string, targetUserId: string): Promise<void> {
   if (!userId || !targetUserId) return;
+  invalidatePublicFollowGraphCache();
   const followId = `${userId}_${targetUserId}`;
   const followPath = `follows/${followId}`;
   const reqPath = `follow_requests/${followId}`;
