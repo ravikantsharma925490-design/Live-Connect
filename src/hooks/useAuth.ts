@@ -1,7 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   onAuthStateChanged,
-  signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
   createUserWithEmailAndPassword,
@@ -14,6 +13,12 @@ import {
   User as FirebaseUser,
 } from 'firebase/auth';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import {
+  isGoogleCancelError,
+  isNativeAndroidGoogleAuth,
+  signInWithGoogleAuto,
+  signOutNativeGoogle,
+} from '@/src/lib/googleAuthClient';
 import {
   AccountStatus,
   AuthSession,
@@ -1099,22 +1104,24 @@ export function useAuth() {
       setLoading(false);
     }, 2500);
 
-    getRedirectResult(auth)
-      .then(async (res) => {
-        if (res?.user) {
-          interactiveLoginRef.current = true;
-          try {
-            await resolveFirebaseUser(res.user, { interactive: true, provider: 'google' });
-          } finally {
-            interactiveLoginRef.current = false;
+    if (!isNativeAndroidGoogleAuth()) {
+      getRedirectResult(auth)
+        .then(async (res) => {
+          if (res?.user) {
+            interactiveLoginRef.current = true;
+            try {
+              await resolveFirebaseUser(res.user, { interactive: true, provider: 'google' });
+            } finally {
+              interactiveLoginRef.current = false;
+            }
           }
-        }
-      })
-      .catch((err: any) => {
-        if (err?.code && err.code !== 'auth/no-auth-event') {
-          setAuthError(err.message || 'Google sign-in redirect did not complete.');
-        }
-      });
+        })
+        .catch((err: any) => {
+          if (err?.code && err.code !== 'auth/no-auth-event') {
+            setAuthError(err.message || 'Google sign-in redirect did not complete.');
+          }
+        });
+    }
 
     const onForceLogout = async () => {
       await firebaseSignOut(auth).catch(() => {});
@@ -1562,7 +1569,7 @@ export function useAuth() {
     if (!payload?.credential && !payload?.accessToken) {
       interactiveLoginRef.current = true;
       try {
-        const result = await signInWithPopup(auth, googleProvider);
+        const result = await signInWithGoogleAuto(auth, googleProvider);
         const resolved = await resolveFirebaseUser(result.user, {
           interactive: true,
           provider: 'google',
@@ -1574,8 +1581,9 @@ export function useAuth() {
       } catch (err: any) {
         const code = err?.code || '';
         const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+        const isAndroidNative = isNativeAndroidGoogleAuth();
 
-        if (code === 'auth/popup-blocked') {
+        if (!isAndroidNative && code === 'auth/popup-blocked') {
           if (!isInIframe) {
             try {
               await signInWithRedirect(auth, googleProvider);
@@ -1592,8 +1600,8 @@ export function useAuth() {
           return { success: false, code, popupBlocked: true, error: msg };
         }
 
-        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-          const msg = 'Google sign-in pop-up was closed before completing sign-in.';
+        if (isGoogleCancelError(err)) {
+          const msg = 'Google sign-in was cancelled.';
           setAuthError(msg);
           return { success: false, code, cancelled: true, error: msg };
         }
@@ -1696,6 +1704,7 @@ export function useAuth() {
       }).catch(() => {});
       await firebaseSignOut(auth).catch(() => {});
     }
+    await signOutNativeGoogle();
 
     const token = getStoredToken() || getStoredAppealToken();
     if (token) {

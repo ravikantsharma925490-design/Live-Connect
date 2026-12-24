@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut as fbSignOut, User as FirebaseUser } from 'firebase/auth';
+import { onAuthStateChanged, signOut as fbSignOut, User as FirebaseUser } from 'firebase/auth';
+import { isGoogleCancelError, signInWithGoogleAuto } from '@/src/lib/googleAuthClient';
 import {
   LayoutDashboard,
   Users,
@@ -237,9 +238,11 @@ export const AdminRoot: React.FC = () => {
     setGoogleSigningIn(true);
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGoogleAuto(auth, googleProvider);
     } catch (err: any) {
-      setAuthError(err?.message || 'Google sign-in cancelled.');
+      setAuthError(
+        isGoogleCancelError(err) ? 'Google sign-in cancelled.' : err?.message || 'Google sign-in failed.'
+      );
     } finally {
       setGoogleSigningIn(false);
     }

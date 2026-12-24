@@ -1,5 +1,5 @@
-import { reauthenticateWithPopup, signInWithPopup } from 'firebase/auth';
 import { auth, googleProvider } from '@/src/lib/firebase/client';
+import { reauthenticateWithGoogleAuto } from '@/src/lib/googleAuthClient';
 import type { OfficialMessage, SocialMediaHandleItem, VerificationRequestRecord } from '@/src/types';
 
 export type AdminRole = 'super_admin' | 'moderator' | 'support';
@@ -81,12 +81,7 @@ async function getFirebaseIdToken(forceRefresh = false): Promise<string> {
 }
 
 export async function reauthenticateGoogleFresh(): Promise<string> {
-  if (auth.currentUser) {
-    await reauthenticateWithPopup(auth.currentUser, googleProvider);
-    return await auth.currentUser.getIdToken(true);
-  }
-  const res = await signInWithPopup(auth, googleProvider);
-  return await res.user.getIdToken(true);
+  return await reauthenticateWithGoogleAuto(auth, googleProvider);
 }
 
 async function adminFetch<T>(

@@ -9,7 +9,7 @@
 	},
 	"plugins": {
 		"CapacitorHttp": {
-			"enabled": true
+			"enabled": false
 		}
 	},
 	"android": {

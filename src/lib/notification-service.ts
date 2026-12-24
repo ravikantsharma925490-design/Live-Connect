@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { audioTones } from './audio-tones';
 
 export interface PushNotificationPayload {
@@ -37,6 +38,9 @@ class NotificationService {
 
   // Register service worker for modern browser & mobile push compatibility + PWA lifecycle
   private async initServiceWorker() {
+    if (Capacitor.isNativePlatform()) {
+      return;
+    }
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       try {
         navigator.serviceWorker.addEventListener('controllerchange', () => {

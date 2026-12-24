@@ -13,8 +13,7 @@ export function isRelativeServerPath(value: string): boolean {
   );
 }
 
-const DEFAULT_NATIVE_API_BASE_URL =
-  'https://ais-pre-h3vwiet5wqetdprbxzglfu-452046164672.asia-southeast1.run.app';
+const DEFAULT_NATIVE_API_BASE_URL = 'https://live-connect-qh01.onrender.com';
 
 export function getNativeApiBaseUrl(): string {
   try {

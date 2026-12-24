@@ -542,7 +542,22 @@ function checkSlidingRateLimit(map: Map<string, number[]>, key: string, maxReque
 }
 
 const app = express();
-const PORT = parseInt(process.env.PORT || '3000', 10);
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = parseInt(args[i + 1], 10);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = parseInt(arg.slice('--port='.length), 10);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    }
+  }
+  const envPort = parseInt(process.env.PORT || '3000', 10);
+  return Number.isFinite(envPort) && envPort > 0 && envPort < 65536 ? envPort : 3000;
+}
+const PORT = resolveServerPort();
 
 // Baseline safe HTTP headers compatible with embedded preview iframe & Firebase popups
 app.use((_req, res, next) => {
@@ -604,6 +619,7 @@ app.use('/api', (req, res, next) => {
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, x-device-id, x-session-token, x-firebase-token, x-device-name, x-device-platform, x-admin-session, X-Requested-With, Accept, Origin'
     );
+    res.setHeader('Access-Control-Expose-Headers', 'X-Refreshed-Session-Token');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
 
@@ -11682,19 +11698,13 @@ async function startServer() {
     return res.sendFile(filePath);
   });
 
+  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
   if (!isProd) {
-    const vitePromise = createViteServer({
-      server: { middlewareMode: true, hmr: false },
+    viteServer = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
-    app.use(async (req, res, next) => {
-      try {
-        const vite = await vitePromise;
-        return vite.middlewares(req, res, next);
-      } catch (err) {
-        return next(err);
-      }
-    });
+    app.use(viteServer.middlewares);
   } else {
     app.use(
       express.static(distPath, {
@@ -11721,21 +11731,46 @@ async function startServer() {
 
   startModerationScheduler(syncProfileCacheAfterModeration);
   purgeExpiredMessages();
-  setInterval(() => {
+  const cleanupTimer = setInterval(() => {
     purgeExpiredMessages();
   }, 60_000);
+  cleanupTimer.unref?.();
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     const startupLimit = getDailySmtpOtpLimit();
     const startupUsage = getDailySmtpOtpUsage();
     console.log(
       `LiveConnect server listening on http://0.0.0.0:${PORT} | [OTP Quota] dailyLimit=${startupLimit}, smtpConfigured=${isSmtpConfigured()}, dailyUsed=${startupUsage.count}, mode=${startupUsage.exhausted ? 'verification_link' : 'otp'}`
     );
   });
+
+  httpServer.on('error', (err) => {
+    console.error('HTTP server error:', err);
+    process.exit(1);
+  });
+
+  const shutdown = () => {
+    clearInterval(cleanupTimer);
+    const finish = () => process.exit(0);
+    if (viteServer) {
+      viteServer
+        .close()
+        .catch(() => {})
+        .finally(() => {
+          httpServer.close(finish);
+        });
+    } else {
+      httpServer.close(finish);
+    }
+    setTimeout(finish, 3000).unref?.();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);
+  process.exit(1);
 });
 
 export default app;

@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   GoogleAuthProvider,
-  signInWithPopup,
   signOut as firebaseSignOut,
 } from 'firebase/auth';
+import { isGoogleCancelError, signInWithGoogleAuto } from '@/src/lib/googleAuthClient';
 import {
   AlertCircle,
   AtSign,
@@ -541,14 +541,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     try {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
-      const cred = await signInWithPopup(isolatedAuth, provider);
+      const cred = await signInWithGoogleAuto(isolatedAuth, provider);
       const idToken = await cred.user.getIdToken(true);
       await firebaseSignOut(isolatedAuth).catch(() => {});
       await onVerifyTwoStepGoogle(idToken);
     } catch (err: any) {
       await firebaseSignOut(isolatedAuth).catch(() => {});
-      if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
-        setLocalError(t('security.googlePopupClosed', 'Google confirmation pop-up was closed.'));
+      if (isGoogleCancelError(err)) {
+        setLocalError(t('security.googlePopupClosed', 'Google confirmation was cancelled.'));
       } else {
         setLocalError(err?.message || t('security.googleVerifyFailed', 'Could not verify with Google.'));
       }

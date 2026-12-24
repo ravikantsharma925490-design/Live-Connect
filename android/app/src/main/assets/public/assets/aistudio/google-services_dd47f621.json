@@ -1,0 +1,40 @@
+{
+  "project_info": {
+    "project_number": "455859785294",
+    "firebase_url": "https://gen-lang-client-0538154845-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "gen-lang-client-0538154845",
+    "storage_bucket": "gen-lang-client-0538154845.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:455859785294:android:c14c41e055cedfe17c7d1f",
+        "android_client_info": {
+          "package_name": "com.liveconnect.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "455859785294-ucpbv59955a4arka4gb47m2p5jmk8h7c.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBWpVLsVvx6laM6A2sRYfqL5D-aFZ7fPZo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "455859785294-ucpbv59955a4arka4gb47m2p5jmk8h7c.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

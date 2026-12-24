@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { X, ShieldCheck, Mail, MailCheck, Loader2, ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-react';
-import { GoogleAuthProvider, signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth';
+import { GoogleAuthProvider, signOut as firebaseSignOut } from 'firebase/auth';
 import { getIsolatedStepUpAuth } from '@/src/lib/firebase/client';
+import { isGoogleCancelError, signInWithGoogleAuto } from '@/src/lib/googleAuthClient';
 import {
   stepUpCheckLinkStatusApi,
   stepUpGetStatusApi,
@@ -184,14 +185,14 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
         ...(expectedEmail ? { login_hint: expectedEmail } : {}),
       });
 
-      const res = await signInWithPopup(stepUpAuth, provider);
+      const res = await signInWithGoogleAuto(stepUpAuth, provider);
       const idToken = await res.user.getIdToken(true);
 
       const verified = await stepUpGoogleApi(idToken, purpose);
       onVerified(verified.stepUpToken, 'google');
     } catch (err: any) {
       const code = err?.code || '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      if (isGoogleCancelError(err)) {
         setErrorMsg(t('security.googleCancelled', 'Google confirmation was cancelled.'));
       } else if (code === 'auth/user-mismatch') {
         setErrorMsg(

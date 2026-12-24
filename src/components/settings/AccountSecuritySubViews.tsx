@@ -31,11 +31,11 @@ import {
   GoogleAuthProvider,
   linkWithCredential,
   reauthenticateWithCredential,
-  signInWithPopup,
   signOut as firebaseSignOut,
   updatePassword,
 } from 'firebase/auth';
 import { auth, getIsolatedStepUpAuth, isFirebaseSessionActive } from '@/src/lib/firebase/client';
+import { signInWithGoogleAuto } from '@/src/lib/googleAuthClient';
 import {
   checkPhoneClaimAvailabilityFs,
   claimAndSavePrivatePhoneAgeFs,
@@ -942,7 +942,7 @@ export const AccountSecuritySubViews: React.FC<AccountSecuritySubViewsProps> = (
           prompt: 'select_account',
           ...(currentUser.email ? { login_hint: currentUser.email } : {}),
         });
-        const popupRes = await signInWithPopup(stepUpAuth, provider);
+        const popupRes = await signInWithGoogleAuto(stepUpAuth, provider);
         idToken = await popupRes.user.getIdToken(true);
         fbUid = popupRes.user.uid;
       }
