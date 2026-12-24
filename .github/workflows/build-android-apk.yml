@@ -62,6 +62,51 @@ jobs:
         with:
           gradle-version: '8.14.3'
 
+      - name: Ensure google-services.json exists
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            echo "Wrote android/app/google-services.json from GOOGLE_SERVICES_JSON secret."
+          elif [ -f android/app/google-services.json ]; then
+            echo "Using committed android/app/google-services.json."
+          else
+            echo "android/app/google-services.json missing in repo; generating from firebase-applet-config.json..."
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("firebase-applet-config.json", "utf8"));
+              const projectNumber = String(cfg.messagingSenderId || "0");
+              const oauthClients = cfg.oAuthClientId
+                ? [{ client_id: cfg.oAuthClientId, client_type: 3 }]
+                : [];
+              const doc = {
+                project_info: {
+                  project_number: projectNumber,
+                  project_id: cfg.projectId,
+                  storage_bucket: cfg.storageBucket || ""
+                },
+                client: [
+                  {
+                    client_info: {
+                      mobilesdk_app_id: `1:${projectNumber}:android:c14c41e055cedfe17c7d1f`,
+                      android_client_info: { package_name: "com.liveconnect.app" }
+                    },
+                    oauth_client: oauthClients,
+                    api_key: [{ current_key: cfg.apiKey }],
+                    services: {
+                      appinvite_service: {
+                        other_platform_oauth_client: oauthClients
+                      }
+                    }
+                  }
+                ],
+                configuration_version: "1"
+              };
+              fs.writeFileSync("android/app/google-services.json", JSON.stringify(doc, null, 2));
+            '
+          fi
+
       - name: Build Debug APK
         working-directory: android
         run: gradle --no-daemon assembleDebug
