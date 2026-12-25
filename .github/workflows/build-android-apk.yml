@@ -115,22 +115,46 @@ jobs:
         run: |
           APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           echo "=== APK SIGNING FINGERPRINTS ==="
+          SHA1=""
+          SHA256=""
+
           if [ -f "$HOME/.android/debug.keystore" ]; then
-            FINGERPRINTS=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android -keypass android | grep -E 'SHA1:|SHA256:' || true)
-            echo "$FINGERPRINTS"
-            {
-              echo "## LiveConnect Debug APK Built"
-              echo "- Backend URL: \`${VITE_API_BASE_URL}\`"
-              echo "- Package: \`com.liveconnect.app\`"
-              echo ""
-              echo "### Signing Fingerprints (add to Firebase Console & Render)"
-              echo '```'
-              echo "$FINGERPRINTS"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          elif command -v apksigner >/dev/null 2>&1; then
-            apksigner verify --print-certs "$APK_PATH" || true
+            KS_OUT=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android -keypass android 2>/dev/null || true)
+            SHA1=$(echo "$KS_OUT" | grep -m1 'SHA1:' | sed 's/.*SHA1:[[:space:]]*//' | tr -d '\r')
+            SHA256=$(echo "$KS_OUT" | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//' | tr -d '\r')
           fi
+
+          if { [ -z "$SHA1" ] || [ -z "$SHA256" ]; } && [ -f "$APK_PATH" ] && command -v apksigner >/dev/null 2>&1; then
+            AS_OUT=$(apksigner verify --print-certs "$APK_PATH" 2>/dev/null || true)
+            RAW1=$(echo "$AS_OUT" | grep -m1 'SHA-1 digest:' | awk '{print $NF}' | tr 'a-f' 'A-F')
+            RAW256=$(echo "$AS_OUT" | grep -m1 'SHA-256 digest:' | awk '{print $NF}' | tr 'a-f' 'A-F')
+            if [ -z "$SHA1" ] && [ -n "$RAW1" ]; then
+              SHA1=$(echo "$RAW1" | sed 's/\(..\)/\1:/g; s/:$//')
+            fi
+            if [ -z "$SHA256" ] && [ -n "$RAW256" ]; then
+              SHA256=$(echo "$RAW256" | sed 's/\(..\)/\1:/g; s/:$//')
+            fi
+          fi
+
+          if { [ -z "$SHA1" ] || [ -z "$SHA256" ]; } && [ -f "$APK_PATH" ]; then
+            JP_OUT=$(keytool -printcert -jarfile "$APK_PATH" 2>/dev/null || true)
+            [ -z "$SHA1" ] && SHA1=$(echo "$JP_OUT" | grep -m1 'SHA1:' | sed 's/.*SHA1:[[:space:]]*//' | tr -d '\r')
+            [ -z "$SHA256" ] && SHA256=$(echo "$JP_OUT" | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//' | tr -d '\r')
+          fi
+
+          echo "SHA1: ${SHA1:-NOT_FOUND}"
+          echo "SHA256: ${SHA256:-NOT_FOUND}"
+          {
+            echo "## LiveConnect Debug APK Built"
+            echo "- Backend URL: \`${VITE_API_BASE_URL}\`"
+            echo "- Package: \`com.liveconnect.app\`"
+            echo ""
+            echo "### Signing Fingerprints (Firebase: both SHA-1 & SHA-256 | Render: SHA-256 only)"
+            echo '```'
+            echo "SHA1: ${SHA1:-NOT_FOUND}"
+            echo "SHA256: ${SHA256:-NOT_FOUND}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
