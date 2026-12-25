@@ -1,7 +1,6 @@
 import { getAuthHeaders, syncRefreshedSessionToken } from './authHeader';
 import type {
   ContactMatchResponse,
-  FollowRequestItem,
   FriendSuggestion,
   Profile,
   SelfProfileMeta,
@@ -146,7 +145,6 @@ export async function updateProfilePrivacySettingsApi(payload: {
   isPrivate?: boolean;
   findFriendsEnabled?: boolean;
   useMyLocation?: boolean;
-  acceptedRequesters?: Array<{ requesterId: string; isMutual: boolean; conversationId: string | null }>;
   error?: string;
 }> {
   const authHeaders = await getAuthHeaders();
@@ -258,52 +256,80 @@ export async function matchContactsApi(
   return data;
 }
 
-export async function fetchFollowRequestsApi(): Promise<{
-  incoming: FollowRequestItem[];
+export async function fetchFriendRequestsApi(): Promise<{
+  incoming: import('@/src/types').FriendRequestItem[];
   outgoingIds: string[];
+  friendIds: string[];
 }> {
   const authHeaders = await getAuthHeaders();
-  if (!authHeaders.Authorization) return { incoming: [], outgoingIds: [] };
-  const res = await fetch('/api/relations/follow-requests', {
+  const res = await fetch('/api/friends/requests', {
     headers: { ...authHeaders },
-  });
-  if (!res.ok) return { incoming: [], outgoingIds: [] };
-  const data = await parseJsonSafe(res);
-  return {
-    incoming: Array.isArray(data.incoming) ? data.incoming : [],
-    outgoingIds: Array.isArray(data.outgoingIds) ? data.outgoingIds : [],
-  };
-}
-
-export async function cancelFollowRequestApi(targetId: string): Promise<boolean> {
-  try {
-    const authHeaders = await getAuthHeaders();
-    const res = await fetch(`/api/relations/follow-request/${encodeURIComponent(targetId)}`, {
-      method: 'DELETE',
-      headers: { ...authHeaders },
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-export async function respondFollowRequestApi(
-  requesterId: string,
-  action: 'accept' | 'reject'
-): Promise<{ success: boolean; isMutual?: boolean; conversationId?: string | null; error?: string }> {
-  const authHeaders = await getAuthHeaders();
-  const res = await fetch(`/api/relations/follow-requests/${encodeURIComponent(requesterId)}/respond`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeaders,
-    },
-    body: JSON.stringify({ action }),
   });
   const data = await parseJsonSafe(res);
   if (!res.ok) {
-    return { success: false, error: data?.error || 'Failed to process follow request' };
+    throw new Error(data?.error || 'Failed to load friend requests');
   }
+  return {
+    incoming: Array.isArray(data.incoming) ? data.incoming : [],
+    outgoingIds: Array.isArray(data.outgoingIds) ? data.outgoingIds : [],
+    friendIds: Array.isArray(data.friendIds) ? data.friendIds : [],
+  };
+}
+
+export async function sendFriendRequestApi(targetUserId: string): Promise<{
+  success: boolean;
+  isFriend?: boolean;
+  requested?: boolean;
+  accepted?: boolean;
+  conversationId?: string | null;
+  error?: string;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch('/api/friends/request', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
+    body: JSON.stringify({ targetUserId }),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) return { success: false, error: data?.error || 'Failed to send friend request' };
   return data;
 }
+
+export async function cancelFriendRequestApi(targetUserId: string): Promise<boolean> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(`/api/friends/request/${encodeURIComponent(targetUserId)}`, {
+    method: 'DELETE',
+    headers: { ...authHeaders },
+  });
+  return res.ok;
+}
+
+export async function respondFriendRequestApi(
+  requesterId: string,
+  action: 'accept' | 'reject'
+): Promise<{
+  success: boolean;
+  isFriend?: boolean;
+  conversationId?: string | null;
+  error?: string;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(`/api/friends/requests/${encodeURIComponent(requesterId)}/respond`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
+    body: JSON.stringify({ action }),
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) return { success: false, error: data?.error || 'Failed to respond to friend request' };
+  return data;
+}
+
+export async function removeFriendApi(targetUserId: string): Promise<boolean> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(`/api/friends/${encodeURIComponent(targetUserId)}`, {
+    method: 'DELETE',
+    headers: { ...authHeaders },
+  });
+  return res.ok;
+}
+

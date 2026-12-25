@@ -46,6 +46,7 @@ import {
   saveChatTranslationSettings,
 } from '@/src/lib/messageTranslation';
 import { cn, formatChatDateHeader, formatMessagePreview, isDifferentDay } from '@/src/lib/utils';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface FamilyChatWindowProps {
   familyId: string | null;
@@ -131,6 +132,8 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
     isNearBottomRef.current = true;
     prevTailIdRef.current = null;
   }, [familyId, translationScopeKey]);
+
+  useBackHandler(Boolean(seenModal), () => setSeenModal(null), BACK_PRIORITY.MODAL);
 
   const showChatError = useCallback((err: unknown, fallback: string) => {
     const msg = getFriendlyFamilyError(err, fallback);

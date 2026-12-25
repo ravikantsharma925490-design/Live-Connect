@@ -27,7 +27,9 @@ import {
   MoreVertical,
   QrCode,
   Share2,
+  UserMinus,
 } from 'lucide-react';
+import { AddFriendButton, FriendActionHandlers } from './AddFriendButton';
 import { ShareProfileModal } from './ShareProfileModal';
 import {
   fetchResolvedProfileForLink,
@@ -35,11 +37,10 @@ import {
 } from '@/src/lib/profileShare';
 import { Profile, SelfProfileMeta, UserRelationStatus } from '@/src/types';
 import { cn, formatJoinedYear } from '@/src/lib/utils';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { checkUsernameAvailability } from '@/src/hooks/useAuth';
 import { WORLD_COUNTRIES } from '@/src/lib/worldData';
 import { PHONE_COUNTRIES, splitE164PhoneNumber } from '@/src/lib/phoneCountries';
-import { FollowButton, FollowStatus } from './FollowButton';
-import { FollowsListModal } from './FollowsListModal';
 import {
   replaceProfilePictureInCloudinary,
   removeProfilePictureFromCloudinary,
@@ -50,7 +51,7 @@ import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
-interface ProfileModalProps {
+interface ProfileModalProps extends FriendActionHandlers {
   isOpen: boolean;
   currentUser: Profile | null;
   viewingProfile?: Profile | null;
@@ -63,15 +64,6 @@ interface ProfileModalProps {
     age: number;
   }) => Promise<any>;
   relationStatus?: UserRelationStatus;
-  getFollowStatus?: (userId: string) => FollowStatus;
-  onFollow?: (target: Profile | string) => Promise<boolean | void>;
-  onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
-  onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
-  fetchFollowers?: (userId: string) => Promise<Profile[]>;
-  fetchFollowing?: (userId: string) => Promise<Profile[]>;
-  followersCount?: number;
-  followingCount?: number;
-  onSelectUser?: (user: Profile) => void;
   onBlock?: (user: Profile) => Promise<boolean>;
   onUnblock?: (userId: string) => Promise<boolean>;
   onStartChat?: (userId: string, profile?: Profile) => void;
@@ -80,7 +72,6 @@ interface ProfileModalProps {
   onReportUser?: (user: Profile) => void;
   isUserOnline?: (profile?: Profile | null) => boolean;
   onOpenQrScanner?: () => void;
-  onRefreshUserRelations?: (userId: string) => Promise<void> | void;
 }
 
 export const COUNTRIES = WORLD_COUNTRIES;
@@ -103,15 +94,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   onUpdateProfile,
   onUpdatePrivateDetails,
   relationStatus,
-  getFollowStatus,
-  onFollow,
-  onUnfollow,
-  onCancelRequest,
-  fetchFollowers,
-  fetchFollowing,
-  followersCount,
-  followingCount,
-  onSelectUser,
   onBlock,
   onUnblock,
   onStartChat,
@@ -120,7 +102,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   onReportUser,
   isUserOnline,
   onOpenQrScanner,
-  onRefreshUserRelations,
+  onSendFriendRequest,
+  onCancelFriendRequest,
+  onRespondFriendRequest,
+  onRemoveFriend,
 }) => {
   const { t } = useLanguage();
   const [freshViewingProfile, setFreshViewingProfile] = useState<Profile | null>(viewingProfile || null);
@@ -154,9 +139,20 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
 
-  // Follows List Modal state
-  const [showFollowsModal, setShowFollowsModal] = useState(false);
-  const [followsListInitialTab, setFollowsListInitialTab] = useState<'followers' | 'following'>('followers');
+  useBackHandler(
+    isOpen && (menuOpen || showBlockConfirm),
+    () => {
+      if (showBlockConfirm) setShowBlockConfirm(false);
+      else if (menuOpen) setMenuOpen(false);
+    },
+    BACK_PRIORITY.TOP_OVERLAY
+  );
+
+  useBackHandler(
+    isOpen && !menuOpen && !showBlockConfirm && !showShareModal,
+    onClose,
+    BACK_PRIORITY.NESTED_MODAL
+  );
 
   // Avatar upload state & handlers
   const avatarFileInputRef = useRef<HTMLInputElement>(null);
@@ -368,17 +364,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         );
       }
     });
-    void onRefreshUserRelations?.(viewingProfile.id);
-    const interval = setInterval(() => {
-      if (!cancelled) {
-        void onRefreshUserRelations?.(viewingProfile.id);
-      }
-    }, 4500);
     return () => {
       cancelled = true;
-      clearInterval(interval);
     };
-  }, [isOpen, isEditingSelf, viewingProfile?.id, currentUser, onRefreshUserRelations]);
+  }, [isOpen, isEditingSelf, viewingProfile?.id, currentUser]);
 
   if (!isOpen || !targetUser) return null;
 
@@ -507,12 +496,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   // Find country details if selected
   const selectedCountryObj = COUNTRIES.find((c) => c.name === (isEditingSelf ? country : targetUser.country));
   const selectedGenderObj = GENDER_OPTIONS.find((g) => g.id === (isEditingSelf ? gender : targetUser.gender));
-  const viewerFollowStatus = targetUser ? getFollowStatus?.(targetUser.id) : undefined;
-  const isViewerFollowingTarget =
-    viewerFollowStatus === 'following' ||
-    viewerFollowStatus === 'mutual' ||
-    Boolean(relationStatus?.isFollowing);
-  const isPrivateLocked = !isEditingSelf && Boolean(targetUser.is_private) && !isViewerFollowingTarget;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
@@ -589,6 +572,25 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                         >
                           <Flag className="w-4 h-4" />
                           <span>{t('action.reportUser', 'Report User')}</span>
+                        </button>
+                      )}
+
+                      {relationStatus?.isFriend && !relationStatus?.isBlocked && onRemoveFriend && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setMenuOpen(false);
+                            setActionLoading(true);
+                            try {
+                              await onRemoveFriend(targetUser.id);
+                            } finally {
+                              setActionLoading(false);
+                            }
+                          }}
+                          className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <UserMinus className="w-4 h-4" />
+                          <span>Remove Friend</span>
                         </button>
                       )}
 
@@ -728,61 +730,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 </span>
               )}
             </div>
-
-            {/* Followers and Following Counters (hidden for non-followers on private accounts) */}
-            {!isPrivateLocked && (
-              <div className="flex items-center justify-center gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFollowsListInitialTab('followers');
-                    setShowFollowsModal(true);
-                  }}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
-                >
-                  <Users className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
-                    {typeof followersCount === 'number' ? followersCount : (relationStatus?.followersCount ?? 0)}
-                  </span>
-                  <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
-                    {t('label.followers', 'Followers')}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFollowsListInitialTab('following');
-                    setShowFollowsModal(true);
-                  }}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
-                >
-                  <UserCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
-                    {typeof followingCount === 'number' ? followingCount : (relationStatus?.followingCount ?? 0)}
-                  </span>
-                  <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
-                    {t('label.following', 'Following')}
-                  </span>
-                </button>
-              </div>
-            )}
-
-            {/* Follow / Requested / Follow Back / Following Button on other user's profile */}
-            {!isEditingSelf && targetUser && getFollowStatus && onFollow && onUnfollow && (
-              <div className="pt-2 flex justify-center">
-                <FollowButton
-                  currentUserId={currentUser?.id}
-                  targetUser={targetUser}
-                  followStatus={getFollowStatus(targetUser.id)}
-                  onFollow={onFollow}
-                  onUnfollow={onUnfollow}
-                  onCancelRequest={onCancelRequest}
-                  size="md"
-                  className="w-full max-w-[200px]"
-                />
-              </div>
-            )}
 
             {/* Blocked Badge if user is blocked */}
             {!isEditingSelf && relationStatus?.isBlocked && (
@@ -1098,127 +1045,40 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 </button>
               </div>
             </form>
-          ) : isPrivateLocked ? (
-            <div className="space-y-4">
-              <div className="p-5 rounded-2xl bg-neutral-100 dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700/60 text-center space-y-2">
-                <div className="w-10 h-10 rounded-full bg-neutral-200 dark:bg-neutral-700 text-neutral-600 dark:text-neutral-300 flex items-center justify-center mx-auto">
-                  <Lock className="w-5 h-5" />
-                </div>
-                <p className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                  This account is private
-                </p>
-                <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                  Follow this account to see their profile details and start chatting once you follow each other.
-                </p>
-              </div>
-              <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
-                {showBlockConfirm ? (
-                  <div className="w-full p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 space-y-3">
-                    <div className="space-y-1">
-                      <p className="text-xs font-bold text-rose-700 dark:text-rose-300">
-                        {t('action.block', 'Block')} @{targetUser.username}?
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-end gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => setShowBlockConfirm(false)}
-                        className="px-3.5 py-1.5 text-xs rounded-xl bg-neutral-200 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 font-medium cursor-pointer"
-                      >
-                        {t('action.cancel', 'Cancel')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleBlockToggle}
-                        disabled={actionLoading}
-                        className="px-4 py-1.5 text-xs rounded-xl bg-rose-600 text-white font-bold hover:bg-rose-700 shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                      >
-                        {actionLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        <span>{t('action.block', 'Block')}</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div className="flex items-center gap-4">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (relationStatus?.isBlockedByMe) {
-                            handleBlockToggle();
-                          } else {
-                            setShowBlockConfirm(true);
-                          }
-                        }}
-                        className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1.5 cursor-pointer"
-                      >
-                        {relationStatus?.isBlockedByMe ? (
-                          <>
-                            <ShieldCheck className="w-4 h-4" />
-                            <span>{t('action.unblock', 'Unblock')}</span>
-                          </>
-                        ) : (
-                          <>
-                            <ShieldAlert className="w-4 h-4" />
-                            <span>{t('action.block', 'Block')}</span>
-                          </>
-                        )}
-                      </button>
-
-                      {onReportUser && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            onReportUser(targetUser);
-                          }}
-                          className="text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Flag className="w-3.5 h-3.5" />
-                          <span>{t('action.reportUser', 'Report User')}</span>
-                        </button>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={onClose}
-                      className="px-5 py-2 text-xs font-semibold text-neutral-700 dark:text-neutral-300 bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 rounded-2xl transition-colors cursor-pointer"
-                    >
-                      {t('action.close', 'Close')}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
           ) : (
-            /* View-only mode for other users with Direct Message, Audio & Video Calls, and Block Actions */
+            /* View-only mode for other users with Add Friend, Message, Audio & Video Calls (friends only), and Block Actions */
             <div className="space-y-4">
-              {/* Follow Status Notice */}
-              {!relationStatus?.isBlocked && targetUser && !(() => {
-                const fStatus = getFollowStatus?.(targetUser.id);
-                const isF = fStatus === 'following' || fStatus === 'mutual' || Boolean(relationStatus?.isFollowing);
-                const isFB = fStatus === 'followed_by' || fStatus === 'mutual' || Boolean(relationStatus?.isFollowedBy);
-                const isMutual = fStatus === 'mutual' || Boolean(relationStatus?.isMutual) || (isF && isFB);
-                return isMutual;
-              })() && (
-                <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-700 dark:text-amber-300 text-center space-y-1">
-                  <p className="font-bold flex items-center justify-center gap-1.5">
-                    <Users className="w-3.5 h-3.5 text-amber-500" />
-                    <span>{t('desc.mutualFollowRequired', 'Mutual follow required to call & chat')}</span>
-                  </p>
+              {/* Primary Friend Action Button (NO friend counts displayed anywhere) */}
+              {!relationStatus?.isBlocked && (
+                <div className="flex flex-col items-center gap-2">
+                  <AddFriendButton
+                    targetUserId={targetUser.id}
+                    targetProfile={targetUser}
+                    relationStatus={relationStatus}
+                    onSendFriendRequest={onSendFriendRequest}
+                    onCancelFriendRequest={onCancelFriendRequest}
+                    onRespondFriendRequest={onRespondFriendRequest}
+                    onRemoveFriend={onRemoveFriend}
+                    size="md"
+                    fullWidth
+                    onError={(msg) => setErrorMessage(msg)}
+                  />
+                  {!relationStatus?.isFriend && (
+                    <p className="text-[11px] text-neutral-500 dark:text-neutral-400 flex items-center gap-1">
+                      <Lock className="w-3 h-3" />
+                      <span>Chat and calling unlock once you are friends.</span>
+                    </p>
+                  )}
                 </div>
               )}
 
               {/* Direct Communication Buttons (Message, Audio Call, Video Call) */}
               <div className="grid grid-cols-3 gap-2.5">
                 {(() => {
-                  const isSelf = Boolean(currentUser?.id && targetUser?.id && currentUser.id === targetUser.id);
-                  const fStatus = targetUser ? getFollowStatus?.(targetUser.id) : undefined;
-                  const isF = fStatus === 'following' || fStatus === 'mutual' || Boolean(relationStatus?.isFollowing);
-                  const isFB = fStatus === 'followed_by' || fStatus === 'mutual' || Boolean(relationStatus?.isFollowedBy);
-                  const isMutual = isSelf || fStatus === 'mutual' || Boolean(relationStatus?.isMutual) || (isF && isFB);
-                  const canCommunicate = !relationStatus?.isBlocked && isMutual;
+                  const canCommunicate = Boolean(relationStatus?.isFriend) && !relationStatus?.isBlocked;
+                  const lockedTitle = relationStatus?.isBlocked
+                    ? t('action.blocked', 'Blocked')
+                    : 'Add as friends to unlock';
 
                   return (
                     <>
@@ -1237,11 +1097,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                             ? 'bg-blue-600 text-white hover:bg-blue-700 shadow-md shadow-blue-500/20 active:scale-95 cursor-pointer'
                             : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-400 dark:text-neutral-500 cursor-not-allowed opacity-60'
                         )}
-                        title={
-                          relationStatus?.isBlocked
-                            ? t('action.blocked', 'Blocked')
-                            : t('label.chat', 'Chat')
-                        }
+                        title={canCommunicate ? t('label.chat', 'Chat') : lockedTitle}
                       >
                         <MessageSquare className="w-4 h-4" />
                         <span>{t('label.chat', 'Chat')}</span>
@@ -1262,11 +1118,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                             ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-md shadow-emerald-500/20 active:scale-95 cursor-pointer'
                             : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-300 dark:text-neutral-600 cursor-not-allowed opacity-60'
                         )}
-                        title={
-                          relationStatus?.isBlocked
-                            ? t('action.blocked', 'Blocked')
-                            : t('action.audioCall', 'Audio Call')
-                        }
+                        title={canCommunicate ? t('action.audioCall', 'Audio Call') : lockedTitle}
                       >
                         <Phone className="w-4 h-4" />
                         <span>{t('action.audioCall', 'Audio Call')}</span>
@@ -1287,11 +1139,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                             ? 'bg-blue-600 text-white hover:bg-blue-700 shadow-md shadow-blue-500/20 active:scale-95 cursor-pointer'
                             : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-300 dark:text-neutral-600 cursor-not-allowed opacity-60'
                         )}
-                        title={
-                          relationStatus?.isBlocked
-                            ? t('action.blocked', 'Blocked')
-                            : t('action.videoCall', 'Video Call')
-                        }
+                        title={canCommunicate ? t('action.videoCall', 'Video Call') : lockedTitle}
                       >
                         <Video className="w-4 h-4" />
                         <span>{t('action.videoCall', 'Video Call')}</span>
@@ -1420,31 +1268,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         )}
       </div>
 
-      {/* Follows List Modal for viewing followers / following */}
-      {fetchFollowers && fetchFollowing && targetUser && (
-        <FollowsListModal
-          isOpen={showFollowsModal}
-          onClose={() => setShowFollowsModal(false)}
-          userId={targetUser.id}
-          userDisplayName={targetUser.display_name}
-          initialTab={followsListInitialTab}
-          currentUserId={currentUser?.id}
-          onSelectUser={(u) => {
-            setShowFollowsModal(false);
-            if (onSelectUser) {
-              onSelectUser(u);
-            }
-          }}
-          getFollowStatus={getFollowStatus}
-          onFollow={onFollow}
-          onUnfollow={onUnfollow}
-          onCancelRequest={onCancelRequest}
-          fetchFollowers={fetchFollowers}
-          fetchFollowing={fetchFollowing}
-          followersCount={typeof followersCount === 'number' ? followersCount : relationStatus?.followersCount}
-          followingCount={typeof followingCount === 'number' ? followingCount : relationStatus?.followingCount}
-        />
-      )}
       {/* Reusable Share Profile + QR Modal (uses Screen A when viewing own profile) */}
       <ShareProfileModal
         isOpen={showShareModal}

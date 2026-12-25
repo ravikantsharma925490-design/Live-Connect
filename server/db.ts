@@ -576,6 +576,26 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_follow_requests_target ON follow_requests(target_id, status);
   CREATE INDEX IF NOT EXISTS idx_follow_requests_requester ON follow_requests(requester_id, status);
 
+  CREATE TABLE IF NOT EXISTS friendships (
+    user_a TEXT NOT NULL,
+    user_b TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_a, user_b)
+  );
+  CREATE INDEX IF NOT EXISTS idx_friendships_a ON friendships(user_a);
+  CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(user_b);
+
+  CREATE TABLE IF NOT EXISTS friend_requests (
+    requester_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (requester_id, target_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_friend_requests_target ON friend_requests(target_id, status);
+  CREATE INDEX IF NOT EXISTS idx_friend_requests_requester ON friend_requests(requester_id, status);
+
   CREATE TABLE IF NOT EXISTS dismissed_suggestions (
     user_id TEXT NOT NULL,
     target_id TEXT NOT NULL,
@@ -692,7 +712,10 @@ ensureColumn('users', 'sessions_exempt_hash', 'TEXT');
 ensureColumn('profiles', 'is_verified', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('profiles', 'phone_hash', 'TEXT');
 ensureColumn('profiles', 'age', 'INTEGER');
-ensureColumn('profiles', 'is_private', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('profiles', 'is_private', 'INTEGER NOT NULL DEFAULT 1');
+try {
+  db.prepare('UPDATE profiles SET is_private = 1 WHERE is_private != 1').run();
+} catch {}
 ensureColumn('profiles', 'find_friends_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('profiles', 'city', 'TEXT');
 ensureColumn('profiles', 'region', 'TEXT');
@@ -1166,7 +1189,7 @@ export function formatProfile(
     role: (adminRole === 'super_admin' ? 'admin' : userRow?.role || 'user') as 'user' | 'moderator' | 'admin',
     admin_role: adminRole,
     is_verified: Boolean(userRow?.is_verified || row.is_verified),
-    is_private: Boolean(row.is_private),
+    is_private: true,
     is_online: isAccountHiddenStatus(userRow?.status) ? false : Boolean(row.is_online),
     bubble_style:
       row.bubble_style && isValidBubbleId(row.bubble_style)
@@ -2670,7 +2693,7 @@ export function upsertProfile(data: {
       data.phone_number !== undefined ? data.phone_number : existing.phone_number,
       data.phone_hash !== undefined ? data.phone_hash : existing.phone_hash,
       data.age !== undefined ? data.age : existing.age,
-      toBit(data.is_private, existing.is_private ?? 0),
+      1,
       toBit(data.find_friends_enabled, existing.find_friends_enabled ?? 1),
       data.city !== undefined ? data.city : existing.city,
       data.region !== undefined ? data.region : existing.region,
@@ -2709,7 +2732,7 @@ export function upsertProfile(data: {
       data.phone_number ?? null,
       data.phone_hash ?? null,
       data.age ?? null,
-      toBit(data.is_private, 0),
+      1,
       toBit(data.find_friends_enabled, 1),
       data.city ?? null,
       data.region ?? null,
@@ -2866,6 +2889,8 @@ export function deleteAccountCompletely(userId: string, preserveBannedIdentifier
   db.prepare('DELETE FROM support_tickets WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM follows WHERE follower_id = ? OR following_id = ?').run(userId, userId);
   db.prepare('DELETE FROM follow_requests WHERE requester_id = ? OR target_id = ?').run(userId, userId);
+  db.prepare('DELETE FROM friendships WHERE user_a = ? OR user_b = ?').run(userId, userId);
+  db.prepare('DELETE FROM friend_requests WHERE requester_id = ? OR target_id = ?').run(userId, userId);
   db.prepare('DELETE FROM dismissed_suggestions WHERE user_id = ? OR target_id = ?').run(userId, userId);
   db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? OR blocked_id = ?').run(userId, userId);
   db.prepare('DELETE FROM notifications WHERE user_id = ? OR actor_id = ?').run(userId, userId);

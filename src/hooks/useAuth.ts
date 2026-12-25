@@ -12,7 +12,7 @@ import {
   signOut as firebaseSignOut,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import {
   isGoogleCancelError,
   isNativeAndroidGoogleAuth,
@@ -44,7 +44,6 @@ import {
   createOnboardingUserDocsFs,
   updateUserProfileDocsFs,
   claimAndSavePrivatePhoneAgeFs,
-  autoAcceptAllFollowRequestsFs,
 } from '@/src/lib/firebase/services';
 import {
   fetchSelfProfileMeta,
@@ -507,7 +506,7 @@ export function useAuth() {
                 bio: activePub.bio,
                 gender: activePub.gender,
                 country: activePub.country,
-                is_private: activePub.is_private,
+                is_private: true,
               },
             }),
           })
@@ -537,7 +536,7 @@ export function useAuth() {
             avatarUrl: activePub?.avatar_url,
             gender: activePub?.gender,
             country: activePub?.country,
-            isPrivate: activePub?.is_private,
+            isPrivate: true,
           }).catch(() => null);
 
           if (restored?.success && restored.selfMeta) {
@@ -578,7 +577,7 @@ export function useAuth() {
             phoneHash: activePriv.phoneHash ?? null,
             maskedPhone: null,
             age: Number(activePriv.age),
-            isPrivate: Boolean(activePub?.is_private ?? false),
+            isPrivate: true,
             findFriendsEnabled: Boolean(activePub?.find_friends_enabled ?? true),
             useMyLocation: Boolean(activePub?.use_my_location ?? true),
           };
@@ -586,14 +585,11 @@ export function useAuth() {
 
         if (effectiveMeta) {
           const isFbActive = isFirebaseSessionActive(userId);
-          // When Firebase session is active, Firestore public_profiles.isPrivate is the source of truth
-          const authoritativePrivate =
-            isFbActive && activePub
-              ? Boolean(activePub.is_private)
-              : Boolean(effectiveMeta.isPrivate);
+          // Accounts are permanently private across both Firestore and SQLite
+          const authoritativePrivate = true;
 
           const reconciledMeta =
-            authoritativePrivate !== Boolean(effectiveMeta.isPrivate)
+            effectiveMeta.isPrivate !== true
               ? { ...effectiveMeta, isPrivate: authoritativePrivate }
               : effectiveMeta;
 
@@ -609,14 +605,18 @@ export function useAuth() {
           }
 
           if (isFbActive && activePub) {
-            if (Boolean(effectiveMeta.isPrivate) !== Boolean(activePub.is_private)) {
-              // Push authoritative Firestore privacy state down to SQLite (never overwrite Firestore with stale SQLite)
+            // Ensure legacy Firestore docs that lack isPrivate: true are upgraded permanently
+            void getDoc(doc(db, 'public_profiles', userId))
+              .then((snap) => {
+                if (snap.exists() && snap.data()?.isPrivate !== true) {
+                  void updateUserProfileDocsFs(userId, activePub, { is_private: true }).catch(() => {});
+                }
+              })
+              .catch(() => {});
+            if (!effectiveMeta.isPrivate) {
               void updateProfilePrivacySettingsApi({
-                isPrivate: Boolean(activePub.is_private),
+                isPrivate: true,
               }).catch(() => {});
-            }
-            if (!activePub.is_private) {
-              void autoAcceptAllFollowRequestsFs(userId, activePub).catch(() => {});
             }
           }
           if (
@@ -959,7 +959,7 @@ export function useAuth() {
               phone_number: privInfo?.phoneNumber ?? fbUser.phoneNumber ?? null,
               admin_role: privInfo?.adminRole || 'none',
               is_verified: Boolean(rd.isVerified || privInfo?.isVerified),
-              is_private: Boolean(rd.isPrivate),
+              is_private: true,
               is_online: true,
               bubble_style: rd.bubbleStyle || DEFAULT_BUBBLE_ID,
               cloudinary_public_id: rd.cloudinaryPublicId ?? undefined,
@@ -1327,7 +1327,7 @@ export function useAuth() {
         ...savedProfile,
         email: targetUser.email || null,
         phone_number: data.phoneNumber || null,
-        is_private: Boolean(data.profile?.is_private ?? false),
+        is_private: true,
         find_friends_enabled: true,
         use_my_location: true,
       };
@@ -1335,6 +1335,7 @@ export function useAuth() {
     } else if (data.profile) {
       savedFinalProfile = {
         ...data.profile,
+        is_private: true,
         phone_number: data.phoneNumber || null,
       };
       updateProfileState(savedFinalProfile);
@@ -1348,7 +1349,7 @@ export function useAuth() {
       phoneHash: data.phoneHash || null,
       maskedPhone: null,
       age: details.age,
-      isPrivate: Boolean(data.profile?.is_private ?? false),
+      isPrivate: true,
       findFriendsEnabled: true,
       useMyLocation: true,
     });
@@ -1397,7 +1398,7 @@ export function useAuth() {
       avatarUrl: profileRef.current?.avatar_url,
       gender: profileRef.current?.gender,
       country: profileRef.current?.country,
-      isPrivate: profileRef.current?.is_private,
+      isPrivate: true,
     });
     if (!result.success) {
       throw new Error(result.error || 'Failed to save profile details.');
@@ -1420,7 +1421,7 @@ export function useAuth() {
       updateProfileState({
         ...profileRef.current,
         phone_number: result.phoneNumber || profileRef.current.phone_number || null,
-        is_private: result.profile.is_private,
+        is_private: true,
         find_friends_enabled: result.profile.find_friends_enabled,
         use_my_location: result.profile.use_my_location,
       });
@@ -1491,16 +1492,17 @@ export function useAuth() {
   }) => {
     if (!user) return { success: false, error: 'Not signed in' };
     const isFbActive = isFirebaseSessionActive(user.id);
-    const prevPrivate = selfMeta?.isPrivate ?? Boolean(profileRef.current?.is_private);
+    // Accounts are permanently private and cannot be switched to public
+    const enforcedSettings = {
+      ...settings,
+      isPrivate: true,
+    };
 
     if (isFbActive && settings.isPrivate !== undefined) {
       try {
-        const updatedFsProfile = await updateUserProfileDocsFs(user.id, profileRef.current, {
-          is_private: settings.isPrivate,
+        await updateUserProfileDocsFs(user.id, profileRef.current, {
+          is_private: true,
         });
-        if (settings.isPrivate === false) {
-          await autoAcceptAllFollowRequestsFs(user.id, updatedFsProfile || profileRef.current).catch(() => {});
-        }
       } catch (fsErr: any) {
         return {
           success: false,
@@ -1515,7 +1517,7 @@ export function useAuth() {
       findFriendsEnabled?: boolean;
       useMyLocation?: boolean;
       error?: string;
-    } = await updateProfilePrivacySettingsApi(settings).catch(() => ({
+    } = await updateProfilePrivacySettingsApi(enforcedSettings).catch(() => ({
       success: false,
       error: 'Could not reach server settings API',
     }));
@@ -1524,10 +1526,7 @@ export function useAuth() {
       return res;
     }
 
-    const resolvedPrivate =
-      settings.isPrivate !== undefined
-        ? Boolean(settings.isPrivate)
-        : (res.isPrivate ?? prevPrivate ?? false);
+    const resolvedPrivate = true;
     const resolvedFindFriends =
       res.findFriendsEnabled ?? settings.findFriendsEnabled ?? selfMeta?.findFriendsEnabled ?? true;
     const resolvedUseLocation =
@@ -1747,7 +1746,7 @@ export function useAuth() {
           ...updatedPublic,
           email: updates.email !== undefined ? updates.email : profile?.email ?? user.email ?? null,
           is_verified: profile?.is_verified ?? updatedPublic.is_verified,
-          is_private: updates.is_private !== undefined ? updates.is_private : profile?.is_private ?? updatedPublic.is_private,
+          is_private: true,
           find_friends_enabled: profile?.find_friends_enabled,
           use_my_location: profile?.use_my_location,
           admin_role: profile?.admin_role ?? user.admin_role,

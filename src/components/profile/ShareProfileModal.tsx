@@ -17,6 +17,7 @@ import {
   getProfileShareUrl,
   shareProfileLinkSafe,
 } from '@/src/lib/profileShare';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 export interface ShareProfileModalProps {
   isOpen: boolean;
@@ -51,6 +52,8 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
   const [qrLoading, setQrLoading] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useBackHandler(isOpen, onClose, BACK_PRIORITY.NESTED_MODAL);
 
   const rawCleanUsername = String(username || '').replace(/^@+/, '').trim();
   const cleanUsername = rawCleanUsername || 'user';

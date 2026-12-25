@@ -214,22 +214,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleTogglePrivateAccount = async () => {
-    if (!onUpdatePrivacySettings || savingPrivacy) return;
-    setErrorMessage(null);
-    setSavingPrivacy('private');
-    try {
-      const res = await onUpdatePrivacySettings({ isPrivate: !isPrivate });
-      if (res && res.success === false) {
-        setErrorMessage(res.error || 'Failed to update privacy setting.');
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to update privacy setting.');
-    } finally {
-      setSavingPrivacy(null);
-    }
-  };
-
   const handleToggleUseMyLocation = async () => {
     if (!onUpdatePrivacySettings || savingPrivacy) return;
     setErrorMessage(null);
@@ -345,17 +329,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Privacy & Discovery Switches (Top Section) */}
           {onUpdatePrivacySettings && (
             <div className="space-y-3 pb-2 border-b border-neutral-200 dark:border-neutral-800">
-              {/* Private Account */}
+              {/* Private Account (Permanent) */}
               <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3.5 min-w-0">
-                  <div
-                    className={cn(
-                      'p-2.5 rounded-2xl shrink-0 transition-colors',
-                      isPrivate
-                        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                        : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                    )}
-                  >
+                  <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
                     <Lock className="w-5 h-5" />
                   </div>
                   <div className="min-w-0">
@@ -363,43 +340,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
                         Private Account
                       </h4>
-                      <span
-                        className={cn(
-                          'text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider',
-                          isPrivate
-                            ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
-                            : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
-                        )}
-                      >
-                        {isPrivate ? 'Private' : 'Public'}
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300">
+                        Always Private
                       </span>
                     </div>
                     <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                      {isPrivate
-                        ? 'Only approved people can follow you'
-                        : 'Public account — anyone can follow you'}
+                      Every account is private automatically and cannot be changed to public.
                     </p>
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={isPrivate}
-                  disabled={savingPrivacy === 'private'}
-                  onClick={handleTogglePrivateAccount}
-                  className={cn(
-                    'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
-                    isPrivate ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
-                      isPrivate ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
-                    )}
-                  />
-                </button>
               </div>
 
               {/* Use my location */}

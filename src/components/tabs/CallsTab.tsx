@@ -19,6 +19,7 @@ import { CallHistoryItem } from '@/src/hooks/useCallHistory';
 import { cn, formatTimestamp, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 export interface CallsTabProps {
   currentUser: Profile | null;
@@ -62,6 +63,15 @@ export const CallsTab: React.FC<CallsTabProps> = ({
   const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false);
   const [callToDelete, setCallToDelete] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  useBackHandler(
+    showClearHistoryConfirm || Boolean(callToDelete),
+    () => {
+      if (showClearHistoryConfirm) setShowClearHistoryConfirm(false);
+      if (callToDelete) setCallToDelete(null);
+    },
+    BACK_PRIORITY.TOP_OVERLAY
+  );
 
   // Mark calls as viewed on mount
   useEffect(() => {

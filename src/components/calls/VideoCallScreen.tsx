@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Mic,
   MicOff,
@@ -8,12 +8,15 @@ import {
   SwitchCamera,
   ShieldCheck,
   Sparkles,
+  Volume2,
+  Volume1,
 } from 'lucide-react';
 import { ActiveCallState, ConnectionState } from '@/src/types';
 import { cn, formatDuration, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { NetworkQualityIndicator } from './NetworkQualityIndicator';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { setNativeSpeakerphone, resetNativeAudioMode } from '@/src/lib/audioRoute';
 
 interface VideoCallScreenProps {
   activeCallState?: ActiveCallState;
@@ -22,6 +25,9 @@ interface VideoCallScreenProps {
   localVideoRef: React.RefObject<HTMLVideoElement | null>;
   remoteVideoRef: React.RefObject<HTMLVideoElement | null>;
   remoteAudioRef: React.RefObject<HTMLAudioElement | null>;
+  localStreamVersion?: number;
+  remoteStreamVersion?: number;
+  hasRemoteVideo?: boolean;
   onToggleMicrophone?: () => void;
   onToggleMic?: () => void;
   onToggleCamera: () => void;
@@ -36,6 +42,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   localVideoRef,
   remoteVideoRef,
   remoteAudioRef,
+  localStreamVersion = 0,
+  remoteStreamVersion = 0,
+  hasRemoteVideo = false,
   onToggleMicrophone,
   onToggleMic,
   onToggleCamera,
@@ -46,55 +55,126 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const currentCallState = activeCallState || callState;
   const toggleMic = onToggleMicrophone || onToggleMic || (() => {});
 
-  if (!currentCallState) return null;
-
-  const {
-    peer,
-    status,
-    localAudioEnabled,
-    localVideoEnabled,
-    durationSeconds,
-    isCaller,
-  } = currentCallState;
-
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [isSpeakerOn, setIsSpeakerOn] = useState<boolean>(true);
+  const [remoteFrameReady, setRemoteFrameReady] = useState<boolean>(false);
 
-  // Ensure video and audio elements start playing as soon as streams are ready
-  React.useEffect(() => {
-    if (localVideoRef?.current) {
-      localVideoRef.current.muted = true;
-      localVideoRef.current.defaultMuted = true;
-      if (localVideoRef.current.srcObject) {
-        localVideoRef.current.play().catch(() => {});
+  const status = currentCallState?.status;
+  const localVideoEnabled = currentCallState?.localVideoEnabled ?? true;
+
+  // Reset frame ready state when call changes
+  useEffect(() => {
+    setRemoteFrameReady(false);
+  }, [currentCallState?.call?.id]);
+
+  // Configure native Android speakerphone & voice communication mode during video calls
+  useEffect(() => {
+    if (!currentCallState) return;
+    setNativeSpeakerphone(isSpeakerOn).catch(() => {});
+  }, [currentCallState?.call?.id, isSpeakerOn]);
+
+  useEffect(() => {
+    return () => {
+      resetNativeAudioMode().catch(() => {});
+    };
+  }, []);
+
+  // Ensure local/remote video and audio elements stay muted properly and autoplay reliably
+  useEffect(() => {
+    if (!currentCallState) return;
+
+    const localEl = localVideoRef?.current;
+    if (localEl) {
+      localEl.muted = true;
+      localEl.defaultMuted = true;
+      if (localEl.srcObject) {
+        localEl.play().catch(() => {});
       }
     }
-    if (remoteVideoRef?.current) {
-      remoteVideoRef.current.muted = true;
-      remoteVideoRef.current.defaultMuted = true;
-      if (remoteVideoRef.current.srcObject) {
-        remoteVideoRef.current.play().catch(() => {});
+
+    const remoteVidEl = remoteVideoRef?.current;
+    const rawStream = (window as any).__liveconnect_active_remote_stream as MediaStream | undefined;
+    if (remoteVidEl) {
+      remoteVidEl.muted = true;
+      remoteVidEl.defaultMuted = true;
+      if (rawStream) {
+        const videoTracks = rawStream.getVideoTracks();
+        if (videoTracks.length > 0) {
+          const currSrc = remoteVidEl.srcObject as MediaStream | null;
+          if (!currSrc || currSrc.getVideoTracks()[0]?.id !== videoTracks[0].id) {
+            remoteVidEl.srcObject = new MediaStream(videoTracks);
+          }
+        }
+      }
+      if (remoteVidEl.srcObject) {
+        remoteVidEl
+          .play()
+          .then(() => {
+            if (remoteVidEl.videoWidth > 0) {
+              setRemoteFrameReady(true);
+            }
+          })
+          .catch(() => {});
       }
     }
+
     const audioEl = remoteAudioRef?.current;
     if (audioEl) {
-      if (!audioEl.srcObject && (window as any).__liveconnect_active_remote_stream) {
-        const rawStream = (window as any).__liveconnect_active_remote_stream as MediaStream;
+      if (rawStream) {
         const audioTracks = rawStream.getAudioTracks();
         if (audioTracks.length > 0) {
-          audioEl.srcObject = new MediaStream(audioTracks);
+          const currSrc = audioEl.srcObject as MediaStream | null;
+          if (!currSrc || currSrc.getAudioTracks()[0]?.id !== audioTracks[0].id) {
+            audioEl.srcObject = new MediaStream(audioTracks);
+          }
         }
       }
       if (audioEl.srcObject) {
+        audioEl.muted = false;
         audioEl.volume = 1.0;
         audioEl.play().catch(() => {});
       }
     }
-  }, [localVideoRef, remoteVideoRef, remoteAudioRef, localVideoEnabled, status]);
+  }, [
+    currentCallState?.call?.id,
+    localVideoRef,
+    remoteVideoRef,
+    remoteAudioRef,
+    localVideoEnabled,
+    localStreamVersion,
+    remoteStreamVersion,
+    status,
+    connectionState,
+  ]);
+
+  if (!currentCallState) return null;
+
+  const {
+    peer,
+    localAudioEnabled,
+    durationSeconds,
+    isCaller,
+    isFrontCamera = true,
+  } = currentCallState;
 
   const handleContainerClick = () => {
     const audioEl = remoteAudioRef?.current;
     if (audioEl && audioEl.paused && audioEl.srcObject) {
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
       audioEl.play().catch(() => {});
+    }
+    const remoteVidEl = remoteVideoRef?.current;
+    if (remoteVidEl && remoteVidEl.paused && remoteVidEl.srcObject) {
+      remoteVidEl.muted = true;
+      remoteVidEl.defaultMuted = true;
+      remoteVidEl.play().catch(() => {});
+    }
+    const localVidEl = localVideoRef?.current;
+    if (localVidEl && localVidEl.paused && localVidEl.srcObject) {
+      localVidEl.muted = true;
+      localVidEl.defaultMuted = true;
+      localVidEl.play().catch(() => {});
     }
   };
 
@@ -105,7 +185,16 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     }, 1800);
   };
 
-  const isConnected = status === 'connected' || connectionState === ConnectionState.Connected;
+  const toggleSpeaker = () => {
+    const nextState = !isSpeakerOn;
+    setIsSpeakerOn(nextState);
+    setNativeSpeakerphone(nextState).catch(() => {});
+    showFeedback(nextState ? 'Loudspeaker' : 'Earpiece Mode');
+  };
+
+  const isCallAccepted = status === 'connected';
+  const isIceConnected = connectionState === ConnectionState.Connected;
+  const showRemoteVideo = hasRemoteVideo && remoteFrameReady;
   const displayName = peer?.display_name || peer?.username || 'User';
   const avatarUrl = peer?.avatar_url;
 
@@ -117,23 +206,56 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       <NetworkQualityIndicator quality={currentCallState.networkQuality} />
 
       {/* Dedicated clean audio element to playback peer audio without distortion or echo */}
-      <audio ref={remoteAudioRef} autoPlay playsInline />
+      <audio
+        ref={remoteAudioRef}
+        autoPlay
+        playsInline
+        onLoadedMetadata={() => {
+          const el = remoteAudioRef?.current;
+          if (el) {
+            el.muted = false;
+            el.volume = 1.0;
+            el.play().catch(() => {});
+          }
+        }}
+        onCanPlay={() => {
+          const el = remoteAudioRef?.current;
+          if (el && el.paused) {
+            el.muted = false;
+            el.volume = 1.0;
+            el.play().catch(() => {});
+          }
+        }}
+      />
 
       {/* Main Remote Video Viewport */}
       <div className="relative flex-1 w-full h-full bg-neutral-950 flex items-center justify-center overflow-hidden">
-        {/* Remote Video Element (muted so remote audio is not played twice) */}
+        {/* Remote Video Element (muted programmatically so remote audio plays once via audio element) */}
         <video
           ref={remoteVideoRef}
           autoPlay
           playsInline
           muted
-          defaultMuted
+          onLoadedMetadata={() => {
+            const el = remoteVideoRef?.current;
+            if (el) {
+              el.muted = true;
+              el.defaultMuted = true;
+              el.play().catch(() => {});
+              if (el.videoWidth > 0) setRemoteFrameReady(true);
+            }
+          }}
+          onLoadedData={() => {
+            const el = remoteVideoRef?.current;
+            if (el && el.videoWidth > 0) setRemoteFrameReady(true);
+          }}
+          onPlaying={() => setRemoteFrameReady(true)}
           className="w-full h-full object-cover"
         />
 
-        {/* Fallback avatar overlay when remote video is not yet attached or during ringing */}
-        {!isConnected && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-neutral-900/90 backdrop-blur-md z-10">
+        {/* Fallback avatar overlay until actual remote video frames begin rendering */}
+        {!showRemoteVideo && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-neutral-900/90 backdrop-blur-md z-10 pointer-events-none">
             <div className="relative mb-6">
               <div className="absolute -inset-4 rounded-full bg-blue-500/20 animate-ping" />
               {avatarUrl ? (
@@ -156,7 +278,13 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 
             <h3 className="text-2xl font-bold mb-1">{displayName}</h3>
             <p className="text-sm text-neutral-400 font-mono">
-              {isCaller ? 'Calling...' : 'Connecting HD Video Call...'}
+              {isIceConnected
+                ? 'Waiting for video...'
+                : isCallAccepted
+                ? `Connecting Video... • ${formatDuration(durationSeconds)}`
+                : isCaller
+                ? 'Calling...'
+                : 'Connecting HD Video Call...'}
             </p>
           </div>
         )}
@@ -168,9 +296,17 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             autoPlay
             playsInline
             muted
-            defaultMuted
+            onLoadedMetadata={() => {
+              const el = localVideoRef?.current;
+              if (el) {
+                el.muted = true;
+                el.defaultMuted = true;
+                el.play().catch(() => {});
+              }
+            }}
             className={cn(
-              'w-full h-full object-cover -scale-x-100',
+              'w-full h-full object-cover',
+              isFrontCamera && '-scale-x-100',
               !localVideoEnabled && 'hidden'
             )}
           />
@@ -202,7 +338,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
               <span
                 className={cn(
                   'w-2 h-2 rounded-full',
-                  isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-ping'
+                  isIceConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-ping'
                 )}
               />
               <span>{displayName}</span>
@@ -210,9 +346,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
               <span className="font-mono">{formatDuration(durationSeconds)}</span>
             </div>
 
-            <div className="flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-blue-600/30 border border-blue-500/30 backdrop-blur-md text-blue-200 font-semibold shadow-sm">
+            <div className="hidden sm:flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-blue-600/30 border border-blue-500/30 backdrop-blur-md text-blue-200 font-semibold shadow-sm">
               <Sparkles className="w-3 h-3 text-blue-300" />
-              <span>Full HD 1080p</span>
+              <span>HD Video</span>
             </div>
 
             <div className="hidden sm:flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-full bg-black/40 backdrop-blur-md text-neutral-300">
@@ -224,7 +360,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       </div>
 
       {/* Floating Bottom Control Bar */}
-      <div className="p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/90 via-black/50 to-transparent flex items-center justify-center gap-4 z-30">
+      <div className="p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/90 via-black/50 to-transparent flex items-center justify-center gap-3 sm:gap-4 z-30">
         {/* Toggle Microphone */}
         <button
           onClick={() => {
@@ -271,11 +407,28 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           <SwitchCamera className="w-5 h-5" />
         </button>
 
+        {/* Speaker Toggle */}
+        <button
+          onClick={toggleSpeaker}
+          title={isSpeakerOn ? 'Switch to Earpiece' : 'Switch to Speaker'}
+          className={cn(
+            'w-13 h-13 rounded-full flex items-center justify-center transition-all hover:scale-105 active:scale-95 shadow-lg',
+            isSpeakerOn
+              ? 'bg-white/20 hover:bg-white/30 text-emerald-300 backdrop-blur-md border border-white/10'
+              : 'bg-white/10 hover:bg-white/20 text-neutral-300 backdrop-blur-md border border-white/10'
+          )}
+        >
+          {isSpeakerOn ? <Volume2 className="w-5 h-5" /> : <Volume1 className="w-5 h-5" />}
+        </button>
+
         {/* End Call Button */}
         <button
-          onClick={onEndCall}
+          onClick={() => {
+            resetNativeAudioMode().catch(() => {});
+            onEndCall();
+          }}
           title={t('action.endCall')}
-          className="w-16 h-16 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg shadow-red-600/40 transition-all hover:scale-110 active:scale-95 ms-2"
+          className="w-16 h-16 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg shadow-red-600/40 transition-all hover:scale-110 active:scale-95 ms-1"
         >
           <PhoneOff className="w-7 h-7" />
         </button>
@@ -283,4 +436,3 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     </div>
   );
 };
-

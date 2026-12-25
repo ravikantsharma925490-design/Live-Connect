@@ -47,6 +47,7 @@ import { VerifyEmailOtpScreen } from '@/src/components/auth/VerifyEmailOtpScreen
 import { isPasskeySupportedOnDevice } from '@/src/lib/passkeyClient';
 import { SavedLoginHint, TwoStepChallengePayload } from '@/src/types';
 import { getAvatarColor, getInitials } from '@/src/lib/utils';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 // Set to the live Microsoft Store listing URL once published (empty = uses browser PWA install prompt)
 export const MICROSOFT_STORE_URL = '';
@@ -243,6 +244,46 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const passwordInputRef = useRef<HTMLInputElement>(null);
   const blobPreviewRef = useRef<string | null>(null);
+
+  useBackHandler(
+    legalDocModal.isOpen || showTermsModal,
+    () => {
+      if (legalDocModal.isOpen) {
+        setLegalDocModal({ isOpen: false, tab: 'terms' });
+      } else if (showTermsModal) {
+        setShowTermsModal(false);
+        setPendingGoogleAfterTerms(false);
+        setPendingPasskeyAfterTerms(false);
+      }
+    },
+    BACK_PRIORITY.TOP_OVERLAY
+  );
+
+  useBackHandler(
+    Boolean(twoStepChallenge) && !legalDocModal.isOpen && !showTermsModal,
+    () => {
+      onCancelTwoStep?.();
+    },
+    BACK_PRIORITY.SUB_MODE
+  );
+
+  useBackHandler(
+    Boolean(pendingOtpSignup) && !twoStepChallenge && !legalDocModal.isOpen && !showTermsModal,
+    () => {
+      setPendingOtpSignup(null);
+    },
+    BACK_PRIORITY.SUB_MODE
+  );
+
+  useBackHandler(
+    showForgotPassword && !pendingOtpSignup && !twoStepChallenge && !legalDocModal.isOpen && !showTermsModal,
+    () => {
+      setShowForgotPassword(false);
+      setLocalError(null);
+      setStatusNotice(null);
+    },
+    BACK_PRIORITY.SUB_MODE
+  );
 
   const revokeBlobPreview = () => {
     if (blobPreviewRef.current) {

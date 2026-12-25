@@ -24,7 +24,10 @@ import {
   Palette,
   ChevronRight,
   Ban,
+  UserMinus,
+  Lock,
 } from 'lucide-react';
+import { AddFriendButton, FriendActionHandlers } from '../profile/AddFriendButton';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import {
   Conversation,
@@ -55,16 +58,13 @@ import {
 import { UserAvatar } from '../ui/UserAvatar';
 import { VerifiedBadge } from '../ui/VerifiedBadge';
 import { useMessages } from '@/src/hooks/useMessages';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { db, isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import {
-  cancelFollowRequestFs,
   fetchRelationStatusFs,
-  followUserFs,
-  unfollowUserFs,
   pinConversationMessageFs,
   inboxMessageDocToMessage,
 } from '@/src/lib/firebase/services';
-import { FollowButton, FollowStatus } from '../profile/FollowButton';
 import { restGetDocument, isOfflineOrUnavailableError } from '@/src/lib/firebase/restFallback';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -82,7 +82,7 @@ import {
   formatDisappearingShortBadge,
 } from '@/src/lib/messageContentUtils';
 
-interface ChatWindowProps {
+interface ChatWindowProps extends FriendActionHandlers {
   conversation: Conversation | null;
   currentUser: Profile | null;
   isOnline: boolean;
@@ -105,9 +105,6 @@ interface ChatWindowProps {
   onShowToast?: (type: 'info' | 'success' | 'error', message: string) => void;
   onOpenForwardModal?: (message: any) => void;
   relationStatus?: UserRelationStatus;
-  onFollow?: (peer: Profile) => Promise<boolean>;
-  onUnfollow?: (peer: Profile | string) => Promise<boolean>;
-  onCancelRequest?: (peer: Profile | string) => Promise<boolean | void>;
   onUnblock?: (peerId: string) => Promise<boolean>;
   onReportUser?: (
     peer: Profile,
@@ -133,17 +130,18 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onShowToast,
   onOpenForwardModal,
   relationStatus,
-  onFollow,
-  onUnfollow,
   onUnblock,
   onReportUser,
-  onCancelRequest,
   onOpenBubblePicker,
+  onSendFriendRequest,
+  onCancelFriendRequest,
+  onRespondFriendRequest,
+  onRemoveFriend,
 }) => {
   const { t, currentLanguage } = useLanguage();
   const [showOptionsDropdown, setShowOptionsDropdown] = useState(false);
   const [optionsMenuView, setOptionsMenuView] = useState<'main' | 'more'>('main');
-  const [confirmAction, setConfirmAction] = useState<'clear' | 'delete' | 'block' | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'clear' | 'delete' | 'block' | 'removeFriend' | null>(null);
   const [showSearchBar, setShowSearchBar] = useState(false);
   const [searchHighlightQuery, setSearchHighlightQuery] = useState('');
   const [showSharedMedia, setShowSharedMedia] = useState(false);
@@ -151,7 +149,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [showDisappearingSheet, setShowDisappearingSheet] = useState(false);
   const [showThemePicker, setShowThemePicker] = useState(false);
   const [savingOption, setSavingOption] = useState(false);
-  const [followLoading, setFollowLoading] = useState(false);
   const [liveRelation, setLiveRelation] = useState<UserRelationStatus | null>(null);
   const [viewingImage, setViewingImage] = useState<{ url: string; caption?: string } | null>(null);
   const [livePinnedMessageId, setLivePinnedMessageId] = useState<string | null>(
@@ -183,7 +180,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const prevLastMessageKeyRef = useRef<string | null>(null);
   const isProgrammaticScrollRef = useRef(false);
   const programmaticRafRef = useRef<number | null>(null);
-  const historyPushedForOverlayRef = useRef(false);
 
   const isChatVisible = Boolean(conversation?.id) && (typeof document === 'undefined' || !document.hidden);
 
@@ -209,19 +205,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const username = otherUser?.username || '';
   const avatarUrl = otherUser?.avatar_url;
 
+  const isGroup = conversation?.type === 'group' || conversation?.type === 'family';
   const effectiveRelation = liveRelation || relationStatus;
   const isBlocked = Boolean(effectiveRelation?.isBlocked);
-  const isFollowingUser = !isBlocked && Boolean(effectiveRelation?.isFollowing);
-  const isRequestedUser = !isBlocked && !isFollowingUser && Boolean(effectiveRelation?.isRequested);
-  const isFollowedByUser = !isBlocked && Boolean(effectiveRelation?.isFollowedBy);
-  const isMutual =
-    isSelf ||
-    (!isBlocked &&
-      Boolean(effectiveRelation?.isMutual || (isFollowingUser && isFollowedByUser)));
+  const isFriend = Boolean(effectiveRelation?.isFriend);
 
-  const canChat = !isBlocked && (isSelf || isMutual);
-  const canCall = !isBlocked && (isSelf || isMutual);
-  const showTypingBubble = Boolean(typingUserId && !isSelf && !isBlocked && otherUser);
+  const canChat = !isBlocked && (isGroup || isSelf || isFriend);
+  const canCall = !isBlocked && !isGroup && !isSelf && isFriend;
+  const showTypingBubble = Boolean(typingUserId && !isSelf && !isBlocked && (isGroup || isFriend) && otherUser);
 
   const lastMessage = messages[messages.length - 1];
   const lastMessageKey = lastMessage ? (lastMessage.client_id || lastMessage.id) : null;
@@ -593,10 +584,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         Boolean(prev.isBlocked) === Boolean(data.isBlocked) &&
         Boolean(prev.isBlockedByMe) === Boolean(data.isBlockedByMe) &&
         Boolean(prev.isBlockedByThem) === Boolean(data.isBlockedByThem) &&
-        Boolean(prev.isFollowing) === Boolean(data.isFollowing) &&
-        Boolean(prev.isRequested) === Boolean(data.isRequested) &&
-        Boolean(prev.isFollowedBy) === Boolean(data.isFollowedBy) &&
-        Boolean(prev.isMutual) === Boolean(data.isMutual)
+        Boolean(prev.isFriend) === Boolean(data.isFriend) &&
+        Boolean(prev.hasSentFriendRequest) === Boolean(data.hasSentFriendRequest) &&
+        Boolean(prev.hasReceivedFriendRequest) === Boolean(data.hasReceivedFriendRequest)
       ) {
         return prev;
       }
@@ -901,69 +891,35 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     showSearchBar,
   ]);
 
-  // Handle Escape key, browser popstate, and Capacitor Android hardware backbutton for open overlays
-  useEffect(() => {
-    if (!hasOpenOverlay) {
-      if (historyPushedForOverlayRef.current) {
-        historyPushedForOverlayRef.current = false;
-        try {
-          if (typeof window !== 'undefined' && window.history?.state?.liveconnectChatOverlay) {
-            window.history.back();
-          }
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
+  const activeOverlayLayerKey = viewingImage
+    ? 'viewingImage'
+    : translatePickerState.isOpen
+    ? 'translatePicker'
+    : confirmAction
+    ? 'confirmAction'
+    : showThemePicker
+    ? 'themePicker'
+    : showDisappearingSheet
+    ? 'disappearing'
+    : showMuteSheet
+    ? 'mute'
+    : showSharedMedia
+    ? 'sharedMedia'
+    : showOptionsDropdown
+    ? `options:${optionsMenuView}`
+    : showSearchBar
+    ? 'searchBar'
+    : null;
 
-    if (
-      typeof window !== 'undefined' &&
-      window.history?.pushState &&
-      !historyPushedForOverlayRef.current
-    ) {
-      try {
-        window.history.pushState(
-          { ...(window.history.state || {}), liveconnectChatOverlay: true },
-          ''
-        );
-        historyPushedForOverlayRef.current = true;
-      } catch {
-        // ignore
-      }
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closeTopOverlay();
-      }
-    };
-
-    const onPopState = () => {
-      if (historyPushedForOverlayRef.current) {
-        historyPushedForOverlayRef.current = false;
-        closeTopOverlay();
-      }
-    };
-
-    const onCordovaBack = (e: Event) => {
-      e.preventDefault();
-      e.stopImmediatePropagation();
+  // Handle Escape key, Web browser back (popstate), and Android APK back button for open overlays
+  useBackHandler(
+    hasOpenOverlay,
+    () => {
       closeTopOverlay();
-    };
-
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('popstate', onPopState);
-    document.addEventListener('backbutton', onCordovaBack, true);
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('popstate', onPopState);
-      document.removeEventListener('backbutton', onCordovaBack, true);
-    };
-  }, [hasOpenOverlay, closeTopOverlay]);
+    },
+    BACK_PRIORITY.TOP_OVERLAY,
+    { layerKey: activeOverlayLayerKey }
+  );
 
   const handleJumpToSearchMatch = useCallback(
     async (targetMessage: Message, queryStr: string) => {
@@ -1050,6 +1006,25 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
   };
 
+  const handleRemoveFriendConfirm = async () => {
+    if (!otherUser?.id || !onRemoveFriend || savingOption) return;
+    setSavingOption(true);
+    try {
+      const ok = await onRemoveFriend(otherUser.id);
+      if (ok) {
+        onShowToast?.('info', 'Friend removed. Chat and calling are locked.');
+        await checkLiveRelation();
+      } else {
+        onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
+      }
+    } finally {
+      setSavingOption(false);
+      setConfirmAction(null);
+      setShowOptionsDropdown(false);
+      setOptionsMenuView('main');
+    }
+  };
+
   const handleSelectMute = async (duration: ConversationMuteDuration) => {
     if (!conversation?.id || !onMuteConversations || savingOption) return;
     setSavingOption(true);
@@ -1107,121 +1082,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     return true;
   };
 
-  const handleFollowAction = async () => {
-    if (!otherUser || !currentUser || followLoading) return;
-    setFollowLoading(true);
-    try {
-      if (onFollow) {
-        const ok = await onFollow(otherUser);
-        if (ok === false) {
-          onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
-          return;
-        }
-      } else if (isFirebaseSessionActive(currentUser.id)) {
-        const followData = await followUserFs(currentUser.id, otherUser.id, currentUser, otherUser);
-        if (followData.isMutual && typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('liveconnect_conversation_created', {
-              detail: {
-                conversationId: followData.conversationId,
-                conversation: followData.conversation,
-                targetUserId: otherUser.id,
-                targetProfile: otherUser,
-              },
-            })
-          );
-        }
-      } else {
-        const authHeaders = await getAuthHeaders();
-        const res = await fetch('/api/relations/follow', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({
-            userId: currentUser.id,
-            targetUserId: otherUser.id,
-            userMeta: currentUser,
-            targetMeta: otherUser,
-          }),
-        });
-        const followData = await res.json().catch(() => null);
-        if (!res.ok) {
-          onShowToast?.('error', followData?.error || t('desc.actionFailed', 'Could not complete action'));
-          return;
-        }
-        if (followData?.isMutual && typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('liveconnect_conversation_created', {
-              detail: {
-                conversationId: followData.conversationId,
-                conversation: followData.conversation,
-                targetUserId: otherUser.id,
-                targetProfile: otherUser,
-              },
-            })
-          );
-        }
-      }
-
-      await checkLiveRelation();
-    } finally {
-      setFollowLoading(false);
-    }
-  };
-
-  const handleCancelRequestAction = async () => {
-    if (!otherUser || !currentUser || followLoading) return;
-    setFollowLoading(true);
-    try {
-      if (onCancelRequest) {
-        const ok = await onCancelRequest(otherUser);
-        if (ok === false) {
-          onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
-          return;
-        }
-      } else if (isFirebaseSessionActive(currentUser.id)) {
-        await cancelFollowRequestFs(currentUser.id, otherUser.id);
-      } else {
-        const authHeaders = await getAuthHeaders();
-        await fetch(`/api/relations/follow-request/${encodeURIComponent(otherUser.id)}`, {
-          method: 'DELETE',
-          headers: authHeaders,
-        });
-      }
-      await checkLiveRelation();
-    } finally {
-      setFollowLoading(false);
-    }
-  };
-
-  const handleUnfollowAction = async () => {
-    if (!otherUser || !currentUser || followLoading) return;
-    setFollowLoading(true);
-    try {
-      if (onUnfollow) {
-        const ok = await onUnfollow(otherUser);
-        if (ok === false) {
-          onShowToast?.('error', t('desc.actionFailed', 'Could not complete action'));
-          return;
-        }
-      } else if (isFirebaseSessionActive(currentUser.id)) {
-        await unfollowUserFs(currentUser.id, otherUser.id);
-      } else {
-        const authHeaders = await getAuthHeaders();
-        await fetch('/api/relations/unfollow', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({
-            userId: currentUser.id,
-            targetUserId: otherUser.id,
-          }),
-        });
-      }
-      await checkLiveRelation();
-    } finally {
-      setFollowLoading(false);
-    }
-  };
-
   return (
     <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
       {/* Confirmation Modal */}
@@ -1239,6 +1099,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 <Eraser className="w-6 h-6" />
               ) : confirmAction === 'block' ? (
                 <Ban className="w-6 h-6" />
+              ) : confirmAction === 'removeFriend' ? (
+                <UserMinus className="w-6 h-6" />
               ) : (
                 <Trash2 className="w-6 h-6" />
               )}
@@ -1250,6 +1112,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   ? t('desc.clearChatTitle', 'Clear Chat?')
                   : confirmAction === 'block'
                   ? t('desc.blockUserTitle', 'Block this user?')
+                  : confirmAction === 'removeFriend'
+                  ? 'Remove Friend?'
                   : t('desc.deleteConversationTitle', 'Delete Conversation?')}
               </h3>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
@@ -1263,6 +1127,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       'desc.blockUserConfirm',
                       'Block this user? They will not be able to message or call you.'
                     )
+                  : confirmAction === 'removeFriend'
+                  ? 'Direct messages and calling will lock until you add each other as friends again.'
                   : displayName}
               </p>
             </div>
@@ -1284,6 +1150,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                     ? handleClearMessages
                     : confirmAction === 'block'
                     ? handleBlockUserConfirm
+                    : confirmAction === 'removeFriend'
+                    ? handleRemoveFriendConfirm
                     : handleDeleteConversation
                 }
                 className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 transition-all active:scale-95 disabled:opacity-60 cursor-pointer"
@@ -1292,6 +1160,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   ? t('action.clearChat', 'Clear Chat')
                   : confirmAction === 'block'
                   ? t('action.block', 'Block')
+                  : confirmAction === 'removeFriend'
+                  ? 'Remove Friend'
                   : t('action.delete', 'Delete')}
               </button>
             </div>
@@ -1360,11 +1230,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   <span>{disappearingBadge}</span>
                 </span>
               )}
-              {!isSelf && isMutual && !isBlocked ? (
-                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 shrink-0">
-                  <UserCheck className="w-3 h-3" /> {t('action.mutual', 'Friends (Mutual)')}
-                </span>
-              ) : null}
             </div>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate flex items-center gap-1.5">
               {isSelf ? (
@@ -1405,7 +1270,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   if (!otherUser || !canCall) return;
                   onStartCall(otherUser, 'audio');
                 }}
-                title={isBlocked ? t('action.blocked', 'Blocked') : t('action.audioCall', 'Audio Call')}
+                title={
+                  isBlocked
+                    ? t('action.blocked', 'Blocked')
+                    : !canCall
+                    ? 'Add as friends to call'
+                    : t('action.audioCall', 'Audio Call')
+                }
                 disabled={!otherUser || !canCall}
                 className={cn(
                   'p-2.5 rounded-xl transition-all shadow-xs',
@@ -1423,7 +1294,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   if (!otherUser || !canCall) return;
                   onStartCall(otherUser, 'video');
                 }}
-                title={isBlocked ? t('action.blocked', 'Blocked') : t('action.videoCall', 'Video Call')}
+                title={
+                  isBlocked
+                    ? t('action.blocked', 'Blocked')
+                    : !canCall
+                    ? 'Add as friends to call'
+                    : t('action.videoCall', 'Video Call')
+                }
                 disabled={!otherUser || !canCall}
                 className={cn(
                   'p-2.5 rounded-xl transition-all shadow-xs flex items-center gap-1.5 font-medium text-xs px-3',
@@ -1640,6 +1517,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         >
                           <Flag className="w-4 h-4 shrink-0" />
                           <span>{t('action.report', 'Report')}</span>
+                        </button>
+                      )}
+
+                      {/* Remove Friend (direct chats when mutual friends) */}
+                      {!isSelf && !isGroup && isFriend && otherUser && onRemoveFriend && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowOptionsDropdown(false);
+                            setOptionsMenuView('main');
+                            setConfirmAction('removeFriend');
+                          }}
+                          className="w-full px-3.5 py-2.5 text-start text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 dark:hover:text-rose-400 flex items-center gap-2.5 transition-colors cursor-pointer"
+                        >
+                          <UserMinus className="w-4 h-4 shrink-0" />
+                          <span>Remove Friend</span>
                         </button>
                       )}
 
@@ -1901,7 +1794,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               <ShieldAlert className="w-4 h-4 shrink-0 text-rose-500" />
               <span>{t('desc.communicationBlocked', 'Communication is blocked. You cannot send messages or make calls.')}</span>
             </div>
-            {relationStatus?.isBlockedByMe && onUnblock && otherUser && (
+            {effectiveRelation?.isBlockedByMe && onUnblock && otherUser && (
               <button
                 onClick={() => onUnblock(otherUser.id)}
                 className="px-3 py-1 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-xl shadow-xs transition-colors shrink-0 cursor-pointer"
@@ -1910,72 +1803,45 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               </button>
             )}
           </div>
-        ) : !isSelf && !canChat ? (
-          /* Case 2: Not Permitted to Chat (User has been unfollowed or not followed back) */
-          <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/80 border border-neutral-200 dark:border-neutral-700/80 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs">
-            <div className="flex items-center gap-2.5 text-center sm:text-start">
-              <div className="p-2 rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400 shrink-0">
-                <Users className="w-4 h-4" />
+        ) : !isGroup && !isSelf && !isFriend && otherUser ? (
+          <div className="p-3.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800/70 border border-neutral-200 dark:border-neutral-700 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <div className="w-8 h-8 rounded-xl bg-blue-500/12 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                <Lock className="w-4 h-4" />
               </div>
-              <div>
-                <p className="font-bold text-neutral-900 dark:text-neutral-100">
-                  {t('desc.mutualFollowRequired', 'Mutual follow required to call & chat')}
+              <div className="min-w-0">
+                <p className="font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                  {effectiveRelation?.hasReceivedFriendRequest
+                    ? `${displayName} sent you a friend request`
+                    : effectiveRelation?.hasSentFriendRequest
+                    ? 'Friend request sent'
+                    : 'Friends only'}
                 </p>
-                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                  @{otherUser?.username || 'user'}
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                  {effectiveRelation?.hasReceivedFriendRequest
+                    ? 'Accept to unlock messaging and calling.'
+                    : 'Chat and calling unlock once you are friends.'}
                 </p>
               </div>
             </div>
-
-            {/* Interactive Follow / Follow Back / Requested / Unfollow Action Button */}
-            {otherUser && (
-              <FollowButton
-                currentUserId={currentUser?.id}
-                targetUser={otherUser}
-                followStatus={
-                  (isFollowingUser
-                    ? isFollowedByUser
-                      ? 'mutual'
-                      : 'following'
-                    : isRequestedUser
-                      ? 'requested'
-                      : isFollowedByUser
-                        ? 'followed_by'
-                        : 'not_following') as FollowStatus
-                }
-                onFollow={async () => {
-                  await handleFollowAction();
-                }}
-                onUnfollow={async () => {
-                  await handleUnfollowAction();
-                }}
-                onCancelRequest={async () => {
-                  await handleCancelRequestAction();
-                }}
-                size="sm"
-              />
-            )}
+            <AddFriendButton
+              targetUserId={otherUser.id}
+              targetProfile={otherUser}
+              relationStatus={effectiveRelation}
+              onSendFriendRequest={onSendFriendRequest}
+              onCancelFriendRequest={onCancelFriendRequest}
+              onRespondFriendRequest={onRespondFriendRequest}
+              onRemoveFriend={onRemoveFriend}
+              onAccepted={() => {
+                void checkLiveRelation();
+                onShowToast?.('success', 'You are now friends! Chat and calling unlocked.');
+              }}
+              onError={(msg) => onShowToast?.('error', msg)}
+            />
           </div>
         ) : (
           /* Active Messaging Form with Rich Inputs (Photos, Voice Notes, Stickers, Text) */
           <div className="space-y-2">
-            {/* Optional gentle Follow Back banner if user is followed but hasn't followed back */}
-            {!isSelf && isFollowedByUser && !isFollowingUser && !isRequestedUser && (
-              <div className="px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200/60 dark:border-blue-900/40 flex items-center justify-between text-xs">
-                <span className="text-[11px] text-blue-700 dark:text-blue-300 font-medium">
-                  @{otherUser?.username || 'user'}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleFollowAction}
-                  disabled={followLoading}
-                  className="px-2.5 py-1 text-[11px] font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-all cursor-pointer shrink-0"
-                >
-                  {followLoading ? '...' : t('action.followBack', 'Follow Back')}
-                </button>
-              </div>
-            )}
-
             <ChatInput
               onSendMessage={handleSendMessage}
               displayName={displayName}

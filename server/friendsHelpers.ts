@@ -338,14 +338,6 @@ export function buildFriendSuggestions(params: {
   }
 
   // Step 1 hard exclusions sets
-  const followingIds = new Set(
-    (
-      db
-        .prepare('SELECT following_id FROM follows WHERE follower_id = ?')
-        .all(viewerId) as Array<{ following_id: string }>
-    ).map((r) => r.following_id)
-  );
-
   const blockedIds = new Set<string>();
   const blockRows = db
     .prepare(
@@ -357,14 +349,6 @@ export function buildFriendSuggestions(params: {
     if (b.blocked_id !== viewerId) blockedIds.add(b.blocked_id);
   }
 
-  const outgoingRequestIds = new Set(
-    (
-      db
-        .prepare("SELECT target_id FROM follow_requests WHERE requester_id = ? AND status = 'pending'")
-        .all(viewerId) as Array<{ target_id: string }>
-    ).map((r) => r.target_id)
-  );
-
   const dismissedIds = new Set(
     (
       db
@@ -373,32 +357,14 @@ export function buildFriendSuggestions(params: {
     ).map((r) => r.target_id)
   );
 
-  // Signals from graph:
-  // (a) Users who follow viewer (and aren't excluded)
-  const followerOfViewerIds = new Set(
+  // (b2) Already friends
+  const existingFriendIds = new Set(
     (
       db
-        .prepare('SELECT follower_id FROM follows WHERE following_id = ?')
-        .all(viewerId) as Array<{ follower_id: string }>
-    ).map((r) => r.follower_id)
+        .prepare('SELECT user_a, user_b FROM friendships WHERE user_a = ? OR user_b = ?')
+        .all(viewerId, viewerId) as Array<{ user_a: string; user_b: string }>
+    ).map((r) => (r.user_a === viewerId ? r.user_b : r.user_a))
   );
-
-  // (b) 2nd-degree mutuals (users followed by people I follow, OR who follow people who follow me)
-  const mutualCounts = new Map<string, number>();
-  if (followingIds.size > 0) {
-    const fRows = db
-      .prepare(
-        `SELECT f2.following_id as candidate_id, COUNT(DISTINCT f2.follower_id) as cnt
-         FROM follows f1
-         INNER JOIN follows f2 ON f1.following_id = f2.follower_id
-         WHERE f1.follower_id = ? AND f2.following_id != ?
-         GROUP BY f2.following_id`
-      )
-      .all(viewerId, viewerId) as Array<{ candidate_id: string; cnt: number }>;
-    for (const row of fRows) {
-      mutualCounts.set(row.candidate_id, Number(row.cnt || 0));
-    }
-  }
 
   // (c) Shared active Family group members
   const sharedFamilyIds = new Set(
@@ -452,21 +418,16 @@ export function buildFriendSuggestions(params: {
 
   for (const row of allCandidateRows) {
     const cid = row.id;
-    if (followingIds.has(cid)) continue;
     if (blockedIds.has(cid)) continue;
-    if (outgoingRequestIds.has(cid)) continue;
     if (dismissedIds.has(cid)) continue;
+    if (existingFriendIds.has(cid)) continue;
 
     const createdMs = Date.parse(row.created_at || '');
     const isNew48h = Number.isFinite(createdMs) && nowMs - createdMs <= FORTY_EIGHT_HOURS_MS;
 
-    const followsMe = followerOfViewerIds.has(cid);
-    const mutualCount = mutualCounts.get(cid) || 0;
     const sameFamily = sharedFamilyIds.has(cid);
 
     let score = 0;
-    if (followsMe) score += 1000;
-    if (mutualCount > 0) score += Math.min(500, mutualCount * 90);
     if (sameFamily) score += 320;
 
     // Location affinity (only if viewer has use_my_location on)
@@ -506,14 +467,12 @@ export function buildFriendSuggestions(params: {
     // Daily deterministic jitter inside score tiers (e.g., 0..19) so order rotates daily cleanly
     const tieJitter = seededHashFloat(`${viewerId}:${todayKey}:${cid}`);
 
-    // Subtitle rules: strictly one of 'Recently joined' | 'Follows you' | 'N mutual' | null
+    // Subtitle rules: strictly 'Recently joined' | 'Same family' | null
     let subtitle: string | null = null;
     if (isNew48h) {
       subtitle = 'Recently joined';
-    } else if (followsMe) {
-      subtitle = 'Follows you';
-    } else if (mutualCount > 0) {
-      subtitle = `${mutualCount} mutual`;
+    } else if (sameFamily) {
+      subtitle = 'Same family';
     }
 
     scored.push({

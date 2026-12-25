@@ -12,14 +12,14 @@ import {
   QrCode,
 } from 'lucide-react';
 import { Profile, CallType, UserRelationStatus } from '@/src/types';
+import { AddFriendButton, FriendActionHandlers } from '../profile/AddFriendButton';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { COUNTRIES, GENDER_OPTIONS } from '../profile/ProfileModal';
-import { FollowButton, FollowStatus } from '../profile/FollowButton';
 import { VerifiedBadge } from '../ui/VerifiedBadge';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
-interface SearchTabProps {
+interface SearchTabProps extends FriendActionHandlers {
   currentUser: Profile | null;
   onSearchUsers: (query: string) => Promise<Profile[]>;
   onStartChat: (userId: string, profile?: Profile) => void;
@@ -27,10 +27,6 @@ interface SearchTabProps {
   onViewProfile: (profile: Profile) => void;
   isUserOnline: (profile?: Profile | null) => boolean;
   getRelationStatus?: (userId: string) => UserRelationStatus;
-  getFollowStatus?: (userId: string) => FollowStatus;
-  onFollow?: (target: Profile | string) => Promise<boolean | void>;
-  onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
-  onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
   onReportUser?: (profile: Profile) => void;
   onOpenQrScanner?: () => void;
 }
@@ -43,12 +39,12 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   onViewProfile,
   isUserOnline,
   getRelationStatus,
-  getFollowStatus,
-  onFollow,
-  onUnfollow,
-  onCancelRequest,
   onReportUser,
   onOpenQrScanner,
+  onSendFriendRequest,
+  onCancelFriendRequest,
+  onRespondFriendRequest,
+  onRemoveFriend,
 }) => {
   const { t } = useLanguage();
   const [query, setQuery] = useState('');
@@ -265,21 +261,6 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                               @{user.username}
                             </p>
                           </div>
-
-                          {/* Follow / Requested / Follow Back / Following Button in Search Card */}
-                          {!isSelf && getFollowStatus && onFollow && onUnfollow && (
-                            <div className="shrink-0">
-                              <FollowButton
-                                currentUserId={currentUser?.id}
-                                targetUser={user}
-                                followStatus={getFollowStatus(user.id)}
-                                onFollow={onFollow}
-                                onUnfollow={onUnfollow}
-                                onCancelRequest={onCancelRequest}
-                                size="sm"
-                              />
-                            </div>
-                          )}
                         </div>
 
                         <div className="flex items-center gap-1.5 mt-1">
@@ -301,8 +282,8 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                       </div>
                     </div>
 
-                    {/* Gender & Country if set (hidden when target is private and viewer is not following) */}
-                    {!(Boolean(user.is_private) && !isSelf && !rel?.isFollowing) && (user.gender || user.country) && (
+                    {/* Gender & Country if set */}
+                    {(user.gender || user.country) && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         {user.gender && (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300">
@@ -320,15 +301,25 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                     )}
 
                   {(() => {
-                    const isMutual = isSelf || (Boolean(rel?.isFollowing) && Boolean(rel?.isFollowedBy)) || Boolean(rel?.isMutual);
-                    const canCommunicate = isSelf || (!rel?.isBlocked && isMutual);
+                    const canCommunicate = isSelf || (Boolean(rel?.isFriend) && !rel?.isBlocked);
+                    const lockedTitle = rel?.isBlocked
+                      ? t('action.blocked', 'Blocked')
+                      : 'Add as friends to unlock';
 
                     return (
                       <div className="space-y-2">
-                        {/* Notice if not mutual */}
-                        {!isSelf && !rel?.isBlocked && !isMutual && (
-                          <div className="px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-700 dark:text-amber-300 font-medium flex items-center justify-between">
-                            <span>{t('desc.mutualFollowRequired', 'Mutual follow required to call & chat')}</span>
+                        {!isSelf && !rel?.isBlocked && (
+                          <div className="flex items-center justify-end">
+                            <AddFriendButton
+                              targetUserId={user.id}
+                              targetProfile={user}
+                              relationStatus={rel}
+                              onSendFriendRequest={onSendFriendRequest}
+                              onCancelFriendRequest={onCancelFriendRequest}
+                              onRespondFriendRequest={onRespondFriendRequest}
+                              onRemoveFriend={onRemoveFriend}
+                              size="sm"
+                            />
                           </div>
                         )}
 
@@ -346,11 +337,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                                   ? 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 text-blue-600 dark:text-blue-400 cursor-pointer'
                                   : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-400 dark:text-neutral-600 cursor-not-allowed opacity-50'
                               )}
-                              title={
-                                rel?.isBlocked
-                                  ? t('action.blocked', 'Blocked')
-                                  : t('label.chat', 'Chat')
-                              }
+                              title={canCommunicate ? t('label.chat', 'Chat') : lockedTitle}
                             >
                               <MessageSquare className="w-3.5 h-3.5" />
                               <span className="hidden sm:inline">{t('label.chat', 'Chat')}</span>
@@ -369,11 +356,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                                   ? 'bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:hover:bg-emerald-900/60 text-emerald-600 dark:text-emerald-400 cursor-pointer'
                                   : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-300 dark:text-neutral-600 cursor-not-allowed opacity-50'
                               )}
-                              title={
-                                rel?.isBlocked
-                                  ? t('action.blocked', 'Blocked')
-                                  : t('action.audioCall', 'Audio Call')
-                              }
+                              title={canCommunicate ? t('action.audioCall', 'Audio Call') : lockedTitle}
                             >
                               <Phone className="w-3.5 h-3.5" />
                               <span className="hidden sm:inline">{t('label.call', 'Call')}</span>
@@ -392,11 +375,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                                   ? 'bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/60 dark:hover:bg-purple-900/60 text-purple-600 dark:text-purple-400 cursor-pointer'
                                   : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-300 dark:text-neutral-600 cursor-not-allowed opacity-50'
                               )}
-                              title={
-                                rel?.isBlocked
-                                  ? t('action.blocked', 'Blocked')
-                                  : t('action.videoCall', 'Video Call')
-                              }
+                              title={canCommunicate ? t('action.videoCall', 'Video Call') : lockedTitle}
                             >
                               <Video className="w-3.5 h-3.5" />
                               <span className="hidden sm:inline">{t('label.video', 'Video')}</span>

@@ -28,6 +28,7 @@ import {
   ActionMenuTargetKind,
 } from '../chat/ConversationActionMenu';
 import { ChatWindow } from '../chat/ChatWindow';
+import { FriendActionHandlers } from '../profile/AddFriendButton';
 import { OfficialChatWindow } from '../chat/OfficialChatWindow';
 import { ConversationSkeleton } from '../ui/LoadingSkeleton';
 import { EmptyState } from '../ui/EmptyState';
@@ -37,6 +38,7 @@ import { OFFICIAL_CHAT_ID } from '@/src/hooks/useOfficialChat';
 import { isConversationMuted } from '@/src/lib/conversationState';
 import { cn, formatDate } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 export interface OfficialChatTabState {
   messages: OfficialMessage[];
@@ -49,7 +51,7 @@ export interface OfficialChatTabState {
   onClearChatForMe: () => Promise<void>;
 }
 
-interface MessagesTabProps {
+interface MessagesTabProps extends FriendActionHandlers {
   conversations: Conversation[];
   activeConversationId: string | null;
   loading: boolean;
@@ -58,6 +60,7 @@ interface MessagesTabProps {
   onSelectConversation: (id: string | null) => void;
   onOpenSearch: () => void;
   onOpenAddFriends?: () => void;
+  onOpenFriendRequests?: () => void;
   incomingRequestsCount?: number;
   onOpenForwardModal?: (message: any) => void;
   onStartCall: (peer: Profile, type: CallType) => void;
@@ -89,9 +92,6 @@ interface MessagesTabProps {
   isUserOnline: (profile?: Profile | null) => boolean;
   getUserLastSeen: (profile?: Profile | null) => string;
   getRelationStatus?: (userId: string) => UserRelationStatus;
-  onFollow?: (peer: Profile) => Promise<boolean>;
-  onUnfollow?: (peer: Profile | string) => Promise<boolean>;
-  onCancelRequest?: (peer: Profile | string) => Promise<boolean | void>;
   onUnblock?: (peerId: string) => Promise<boolean>;
   onReportUser?: (
     peer: Profile,
@@ -130,6 +130,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   onSelectConversation,
   onOpenSearch,
   onOpenAddFriends,
+  onOpenFriendRequests,
   incomingRequestsCount = 0,
   onOpenForwardModal,
   onStartCall,
@@ -145,12 +146,13 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   isUserOnline,
   getUserLastSeen,
   getRelationStatus,
-  onFollow,
-  onUnfollow,
-  onCancelRequest,
   onUnblock,
   onReportUser,
   onOpenBubblePicker,
+  onSendFriendRequest,
+  onCancelFriendRequest,
+  onRespondFriendRequest,
+  onRemoveFriend,
 }) => {
   const { t } = useLanguage();
   const [searchQuery, setSearchQuery] = useState('');
@@ -184,7 +186,6 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   const officialLongPressTriggeredRef = useRef(false);
   const officialTouchLongPressAtRef = useRef(0);
   const officialStartPosRef = useRef<{ x: number; y: number } | null>(null);
-  const historyPushedForMultiSelectRef = useRef(false);
 
   const showToast = useCallback((type: 'info' | 'success' | 'error', message: string) => {
     setToastState({ type, message });
@@ -270,72 +271,34 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
     });
   }, [conversations, multiSelectMode]);
 
-  const exitMultiSelect = useCallback((fromPopState = false) => {
+  const exitMultiSelect = useCallback(() => {
     setMultiSelectMode(false);
     setSelectedIds(new Set());
-    if (!fromPopState && historyPushedForMultiSelectRef.current) {
-      historyPushedForMultiSelectRef.current = false;
-      try {
-        if (typeof window !== 'undefined' && window.history?.state?.liveconnectMultiSelect) {
-          window.history.back();
-        }
-      } catch {
-        // ignore
-      }
-    } else if (fromPopState) {
-      historyPushedForMultiSelectRef.current = false;
-    }
   }, []);
 
   const enterMultiSelect = useCallback((initialSelection: string[]) => {
     const cleanIds = initialSelection.filter((id) => id && id !== OFFICIAL_CHAT_ID);
     setSelectedIds(new Set(cleanIds));
     setMultiSelectMode(true);
-    if (typeof window !== 'undefined' && window.history?.pushState && !historyPushedForMultiSelectRef.current) {
-      try {
-        window.history.pushState(
-          { ...(window.history.state || {}), liveconnectMultiSelect: true },
-          ''
-        );
-        historyPushedForMultiSelectRef.current = true;
-      } catch {
-        // ignore
-      }
-    }
   }, []);
 
-  // Handle Escape key and browser/Android back button while in multi-select mode
-  useEffect(() => {
-    if (!multiSelectMode) return;
+  useBackHandler(
+    multiSelectMode && !actionMenu && !clearTarget && !bulkDeleteIds,
+    exitMultiSelect,
+    BACK_PRIORITY.SUB_MODE
+  );
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !actionMenu && !clearTarget && !bulkDeleteIds) {
-        e.preventDefault();
-        exitMultiSelect(false);
-      }
-    };
-
-    const onPopState = () => {
-      if (historyPushedForMultiSelectRef.current) {
-        exitMultiSelect(true);
-      }
-    };
-
-    const onCordovaBack = (e: Event) => {
-      e.preventDefault();
-      exitMultiSelect(false);
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('popstate', onPopState);
-    document.addEventListener('backbutton', onCordovaBack);
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('popstate', onPopState);
-      document.removeEventListener('backbutton', onCordovaBack);
-    };
-  }, [multiSelectMode, actionMenu, clearTarget, bulkDeleteIds, exitMultiSelect]);
+  useBackHandler(
+    Boolean(convToDelete || bulkDeleteIds || clearTarget || convToBlock || confirmDeleteOfficial),
+    () => {
+      setConvToDelete(null);
+      setBulkDeleteIds(null);
+      setClearTarget(null);
+      setConvToBlock(null);
+      setConfirmDeleteOfficial(false);
+    },
+    BACK_PRIORITY.TOP_OVERLAY
+  );
 
   useEffect(() => {
     return () => {
@@ -947,8 +910,8 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                 >
                   <UserPlus className="w-4 h-4" />
                   {incomingRequestsCount > 0 && (
-                    <span className="absolute -top-1 -end-1 min-w-4 h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums shadow-xs">
-                      {incomingRequestsCount > 99 ? '99+' : incomingRequestsCount}
+                    <span className="absolute -top-1 -end-1 min-w-4 h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-neutral-900">
+                      {incomingRequestsCount > 9 ? '9+' : incomingRequestsCount}
                     </span>
                   )}
                 </button>
@@ -981,6 +944,34 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
 
         {/* Conversation Items List */}
         <div className="flex-1 overflow-y-auto px-2 py-1 pb-24 md:pb-4 space-y-1">
+          {/* Pending Incoming Friend Requests Banner */}
+          {incomingRequestsCount > 0 && !multiSelectMode && (onOpenFriendRequests || onOpenAddFriends) && (
+            <button
+              type="button"
+              onClick={onOpenFriendRequests || onOpenAddFriends}
+              className="w-full px-3.5 py-2.5 rounded-2xl bg-blue-50 hover:bg-blue-100/80 dark:bg-blue-950/35 dark:hover:bg-blue-950/55 border border-blue-200/80 dark:border-blue-800/50 flex items-center justify-between gap-2.5 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4" />
+                </div>
+                <div className="text-start min-w-0">
+                  <p className="text-xs font-bold text-blue-900 dark:text-blue-200 truncate">
+                    Friend Requests
+                  </p>
+                  <p className="text-[11px] text-blue-700/80 dark:text-blue-300/80 truncate">
+                    {incomingRequestsCount === 1
+                      ? '1 pending request'
+                      : `${incomingRequestsCount} pending requests`}
+                  </p>
+                </div>
+              </div>
+              <span className="min-w-5 h-5 px-1.5 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center justify-center tabular-nums shrink-0">
+                {incomingRequestsCount > 99 ? '99+' : incomingRequestsCount}
+              </span>
+            </button>
+          )}
+
           {/* Pinned Verified Official LiveConnect Chat (excluded from multi-select) */}
           {showPinnedOfficialRow && officialChat && (
             <div
@@ -1214,12 +1205,13 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
             onShowToast={showToast}
             onOpenForwardModal={onOpenForwardModal}
             relationStatus={activeRelationStatus}
-            onFollow={onFollow}
-            onUnfollow={onUnfollow}
-            onCancelRequest={onCancelRequest}
             onUnblock={onUnblock}
             onReportUser={onReportUser}
             onOpenBubblePicker={onOpenBubblePicker}
+            onSendFriendRequest={onSendFriendRequest}
+            onCancelFriendRequest={onCancelFriendRequest}
+            onRespondFriendRequest={onRespondFriendRequest}
+            onRemoveFriend={onRemoveFriend}
           />
         )}
       </div>

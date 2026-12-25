@@ -7,6 +7,7 @@ import { useLanguage } from '@/src/lib/LanguageContext';
 import { cn } from '@/src/lib/utils';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface CreateFamilyModalProps {
   isOpen: boolean;
@@ -36,6 +37,8 @@ export const CreateFamilyModal: React.FC<CreateFamilyModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useBackHandler(isOpen, onClose, BACK_PRIORITY.MODAL);
 
   if (!isOpen) return null;
 

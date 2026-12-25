@@ -18,6 +18,7 @@ import { UserAvatar } from '@/src/components/ui/UserAvatar';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { cn } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 export type ActionMenuTargetKind = 'direct' | 'official' | 'family' | 'group' | 'bulk';
 
@@ -73,17 +74,18 @@ export const ConversationActionMenu: React.FC<ConversationActionMenuProps> = ({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
+  useBackHandler(
+    isOpen,
+    () => {
+      if (view === 'mute') {
+        setView('menu');
+      } else {
         onClose();
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+    },
+    BACK_PRIORITY.TOP_OVERLAY,
+    { layerKey: view }
+  );
 
   if (!isOpen) return null;
 

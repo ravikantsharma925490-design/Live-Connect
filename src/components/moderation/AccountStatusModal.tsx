@@ -155,7 +155,6 @@ export const AccountStatusModal: React.FC<AccountStatusModalProps> = ({
         { label: 'Sign in & browse account', allowed: data.permissions.canLogin },
         { label: 'Send direct messages', allowed: data.permissions.canSendMessages },
         { label: 'Start voice & video calls', allowed: data.permissions.canStartCalls },
-        { label: 'Follow other users', allowed: data.permissions.canFollowUsers },
         { label: 'Profile visible to others', allowed: data.permissions.profileVisibleToOthers },
         { label: 'Listed in search & suggestions', allowed: data.permissions.appearsInSearch },
       ]

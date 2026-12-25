@@ -40,7 +40,7 @@ interface NotificationModalProps {
   onOpenOfficialChat?: () => void;
   onOpenFamily?: (familyId?: string) => void;
   onRespondFamilyInvite?: (inviteId: string, action: 'accept' | 'decline') => Promise<any>;
-  onOpenFollowRequests?: () => void;
+  onOpenFriendRequests?: () => void;
 }
 
 export const NotificationModal: React.FC<NotificationModalProps> = ({
@@ -56,7 +56,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   onOpenOfficialChat,
   onOpenFamily,
   onRespondFamilyInvite,
-  onOpenFollowRequests,
+  onOpenFriendRequests,
 }) => {
   const { t } = useLanguage();
   const [handledInvites, setHandledInvites] = useState<Record<string, 'accepted' | 'declined' | 'busy'>>({});
@@ -65,6 +65,10 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
 
   const getNotificationIcon = (type: AppNotification['type']) => {
     switch (type) {
+      case 'friend_request':
+        return <UserPlus className="w-4 h-4 text-blue-500" />;
+      case 'friend_accepted':
+        return <UserCheck className="w-4 h-4 text-emerald-500" />;
       case 'message':
         return <MessageSquare className="w-4 h-4 text-purple-500" />;
       case 'call_audio':
@@ -92,10 +96,6 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
         return <VerifiedBadge size="xs" />;
       case 'verification_rejected':
         return <XCircle className="w-4 h-4 text-rose-500" />;
-      case 'follow_request':
-        return <UserPlus className="w-4 h-4 text-blue-600" />;
-      case 'follow_request_accepted':
-        return <UserCheck className="w-4 h-4 text-emerald-500" />;
       case 'security_alert':
         return <ShieldAlert className="w-4 h-4 text-amber-500" />;
       default:
@@ -346,6 +346,21 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                           </button>
                         )}
 
+                      {notif.type === 'friend_request' && onOpenFriendRequests && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenFriendRequests();
+                            onMarkAsRead(notif.id);
+                            onClose();
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-bold rounded-xl bg-blue-600 hover:bg-blue-700 text-white transition-colors cursor-pointer"
+                        >
+                          View Requests
+                        </button>
+                      )}
+
                       {notif.type === 'official_chat' && onOpenOfficialChat && (
                         <button
                           type="button"
@@ -358,21 +373,6 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                           className="px-2.5 py-1 text-[11px] font-bold rounded-xl bg-blue-600 hover:bg-blue-700 text-white transition-colors cursor-pointer"
                         >
                           Open Chat
-                        </button>
-                      )}
-
-                      {notif.type === 'follow_request' && onOpenFollowRequests && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenFollowRequests();
-                            onMarkAsRead(notif.id);
-                            onClose();
-                          }}
-                          className="px-2.5 py-1 text-[11px] font-bold rounded-xl bg-blue-600 hover:bg-blue-700 text-white transition-colors cursor-pointer"
-                        >
-                          View Requests
                         </button>
                       )}
 
@@ -399,6 +399,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                         notif.actor_id !== 'system' &&
                         notif.actor_id !== 'official_liveconnect' &&
                         notif.type !== 'official_chat' &&
+                        notif.type !== 'friend_request' &&
                         onOpenChat &&
                         !notif.type.startsWith('family_') && (
                         <button

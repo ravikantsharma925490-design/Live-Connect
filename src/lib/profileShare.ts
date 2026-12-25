@@ -144,7 +144,7 @@ export async function shareProfileLinkSafe(params: {
     username: cleanUsername !== 'user' || params.username ? cleanUsername : null,
     userId: params.userId,
   });
-  const text = `@${cleanUsername} ko LiveConnect par follow karo: ${url}`;
+  const text = `@${cleanUsername} se LiveConnect par connect karo: ${url}`;
   const title = params.displayName
     ? `${params.displayName} (@${cleanUsername}) — LiveConnect`
     : `@${cleanUsername} — LiveConnect`;

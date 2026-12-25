@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Loader2 } from 'lucide-react';
 import {
   BUBBLE_STYLES,
@@ -7,6 +7,7 @@ import {
 } from '@/src/lib/chatBubbles';
 import { StyledBubble } from './StyledBubble';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { cn } from '@/src/lib/utils';
 
 interface BubbleStylePickerModalProps {
@@ -31,7 +32,6 @@ export const BubbleStylePickerModal: React.FC<BubbleStylePickerModalProps> = ({
   const [selectedId, setSelectedId] = useState<string>(normalizedCurrentId);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const historyPushedRef = useRef(false);
 
   // Sync pre-selected style whenever the modal opens
   useEffect(() => {
@@ -49,69 +49,7 @@ export const BubbleStylePickerModal: React.FC<BubbleStylePickerModalProps> = ({
     onClose();
   }, [saving, normalizedCurrentId, onClose]);
 
-  // Handle Escape, browser popstate, and Capacitor Android hardware backbutton
-  useEffect(() => {
-    if (!isOpen) {
-      if (historyPushedRef.current) {
-        historyPushedRef.current = false;
-        try {
-          if (typeof window !== 'undefined' && window.history?.state?.liveconnectBubblePicker) {
-            window.history.back();
-          }
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
-
-    if (
-      typeof window !== 'undefined' &&
-      window.history?.pushState &&
-      !historyPushedRef.current
-    ) {
-      try {
-        window.history.pushState(
-          { ...(window.history.state || {}), liveconnectBubblePicker: true },
-          ''
-        );
-        historyPushedRef.current = true;
-      } catch {
-        // ignore
-      }
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        handleCancel();
-      }
-    };
-
-    const onPopState = () => {
-      if (historyPushedRef.current) {
-        historyPushedRef.current = false;
-        handleCancel();
-      }
-    };
-
-    const onCordovaBack = (e: Event) => {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      handleCancel();
-    };
-
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('popstate', onPopState, true);
-    document.addEventListener('backbutton', onCordovaBack, true);
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('popstate', onPopState, true);
-      document.removeEventListener('backbutton', onCordovaBack, true);
-    };
-  }, [isOpen, handleCancel]);
+  useBackHandler(isOpen, handleCancel, BACK_PRIORITY.TOP_OVERLAY);
 
   if (!isOpen) return null;
 

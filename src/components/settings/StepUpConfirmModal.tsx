@@ -13,6 +13,7 @@ import {
   StepUpQuotaStatus,
 } from '@/src/lib/securityApi';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface StepUpConfirmModalProps {
   isOpen: boolean;
@@ -88,26 +89,20 @@ export const StepUpConfirmModal: React.FC<StepUpConfirmModalProps> = ({
     return () => clearInterval(id);
   }, [linkCooldown]);
 
-  useEffect(() => {
-    if (!isOpen || typeof window === 'undefined') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
+  useBackHandler(
+    isOpen,
+    () => {
+      if (step !== 'choose') {
+        setStep('choose');
+        setErrorMsg(null);
+        setNoticeMsg(null);
+      } else {
         onClose();
       }
-    };
-    const onBackButton = (e: Event) => {
-      e.preventDefault();
-      e.stopImmediatePropagation?.();
-      onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    document.addEventListener('backbutton', onBackButton, true);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('backbutton', onBackButton, true);
-    };
-  }, [isOpen, onClose]);
+    },
+    BACK_PRIORITY.CRITICAL_MODAL,
+    { layerKey: step }
+  );
 
   const checkLinkStatus = useCallback(
     async (manual = false) => {

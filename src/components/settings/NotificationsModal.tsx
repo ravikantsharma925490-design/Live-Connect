@@ -15,6 +15,7 @@ import { cn } from '@/src/lib/utils';
 import { audioTones } from '@/src/lib/audio-tones';
 import { notificationService } from '@/src/lib/notification-service';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface NotificationsModalProps {
   isOpen: boolean;
@@ -46,6 +47,8 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
 
   const [isPlayingRingtone, setIsPlayingRingtone] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
+
+  useBackHandler(isOpen, onClose, BACK_PRIORITY.NESTED_MODAL);
 
   const checkStatus = () => {
     setPushNotifEnabled(notificationService.isPushEnabled());

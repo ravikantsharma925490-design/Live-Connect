@@ -32,8 +32,6 @@ import { COUNTRIES, GENDER_OPTIONS } from '../profile/ProfileModal';
 import { NotificationsModal } from '../settings/NotificationsModal';
 import { BlockedUsersModal } from '../settings/BlockedUsersModal';
 import { SettingsPrivacyPanel } from '../settings/SettingsPrivacyPanel';
-import { FollowsListModal } from '../profile/FollowsListModal';
-import { FollowStatus } from '../profile/FollowButton';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
 import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
@@ -44,6 +42,7 @@ import {
   isDarkThemeEnabled,
   THEME_CHANGE_EVENT,
 } from '@/src/lib/theme';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface ProfileTabProps {
   currentUser: Profile | null;
@@ -54,15 +53,6 @@ interface ProfileTabProps {
   onOpenAccountStatus?: () => void;
   onOpenRequestVerification?: () => void;
   onSignOut: () => void;
-  followersCount?: number;
-  followingCount?: number;
-  fetchFollowers?: (userId: string) => Promise<Profile[]>;
-  fetchFollowing?: (userId: string) => Promise<Profile[]>;
-  getFollowStatus?: (userId: string) => FollowStatus;
-  onFollow?: (target: Profile | string) => Promise<boolean | void>;
-  onUnfollow?: (target: Profile | string) => Promise<boolean | void>;
-  onCancelRequest?: (target: Profile | string) => Promise<boolean | void>;
-  onSelectUser?: (user: Profile) => void;
   isPrivate?: boolean;
   useMyLocation?: boolean;
   onUpdatePrivacySettings?: (payload: { isPrivate?: boolean; useMyLocation?: boolean }) => Promise<any>;
@@ -87,15 +77,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onOpenAccountStatus,
   onOpenRequestVerification,
   onSignOut,
-  followersCount = 0,
-  followingCount = 0,
-  fetchFollowers,
-  fetchFollowing,
-  getFollowStatus,
-  onFollow,
-  onUnfollow,
-  onCancelRequest,
-  onSelectUser,
   isPrivate = false,
   useMyLocation = true,
   onUpdatePrivacySettings,
@@ -122,8 +103,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   const [isBlockedModalOpen, setIsBlockedModalOpen] = useState(false);
   const [isSupportTicketsOpen, setIsSupportTicketsOpen] = useState(false);
   const [showSettingsPrivacy, setShowSettingsPrivacy] = useState(false);
-  const [showFollowsModal, setShowFollowsModal] = useState(false);
-  const [followsListInitialTab, setFollowsListInitialTab] = useState<'followers' | 'following'>('followers');
   const [showShareProfile, setShowShareProfile] = useState(false);
 
   const [showSignOutConfirm, setShowSignOutConfirm] = useState<boolean>(false);
@@ -199,22 +178,39 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
     setInitialShowPrivacy(view === 'privacy');
     setInitialShowTerms(view === 'terms');
     setShowHelpCenter(true);
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      let route = '/app/help';
-      if (view === 'privacy') route = '/app/help/privacy';
-      else if (view === 'terms') route = '/app/help/terms';
-      window.history.pushState({}, '', route);
-    }
   };
 
   const handleBackFromHelpCenter = () => {
     setShowHelpCenter(false);
     setInitialShowPrivacy(false);
     setInitialShowTerms(false);
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      window.history.pushState({}, '', '/app/profile');
+    if (
+      typeof window !== 'undefined' &&
+      window.location.pathname.startsWith('/app/help') &&
+      window.history?.replaceState
+    ) {
+      window.history.replaceState({}, '', '/app/profile');
     }
   };
+
+  const helpRouteUrl = initialShowPrivacy
+    ? '/app/help/privacy'
+    : initialShowTerms
+    ? '/app/help/terms'
+    : '/app/help';
+
+  useBackHandler(
+    showHelpCenter,
+    handleBackFromHelpCenter,
+    BACK_PRIORITY.PANEL,
+    { url: helpRouteUrl }
+  );
+
+  useBackHandler(
+    showSignOutConfirm,
+    () => setShowSignOutConfirm(false),
+    BACK_PRIORITY.SUB_MODE
+  );
 
   // Theme Toggle
   const setThemeExplicit = (dark: boolean) => {
@@ -224,22 +220,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 
   const toggleTheme = () => {
     setThemeExplicit(!isDarkThemeEnabled());
-  };
-
-  const handleTogglePrivateAccount = async () => {
-    if (!onUpdatePrivacySettings || savingPrivacyKey) return;
-    setPrivacyError(null);
-    setSavingPrivacyKey('private');
-    try {
-      const res = await onUpdatePrivacySettings({ isPrivate: !isPrivate });
-      if (res && res.success === false) {
-        setPrivacyError(res.error || 'Failed to update account privacy.');
-      }
-    } catch (err: any) {
-      setPrivacyError(err?.message || 'Failed to update account privacy.');
-    } finally {
-      setSavingPrivacyKey(null);
-    }
   };
 
   const handleToggleUseMyLocation = async () => {
@@ -395,43 +375,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                   {currentUser.bio || 'Hey there! I am using LiveConnect for real-time messaging and HD calls.'}
                 </p>
 
-                {/* Followers & Following Counters */}
-                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFollowsListInitialTab('followers');
-                      setShowFollowsModal(true);
-                    }}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
-                  >
-                    <Users className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                    <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
-                      {followersCount}
-                    </span>
-                    <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
-                      {t('label.followers', 'Followers')}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFollowsListInitialTab('following');
-                      setShowFollowsModal(true);
-                    }}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-neutral-100 dark:bg-neutral-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-neutral-200 dark:border-neutral-700 hover:border-blue-300 dark:hover:border-blue-800 transition-all cursor-pointer group"
-                  >
-                    <UserCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                    <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
-                      {followingCount}
-                    </span>
-                    <span className="text-[11px] text-neutral-500 group-hover:text-blue-600 dark:group-hover:text-blue-400">
-                      {t('label.following', 'Following')}
-                    </span>
-                  </button>
-                </div>
-
                 {/* Gender & Country Badges */}
                 {(currentUser.gender || currentUser.country) && (
                   <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-2">
@@ -538,19 +481,12 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               </button>
             </div>
 
-            {/* 2b. Account Privacy: Public / Private */}
+            {/* 2b. Account Privacy: Always Private */}
             {onUpdatePrivacySettings && (
               <>
-                <div className="p-4 md:px-6 flex items-center justify-between gap-3 hover:bg-neutral-50/50 dark:hover:bg-neutral-800/40 transition-colors">
+                <div className="p-4 md:px-6 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div
-                      className={cn(
-                        'p-2.5 rounded-2xl shrink-0 transition-colors',
-                        isPrivate
-                          ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                      )}
-                    >
+                    <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
                       <Lock className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
@@ -558,47 +494,18 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                         <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
                           Private Account
                         </h5>
-                        <span
-                          className={cn(
-                            'text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider',
-                            isPrivate
-                              ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
-                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
-                          )}
-                        >
-                          {isPrivate ? 'Private' : 'Public'}
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300">
+                          Always Private
                         </span>
                       </div>
                       <p className="text-xs text-neutral-500">
-                        {isPrivate
-                          ? 'Only approved people can follow you'
-                          : 'Public account — anyone can follow you'}
+                        Every account is created private automatically and cannot be turned off.
                       </p>
                       {privacyError && (
                         <p className="text-xs text-red-500 mt-1 font-medium">{privacyError}</p>
                       )}
                     </div>
                   </div>
-
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={isPrivate}
-                    aria-label="Private Account"
-                    disabled={savingPrivacyKey === 'private'}
-                    onClick={handleTogglePrivateAccount}
-                    className={cn(
-                      'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-60',
-                      isPrivate ? 'bg-blue-600' : 'bg-neutral-300 dark:bg-neutral-700'
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
-                        isPrivate ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
-                      )}
-                    />
-                  </button>
                 </div>
 
                 {/* 2c. Use my location */}
@@ -887,31 +794,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
         onClose={() => setIsSupportTicketsOpen(false)}
       />
 
-      {/* Follows List Modal */}
-      {fetchFollowers && fetchFollowing && (
-        <FollowsListModal
-          isOpen={showFollowsModal}
-          onClose={() => setShowFollowsModal(false)}
-          userId={currentUser.id}
-          userDisplayName={currentUser.display_name}
-          initialTab={followsListInitialTab}
-          currentUserId={currentUser.id}
-          onSelectUser={(u) => {
-            setShowFollowsModal(false);
-            if (onSelectUser) {
-              onSelectUser(u);
-            }
-          }}
-          getFollowStatus={getFollowStatus}
-          onFollow={onFollow}
-          onUnfollow={onUnfollow}
-          onCancelRequest={onCancelRequest}
-          fetchFollowers={fetchFollowers}
-          fetchFollowing={fetchFollowing}
-          followersCount={followersCount}
-          followingCount={followingCount}
-        />
-      )}
       {/* Share Own Profile & QR Modal */}
       <ShareProfileModal
         isOpen={showShareProfile}

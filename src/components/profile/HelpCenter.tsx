@@ -27,6 +27,7 @@ import { SupportTicketsModal } from '../support/SupportTicketsModal';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { submitProblemReportFs } from '@/src/lib/firebase/services';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface HelpCenterProps {
   currentUser?: Profile | null;
@@ -64,32 +65,48 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
   const handleOpenPrivacyPolicy = () => {
     setShowPrivacyPolicy(true);
     setShowTermsConditions(false);
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      window.history.pushState({}, '', '/app/help/privacy');
-    }
   };
 
   const handleBackFromPrivacyPolicy = () => {
     setShowPrivacyPolicy(false);
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      window.history.pushState({}, '', '/app/help');
+    if (
+      typeof window !== 'undefined' &&
+      window.location.pathname === '/app/help/privacy' &&
+      window.history?.replaceState
+    ) {
+      window.history.replaceState({}, '', '/app/help');
     }
   };
 
   const handleOpenTermsConditions = () => {
     setShowTermsConditions(true);
     setShowPrivacyPolicy(false);
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      window.history.pushState({}, '', '/app/help/terms');
-    }
   };
 
   const handleBackFromTermsConditions = () => {
     setShowTermsConditions(false);
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      window.history.pushState({}, '', '/app/help');
+    if (
+      typeof window !== 'undefined' &&
+      window.location.pathname === '/app/help/terms' &&
+      window.history?.replaceState
+    ) {
+      window.history.replaceState({}, '', '/app/help');
     }
   };
+
+  useBackHandler(
+    showPrivacyPolicy,
+    handleBackFromPrivacyPolicy,
+    BACK_PRIORITY.NESTED_MODAL,
+    { url: '/app/help/privacy' }
+  );
+
+  useBackHandler(
+    showTermsConditions,
+    handleBackFromTermsConditions,
+    BACK_PRIORITY.NESTED_MODAL,
+    { url: '/app/help/terms' }
+  );
 
   // Report a Problem Form State
   const [reportCategory, setReportCategory] = useState('calling');

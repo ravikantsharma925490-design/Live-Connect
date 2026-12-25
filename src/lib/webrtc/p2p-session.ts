@@ -19,8 +19,10 @@ import { generateUUID } from '@/src/lib/utils';
 
 export interface WebRTCSessionCallbacks {
   onConnected?: () => void;
+  onReconnecting?: () => void;
   onDisconnected?: () => void;
   onRemoteTrack?: (track: MediaStreamTrack, stream: MediaStream) => void;
+  onRemoteAudioLevel?: (level: number) => void;
   onError?: (error: Error) => void;
   onNetworkQualityChange?: (quality: 'excellent' | 'good' | 'poor', stats: { packetLoss: number; jitter: number; rtt: number }) => void;
 }
@@ -61,12 +63,39 @@ const GLOBAL_DEFAULT_ICE_SERVERS: RTCConfiguration = {
       credential: 'openrelay',
     },
   ],
-  iceCandidatePoolSize: 6,
+  iceCandidatePoolSize: 4,
   bundlePolicy: 'max-bundle',
   rtcpMuxPolicy: 'require',
 };
 
 let cachedIceConfiguration: RTCConfiguration = GLOBAL_DEFAULT_ICE_SERVERS;
+
+function serializeSdpWithinLimit(sdp: RTCSessionDescriptionInit, maxJsonLen: number): string | null {
+  const type = sdp.type;
+  let sdpBody = sdp.sdp || '';
+  if (!type || !sdpBody) return null;
+
+  let json = JSON.stringify({ type, sdp: sdpBody });
+  if (json.length <= maxJsonLen) return json;
+
+  // Strip embedded a=candidate lines first since ICE candidates are trickled separately
+  const withoutCandidates = sdpBody
+    .split(/\r?\n/)
+    .filter((line) => !line.startsWith('a=candidate:'))
+    .join('\r\n');
+  json = JSON.stringify({ type, sdp: withoutCandidates });
+  if (json.length <= maxJsonLen) return json;
+
+  // If still oversized, drop verbose optional extmap-allow-mixed / rtcp-fb duplicates
+  const compactLines = withoutCandidates.split(/\r?\n/).filter((line) => {
+    if (line.startsWith('a=rtcp-fb:') && line.includes('goog-remb')) return false;
+    return true;
+  });
+  json = JSON.stringify({ type, sdp: compactLines.join('\r\n') });
+  if (json.length <= maxJsonLen) return json;
+
+  return null;
+}
 
 function enhanceMediaSDP(sdpText?: string): string {
   if (!sdpText) return '';
@@ -106,7 +135,8 @@ function enhanceMediaSDP(sdpText?: string): string {
           map.set('cbr', '0');
           map.set('maxplaybackrate', '48000');
           map.set('sprop-maxcapturerate', '48000');
-          map.set('usedtx', '1');
+          // Disable DTX so quiet speech on Android microphones is never dropped
+          map.set('usedtx', '0');
 
           const formatted = Array.from(map.entries())
             .map(([k, v]) => (v ? `${k}=${v}` : k))
@@ -114,7 +144,7 @@ function enhanceMediaSDP(sdpText?: string): string {
           return `a=fmtp:${pt} ${formatted}`;
         });
       } else {
-        const hdParams = 'minptime=10;ptime=20;useinbandfec=1;maxaveragebitrate=64000;stereo=0;sprop-stereo=0;cbr=0;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=1';
+        const hdParams = 'minptime=10;ptime=20;useinbandfec=1;maxaveragebitrate=64000;stereo=0;sprop-stereo=0;cbr=0;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0';
         sdp = sdp.replace(
           new RegExp(`(a=rtpmap:${pt}\\s+opus\\/48000\\/2\r?\n)`, 'i'),
           `$1a=fmtp:${pt} ${hdParams}\r\n`
@@ -122,10 +152,36 @@ function enhanceMediaSDP(sdpText?: string): string {
       }
     }
 
-    if (sdp.includes('m=video')) {
-      if (!sdp.includes('b=AS:')) {
-        sdp = sdp.replace(/(m=video[^\r\n]+(?:\r?\n[^\r\n]+)*?)(c=IN[^\r\n]+)/, '$1$2\r\nb=AS:3500\r\nb=TIAS:3500000');
+    // Safely apply a single video bandwidth cap strictly inside the video section
+    const lines = sdp.split(/\r?\n/);
+    let inVideo = false;
+    let videoHasBandwidth = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('m=video')) {
+        inVideo = true;
+        videoHasBandwidth = false;
+      } else if (lines[i].startsWith('m=')) {
+        inVideo = false;
+      } else if (inVideo && lines[i].startsWith('b=AS:')) {
+        videoHasBandwidth = true;
       }
+    }
+    if (!videoHasBandwidth) {
+      inVideo = false;
+      const out: string[] = [];
+      let inserted = false;
+      for (let i = 0; i < lines.length; i++) {
+        out.push(lines[i]);
+        if (lines[i].startsWith('m=video')) {
+          inVideo = true;
+        } else if (inVideo && !inserted && lines[i].startsWith('c=IN')) {
+          out.push('b=AS:2500');
+          inserted = true;
+        } else if (lines[i].startsWith('m=') && inVideo) {
+          inVideo = false;
+        }
+      }
+      sdp = out.join('\r\n');
     }
   } catch (err) {
     console.warn('SDP enhancement notice:', err);
@@ -146,8 +202,12 @@ export class WebRTCP2PSession {
   private isVideo: boolean = false;
   private pollInterval: any = null;
   private statsInterval: any = null;
+  private audioLevelInterval: any = null;
   private offerRetryInterval: any = null;
   private offerRetryCount: number = 0;
+  private lastOfferSendSucceeded: boolean = false;
+  private lastProcessedOfferSdp: string | null = null;
+  private lastProcessedAnswerSdp: string | null = null;
   private isClosed: boolean = false;
   private isRestartingIce: boolean = false;
   private lastNetworkQuality: 'excellent' | 'good' | 'poor' = 'excellent';
@@ -157,6 +217,8 @@ export class WebRTCP2PSession {
   private currentDeviceId?: string;
   private targetDeviceId?: string;
   private firestoreUnsubs: (() => void)[] = [];
+  private onlineHandler: (() => void) | null = null;
+  private deviceChangeHandler: (() => void) | null = null;
 
   private prevPacketsLost: number = 0;
   private prevPacketsReceived: number = 0;
@@ -219,7 +281,8 @@ export class WebRTCP2PSession {
         clearInterval(this.offerRetryInterval);
         return;
       }
-      if (this.pc.localDescription) {
+      // Only re-send over Firestore if the previous offer write failed; otherwise keep BroadcastChannel/REST warm
+      if (this.pc.localDescription && !this.lastOfferSendSucceeded) {
         this.sendSignal({
           callId: this.callId,
           senderId: this.currentUserId,
@@ -228,7 +291,7 @@ export class WebRTCP2PSession {
           sdp: this.pc.localDescription,
         });
       }
-    }, 2000);
+    }, 2500);
   }
 
   private initPeerConnection() {
@@ -303,8 +366,12 @@ export class WebRTCP2PSession {
           this.offerRetryInterval = null;
         }
         this.callbacks.onConnected?.();
-      } else if (state === 'disconnected' || state === 'failed') {
+      } else if (state === 'disconnected') {
+        this.callbacks.onReconnecting?.();
         this.handleNetworkDisconnection();
+      } else if (state === 'failed') {
+        this.handleNetworkDisconnection();
+        this.callbacks.onDisconnected?.();
       }
     };
 
@@ -312,8 +379,15 @@ export class WebRTCP2PSession {
       if (!this.pc) return;
       const iceState = this.pc.iceConnectionState;
       if (iceState === 'connected' || iceState === 'completed') {
+        if (this.offerRetryInterval) {
+          clearInterval(this.offerRetryInterval);
+          this.offerRetryInterval = null;
+        }
         this.callbacks.onConnected?.();
-      } else if (iceState === 'disconnected' || iceState === 'failed') {
+      } else if (iceState === 'disconnected') {
+        this.callbacks.onReconnecting?.();
+        this.handleNetworkDisconnection();
+      } else if (iceState === 'failed') {
         this.handleNetworkDisconnection();
       }
     };
@@ -333,6 +407,23 @@ export class WebRTCP2PSession {
     this.startNetworkQualityMonitoring();
   }
 
+  private async setLocalDescriptionSafely(rawDesc: RTCSessionDescriptionInit): Promise<RTCSessionDescriptionInit> {
+    if (!this.pc) throw new Error('PeerConnection not initialized');
+    const enhancedSdp = enhanceMediaSDP(rawDesc.sdp);
+    if (enhancedSdp && enhancedSdp !== rawDesc.sdp) {
+      try {
+        const enhanced = new RTCSessionDescription({ type: rawDesc.type, sdp: enhancedSdp });
+        await this.pc.setLocalDescription(enhanced);
+        return this.pc.localDescription || enhanced;
+      } catch (err) {
+        console.warn('Enhanced SDP rejected, falling back to raw SDP:', err);
+      }
+    }
+    const raw = new RTCSessionDescription({ type: rawDesc.type, sdp: rawDesc.sdp });
+    await this.pc.setLocalDescription(raw);
+    return this.pc.localDescription || raw;
+  }
+
   private async createAndSendOffer(isIceRestart: boolean = false) {
     if (!this.pc) return;
     try {
@@ -342,20 +433,16 @@ export class WebRTCP2PSession {
         iceRestart: isIceRestart,
       });
 
-      const enhancedSdp = enhanceMediaSDP(offer.sdp);
-      const enhancedOffer = new RTCSessionDescription({
-        type: offer.type,
-        sdp: enhancedSdp || offer.sdp,
-      });
-
-      await this.pc.setLocalDescription(enhancedOffer);
-      await this.sendSignal({
+      const applied = await this.setLocalDescriptionSafely(offer);
+      this.lastOfferSendSucceeded = false;
+      const sentOk = await this.sendSignal({
         callId: this.callId,
         senderId: this.currentUserId,
         targetId: this.targetUserId,
         type: isIceRestart ? 'ice-restart' : 'offer',
-        sdp: enhancedOffer,
+        sdp: applied,
       });
+      this.lastOfferSendSucceeded = sentOk;
     } catch (err: any) {
       console.warn('Failed to create/send WebRTC offer:', err.message);
       this.callbacks.onError?.(err);
@@ -366,6 +453,26 @@ export class WebRTCP2PSession {
     if (this.statsInterval) {
       clearInterval(this.statsInterval);
     }
+
+    if (this.audioLevelInterval) {
+      clearInterval(this.audioLevelInterval);
+    }
+
+    // Safe WebRTC stats-based voice activity meter (avoids AudioContext hijacking on Android WebView)
+    this.audioLevelInterval = setInterval(async () => {
+      if (!this.pc || this.isClosed || !this.callbacks.onRemoteAudioLevel) return;
+      try {
+        const stats = await this.pc.getStats();
+        let maxLevel = 0;
+        stats.forEach((report) => {
+          if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+            const rawLevel = typeof report.audioLevel === 'number' ? report.audioLevel : 0;
+            if (rawLevel > maxLevel) maxLevel = rawLevel;
+          }
+        });
+        this.callbacks.onRemoteAudioLevel(Math.min(100, Math.round(maxLevel * 140)));
+      } catch {}
+    }, 180);
 
     this.statsInterval = setInterval(async () => {
       if (!this.pc || this.isClosed || this.pc.connectionState !== 'connected') return;
@@ -492,17 +599,17 @@ export class WebRTCP2PSession {
 
   private setupNetworkListeners() {
     if (typeof window !== 'undefined') {
-      const handleOnline = () => {
+      this.onlineHandler = () => {
         if (!this.isClosed && this.pc && this.pc.iceConnectionState !== 'connected') {
           this.handleNetworkDisconnection();
         }
       };
 
-      window.addEventListener('online', handleOnline);
+      window.addEventListener('online', this.onlineHandler);
 
       if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
-        navigator.mediaDevices.addEventListener('devicechange', () => {
-          if (this.localStream) {
+        this.deviceChangeHandler = () => {
+          if (this.localStream && !this.isClosed) {
             const audioTrack = this.localStream.getAudioTracks()[0];
             if (audioTrack && audioTrack.readyState === 'ended') {
               navigator.mediaDevices
@@ -515,7 +622,7 @@ export class WebRTCP2PSession {
                 })
                 .then((newStream) => {
                   const newTrack = newStream.getAudioTracks()[0];
-                  if (newTrack && this.pc) {
+                  if (newTrack && this.pc && !this.isClosed) {
                     const audioSender = this.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
                     if (audioSender) {
                       audioSender.replaceTrack(newTrack).catch(() => {});
@@ -525,12 +632,13 @@ export class WebRTCP2PSession {
                 .catch(() => {});
             }
           }
-        });
+        };
+        navigator.mediaDevices.addEventListener('devicechange', this.deviceChangeHandler);
       }
     }
   }
 
-  private async sendSignal(signal: SignalingPayload) {
+  private async sendSignal(signal: SignalingPayload): Promise<boolean> {
     try {
       const payload: SignalingPayload = {
         ...signal,
@@ -548,53 +656,81 @@ export class WebRTCP2PSession {
 
       if (isFirebaseSessionActive(this.currentUserId)) {
         if ((signal.type === 'offer' || signal.type === 'ice-restart') && signal.sdp && this.isCaller) {
-          const offerStr = JSON.stringify({
-            type: signal.sdp.type,
-            sdp: signal.sdp.sdp,
-          }).slice(0, FIREBASE_CONSTRAINTS.MAX_SDP_LEN);
+          const offerStr = serializeSdpWithinLimit(signal.sdp, FIREBASE_CONSTRAINTS.MAX_SDP_LEN);
+          if (!offerStr) {
+            console.warn('WebRTC offer SDP exceeds Firestore limit');
+            this.callbacks.onError?.(new Error('Could not send call offer (SDP too large).'));
+            return false;
+          }
 
-          await updateDoc(doc(db, 'calls', this.callId), {
-            offerSdp: offerStr,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          try {
+            await updateDoc(doc(db, 'calls', this.callId), {
+              offerSdp: offerStr,
+              updatedAt: serverTimestamp(),
+            });
+            return true;
+          } catch (err: any) {
+            console.warn('Failed to write offerSdp to Firestore:', err?.message || err);
+            return false;
+          }
         } else if (signal.type === 'answer' && signal.sdp && !this.isCaller) {
-          const answerStr = JSON.stringify({
-            type: signal.sdp.type,
-            sdp: signal.sdp.sdp,
-          }).slice(0, FIREBASE_CONSTRAINTS.MAX_SDP_LEN);
+          const answerStr = serializeSdpWithinLimit(signal.sdp, FIREBASE_CONSTRAINTS.MAX_SDP_LEN);
+          if (!answerStr) {
+            console.warn('WebRTC answer SDP exceeds Firestore limit');
+            this.callbacks.onError?.(new Error('Could not send call answer (SDP too large).'));
+            return false;
+          }
 
-          await updateDoc(doc(db, 'calls', this.callId), {
-            status: 'connected',
-            answerSdp: answerStr,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          try {
+            await updateDoc(doc(db, 'calls', this.callId), {
+              status: 'connected',
+              answerSdp: answerStr,
+              updatedAt: serverTimestamp(),
+            });
+            return true;
+          } catch (err: any) {
+            console.warn('Failed to write answerSdp to Firestore:', err?.message || err);
+            return false;
+          }
         } else if (signal.type === 'candidate' && signal.candidate) {
           const candId = `cand_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
-          const candStr = JSON.stringify(signal.candidate).slice(0, FIREBASE_CONSTRAINTS.MAX_CANDIDATE_LEN);
-          await setDoc(doc(db, 'calls', this.callId, 'ice_candidates', candId), {
-            id: candId,
-            callId: this.callId,
-            callerId: this.callerId,
-            calleeId: this.calleeId,
-            senderId: this.currentUserId,
-            sdpMid: sanitizeOptionalStr(signal.candidate.sdpMid, 64),
-            sdpMLineIndex:
-              typeof signal.candidate.sdpMLineIndex === 'number'
-                ? Math.trunc(signal.candidate.sdpMLineIndex)
-                : null,
-            candidate: candStr,
-            createdAt: serverTimestamp(),
-          }).catch(() => {});
+          const candStr = JSON.stringify(signal.candidate);
+          if (candStr.length > FIREBASE_CONSTRAINTS.MAX_CANDIDATE_LEN) {
+            return false;
+          }
+          try {
+            await setDoc(doc(db, 'calls', this.callId, 'ice_candidates', candId), {
+              id: candId,
+              callId: this.callId,
+              callerId: this.callerId,
+              calleeId: this.calleeId,
+              senderId: this.currentUserId,
+              sdpMid: sanitizeOptionalStr(signal.candidate.sdpMid, 64),
+              sdpMLineIndex:
+                typeof signal.candidate.sdpMLineIndex === 'number'
+                  ? Math.trunc(signal.candidate.sdpMLineIndex)
+                  : null,
+              candidate: candStr,
+              createdAt: serverTimestamp(),
+            });
+            return true;
+          } catch (err: any) {
+            console.warn('Failed to write ICE candidate to Firestore:', err?.message || err);
+            return false;
+          }
         }
-        return;
+        return true;
       }
 
-      fetch('/api/calls/signal', {
+      const res = await fetch('/api/calls/signal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-      }).catch(() => {});
-    } catch {}
+      }).catch(() => null);
+      return Boolean(res && res.ok);
+    } catch {
+      return false;
+    }
   }
 
   public async handleIncomingSignal(signal: SignalingPayload) {
@@ -617,25 +753,18 @@ export class WebRTCP2PSession {
     try {
       if ((signal.type === 'offer' || signal.type === 'ice-restart') && signal.sdp) {
         if (this.pc.signalingState !== 'stable') {
-          await Promise.all([
-            this.pc.setLocalDescription({ type: 'rollback' }),
-          ]).catch(() => {});
+          await this.pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
         }
         await this.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
         await this.flushPendingCandidates();
         const answer = await this.pc.createAnswer();
-        const enhancedSdp = enhanceMediaSDP(answer.sdp);
-        const enhancedAnswer = new RTCSessionDescription({
-          type: answer.type,
-          sdp: enhancedSdp || answer.sdp,
-        });
-        await this.pc.setLocalDescription(enhancedAnswer);
+        const appliedAnswer = await this.setLocalDescriptionSafely(answer);
         await this.sendSignal({
           callId: this.callId,
           senderId: this.currentUserId,
           targetId: this.targetUserId,
           type: 'answer',
-          sdp: enhancedAnswer,
+          sdp: appliedAnswer,
         });
       } else if (signal.type === 'answer' && signal.sdp) {
         if (this.pc.signalingState === 'have-local-offer') {
@@ -648,8 +777,7 @@ export class WebRTCP2PSession {
         } else {
           try {
             await this.pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
-          } catch {
-          }
+          } catch {}
         }
       }
     } catch (err: any) {
@@ -698,40 +826,39 @@ export class WebRTCP2PSession {
           if (this.isClosed || !this.pc || !snap.exists()) return;
           const d = snap.data();
 
-          if (!this.isCaller && d.offerSdp) {
-            const sigKey = `fs_offer_${d.offerSdp.length}_${d.offerSdp.slice(0, 64)}`;
-            if (!this.processedSignalIds.has(sigKey)) {
-              this.processedSignalIds.add(sigKey);
-              try {
-                const parsedSdp = JSON.parse(d.offerSdp) as RTCSessionDescriptionInit;
-                await this.handleIncomingSignal({
-                  callId: this.callId,
-                  senderId: this.callerId,
-                  targetId: this.currentUserId,
-                  type: 'offer',
-                  sdp: parsedSdp,
-                });
-              } catch {}
+          if (!this.isCaller && d.offerSdp && d.offerSdp !== this.lastProcessedOfferSdp) {
+            this.lastProcessedOfferSdp = d.offerSdp;
+            try {
+              const parsedSdp = JSON.parse(d.offerSdp) as RTCSessionDescriptionInit;
+              await this.handleIncomingSignal({
+                callId: this.callId,
+                senderId: this.callerId,
+                targetId: this.currentUserId,
+                type: 'offer',
+                sdp: parsedSdp,
+              });
+            } catch (err) {
+              console.warn('Invalid remote offerSdp payload:', err);
             }
-          } else if (this.isCaller && d.answerSdp) {
-            const sigKey = `fs_answer_${d.answerSdp.length}_${d.answerSdp.slice(0, 64)}`;
-            if (!this.processedSignalIds.has(sigKey)) {
-              this.processedSignalIds.add(sigKey);
-              try {
-                const parsedSdp = JSON.parse(d.answerSdp) as RTCSessionDescriptionInit;
-                await this.handleIncomingSignal({
-                  callId: this.callId,
-                  senderId: this.calleeId,
-                  targetId: this.currentUserId,
-                  type: 'answer',
-                  sdp: parsedSdp,
-                });
-              } catch {}
+          } else if (this.isCaller && d.answerSdp && d.answerSdp !== this.lastProcessedAnswerSdp) {
+            this.lastProcessedAnswerSdp = d.answerSdp;
+            try {
+              const parsedSdp = JSON.parse(d.answerSdp) as RTCSessionDescriptionInit;
+              await this.handleIncomingSignal({
+                callId: this.callId,
+                senderId: this.calleeId,
+                targetId: this.currentUserId,
+                type: 'answer',
+                sdp: parsedSdp,
+              });
+            } catch (err) {
+              console.warn('Invalid remote answerSdp payload:', err);
             }
           }
         },
-        () => {
+        (err) => {
           if (!auth.currentUser) return;
+          console.warn('Call signaling listener error:', err?.message || err);
         }
       );
 
@@ -876,9 +1003,26 @@ export class WebRTCP2PSession {
       clearInterval(this.statsInterval);
       this.statsInterval = null;
     }
+    if (this.audioLevelInterval) {
+      clearInterval(this.audioLevelInterval);
+      this.audioLevelInterval = null;
+    }
     if (this.offerRetryInterval) {
       clearInterval(this.offerRetryInterval);
       this.offerRetryInterval = null;
+    }
+    if (typeof window !== 'undefined' && this.onlineHandler) {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.removeEventListener === 'function' &&
+      this.deviceChangeHandler
+    ) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.deviceChangeHandler);
+      this.deviceChangeHandler = null;
     }
     if (this.broadcastChannel) {
       try {

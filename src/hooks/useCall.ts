@@ -13,6 +13,7 @@ import {
 } from 'firebase/firestore';
 import { WebRTCP2PSession } from '@/src/lib/webrtc/p2p-session';
 import { audioTones } from '@/src/lib/audio-tones';
+import { ensureNativeCallPermissions, setNativeSpeakerphone, resetNativeAudioMode } from '@/src/lib/audioRoute';
 import { notificationService } from '@/src/lib/notification-service';
 import { Call, CallType, Profile, ActiveCallState, ConnectionState } from '@/src/types';
 import type { EndedCallSummary } from '@/src/components/calls/CallEndedPanel';
@@ -103,6 +104,10 @@ export function useCall(currentUser?: Profile | null) {
   const [endedCallSummary, setEndedCallSummary] = useState<EndedCallSummary | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>(ConnectionState.Disconnected);
   const [callError, setCallError] = useState<string | null>(null);
+  const [localStreamVersion, setLocalStreamVersion] = useState<number>(0);
+  const [remoteStreamVersion, setRemoteStreamVersion] = useState<number>(0);
+  const [hasRemoteVideo, setHasRemoteVideo] = useState<boolean>(false);
+  const [remoteAudioLevel, setRemoteAudioLevel] = useState<number>(0);
 
   const currentUserRef = useRef<Profile | null | undefined>(currentUser);
   currentUserRef.current = currentUser;
@@ -130,7 +135,9 @@ export function useCall(currentUser?: Profile | null) {
 
   const p2pSessionRef = useRef<WebRTCP2PSession | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const acquireMediaPromiseRef = useRef<Promise<MediaStream | null> | null>(null);
   const durationIntervalRef = useRef<any>(null);
+  const callStartTimeRef = useRef<number | null>(null);
   const callTimeoutRef = useRef<any>(null);
   const callBusRef = useRef<BroadcastChannel | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -142,11 +149,29 @@ export function useCall(currentUser?: Profile | null) {
     admobService.initialize().catch(() => {});
   }, []);
 
+  const startDurationTimer = useCallback(() => {
+    if (durationIntervalRef.current) return;
+    const startTime = callStartTimeRef.current || Date.now();
+    callStartTimeRef.current = startTime;
+    durationIntervalRef.current = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startTime) / 1000);
+      setActiveCallState((prev) => {
+        if (!prev) return null;
+        if (prev.durationSeconds === elapsed) return prev;
+        return {
+          ...prev,
+          durationSeconds: elapsed,
+        };
+      });
+    }, 1000);
+  }, []);
+
   const clearCallTimers = useCallback(() => {
     if (durationIntervalRef.current) {
       clearInterval(durationIntervalRef.current);
       durationIntervalRef.current = null;
     }
+    callStartTimeRef.current = null;
     if (callTimeoutRef.current) {
       clearTimeout(callTimeoutRef.current);
       callTimeoutRef.current = null;
@@ -158,6 +183,7 @@ export function useCall(currentUser?: Profile | null) {
     audioTones.stop();
     isAnsweringRef.current = false;
     connectingCallIdRef.current = null;
+    acquireMediaPromiseRef.current = null;
 
     if (p2pSessionRef.current) {
       try {
@@ -192,188 +218,268 @@ export function useCall(currentUser?: Profile | null) {
       (window as any).__liveconnect_active_remote_stream = null;
     }
     remoteStreamRef.current = null;
+    setHasRemoteVideo(false);
+    setRemoteAudioLevel(0);
+    setLocalStreamVersion((v) => v + 1);
+    setRemoteStreamVersion((v) => v + 1);
 
+    resetNativeAudioMode().catch(() => {});
     setConnectionState(ConnectionState.Disconnected);
   }, [clearCallTimers]);
 
-  const acquireLocalMedia = async (isVideo: boolean) => {
-    try {
-      if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
-        let stream: MediaStream;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: HD_CALL_AUDIO_CONSTRAINTS,
-            video: isVideo ? HD_CALL_VIDEO_CONSTRAINTS : false,
-          });
-        } catch {
+  const attachLocalStreamToVideoEl = useCallback((stream: MediaStream | null) => {
+    const el = localVideoRef.current;
+    if (!el || !stream) return;
+    const videoTracks = stream.getVideoTracks();
+    if (videoTracks.length === 0) return;
+    el.muted = true;
+    el.defaultMuted = true;
+    const currentSrc = el.srcObject as MediaStream | null;
+    if (!currentSrc || currentSrc.getVideoTracks()[0]?.id !== videoTracks[0].id) {
+      el.srcObject = new MediaStream(videoTracks);
+    }
+    el.play().catch(() => {});
+  }, []);
+
+  const attachRemoteStreamToElements = useCallback((stream: MediaStream | null, isVideoCall: boolean) => {
+    if (!stream) return;
+
+    const audioEl = remoteAudioRef.current;
+    const audioTracks = stream.getAudioTracks();
+    if (audioEl && audioTracks.length > 0) {
+      const currentAudioSrc = audioEl.srcObject as MediaStream | null;
+      if (!currentAudioSrc || currentAudioSrc.getAudioTracks()[0]?.id !== audioTracks[0].id) {
+        audioEl.srcObject = new MediaStream(audioTracks);
+      }
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+      audioEl.play().catch(() => {});
+    }
+
+    if (isVideoCall) {
+      const videoEl = remoteVideoRef.current;
+      const videoTracks = stream.getVideoTracks();
+      if (videoTracks.length > 0) {
+        setHasRemoteVideo(true);
+        if (videoEl) {
+          videoEl.muted = true;
+          videoEl.defaultMuted = true;
+          const currentVideoSrc = videoEl.srcObject as MediaStream | null;
+          if (!currentVideoSrc || currentVideoSrc.getVideoTracks()[0]?.id !== videoTracks[0].id) {
+            videoEl.srcObject = new MediaStream(videoTracks);
+          }
+          videoEl.play().catch(() => {});
+        }
+      }
+    }
+  }, []);
+
+  const acquireLocalMedia = useCallback(async (isVideo: boolean): Promise<MediaStream | null> => {
+    if (localStreamRef.current) {
+      const hasAudio = localStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live');
+      const hasVideo = !isVideo || localStreamRef.current.getVideoTracks().some((t) => t.readyState === 'live');
+      if (hasAudio && hasVideo) {
+        if (isVideo) attachLocalStreamToVideoEl(localStreamRef.current);
+        return localStreamRef.current;
+      }
+    }
+
+    if (acquireMediaPromiseRef.current) {
+      return acquireMediaPromiseRef.current;
+    }
+
+    const promise = (async (): Promise<MediaStream | null> => {
+      try {
+        // Explicitly request native Android runtime permissions before calling WebView getUserMedia()
+        const nativePerms = await ensureNativeCallPermissions(isVideo);
+        if (!nativePerms.audioGranted) {
+          setCallError(
+            'Microphone permission denied. Please allow Microphone permission in Android App Settings to hear and send voice.'
+          );
+          if (!isVideo || !nativePerms.cameraGranted) {
+            return null;
+          }
+        }
+        const canRequestVideo = isVideo && nativePerms.cameraGranted;
+        if (isVideo && !nativePerms.cameraGranted) {
+          setCallError(
+            'Camera permission denied. Please allow Camera permission in Android App Settings for video calls.'
+          );
+        }
+
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+          setCallError('Camera/microphone access is not available on this device.');
+          return null;
+        }
+
+        let stream: MediaStream | null = null;
+        const audioTryList: (MediaTrackConstraints | boolean)[] = [
+          HD_CALL_AUDIO_CONSTRAINTS,
+          {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          true,
+        ];
+        const videoTryList: (MediaTrackConstraints | boolean)[] = canRequestVideo
+          ? [
+              HD_CALL_VIDEO_CONSTRAINTS,
+              { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+              { facingMode: 'user' },
+              true,
+            ]
+          : [false];
+
+        let lastErr: any = null;
+        for (const audioConstraint of audioTryList) {
+          for (const videoConstraint of videoTryList) {
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: nativePerms.audioGranted ? audioConstraint : false,
+                video: videoConstraint,
+              });
+              if (stream) break;
+            } catch (err: any) {
+              lastErr = err;
+            }
+          }
+          if (stream) break;
+        }
+
+        // If video+audio failed on a device with a busy camera, fall back to audio-only so voice still works
+        if (!stream && canRequestVideo && nativePerms.audioGranted) {
           try {
             stream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-                googEchoCancellation: true,
-                googAutoGainControl: true,
-                googNoiseSuppression: true,
-                googHighpassFilter: true,
-              } as any,
-              video: isVideo
-                ? { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
-                : false,
+              audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+              video: false,
             });
-          } catch {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-              },
-              video: isVideo,
-            });
+            setCallError('Camera could not be opened. Continuing with audio only.');
+          } catch (err: any) {
+            lastErr = err;
           }
         }
 
         if (!stream) {
-          try {
-            const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-            const osc = ctx.createOscillator();
-            const dst = ctx.createMediaStreamDestination();
-            osc.connect(dst);
-            osc.start();
-            stream = dst.stream;
-          } catch {
-            stream = new MediaStream();
+          if (lastErr?.name === 'NotAllowedError' || lastErr?.name === 'PermissionDeniedError') {
+            setCallError(
+              'Microphone/camera permission is required. Please allow permissions in your app settings.'
+            );
+          } else {
+            setCallError('Could not access microphone or camera. Please check app permissions and try again.');
           }
+          return null;
         }
 
         localStreamRef.current = stream;
-
-        if (isVideo && localVideoRef.current) {
-          localVideoRef.current.srcObject = stream;
-          localVideoRef.current.play().catch(() => {});
+        setLocalStreamVersion((v) => v + 1);
+        if (isVideo) {
+          attachLocalStreamToVideoEl(stream);
         }
         return stream;
+      } catch (err: any) {
+        console.warn('Could not acquire local camera/mic stream:', err);
+        setCallError('Could not access microphone or camera. Please allow permissions and try again.');
+        return null;
+      } finally {
+        acquireMediaPromiseRef.current = null;
       }
-    } catch (err: any) {
-      console.warn('Could not acquire local camera/mic stream:', err);
-      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
-        setCallError(
-          'Microphone permission is required. Please allow microphone access in your browser to make or receive calls.'
-        );
-      }
-      try {
-        const stream = new MediaStream();
-        localStreamRef.current = stream;
-        return stream;
-      } catch {
-        // ignore
-      }
-    }
-    return null;
-  };
+    })();
+
+    acquireMediaPromiseRef.current = promise;
+    return promise;
+  }, [attachLocalStreamToVideoEl]);
 
   // Connect to Direct WebRTC 1-to-1 P2P Media Session
   const connectToCallRoom = useCallback(async (call: Call, isVideo: boolean) => {
     try {
       const user = currentUserRef.current;
       if (!user) return;
-      setCallError(null);
 
-      if (!localStreamRef.current) {
-        await acquireLocalMedia(isVideo);
-      }
-      if (!localStreamRef.current) {
-        localStreamRef.current = new MediaStream();
-      }
+      // Start timer immediately so call duration always counts cleanly once accepted
+      startDurationTimer();
 
-      if (!durationIntervalRef.current) {
-        const startTime = Date.now();
-        durationIntervalRef.current = setInterval(() => {
-          setActiveCallState((prev) => {
-            if (!prev) return null;
-            const newDuration = Math.floor((Date.now() - startTime) / 1000);
-            return {
-              ...prev,
-              durationSeconds: newDuration,
-            };
-          });
-        }, 1000);
+      // Switch Android audio to voice communication mode & loudspeaker before media starts
+      setNativeSpeakerphone(true).catch(() => {});
+
+      const stream = await acquireLocalMedia(isVideo);
+      if (!activeCallStateRef.current || activeCallStateRef.current.call.id !== call.id) {
+        return;
       }
 
-      if (localStreamRef.current) {
-        if (p2pSessionRef.current) {
-          setConnectionState(ConnectionState.Connected);
-          audioTones.playConnectedSound();
-          return;
-        }
-        const peerId = call.caller_id === user.id ? call.callee_id : call.caller_id;
-        const isCaller = call.caller_id === user.id;
-        const targetDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
-        const currentDeviceId = getClientDeviceId();
+      const activeLocalStream = stream || localStreamRef.current || new MediaStream();
 
-        const p2p = new WebRTCP2PSession(
-          call.id,
-          user.id,
-          peerId,
-          isCaller,
-          {
-            onConnected: () => {
-              setConnectionState(ConnectionState.Connected);
-              audioTones.playConnectedSound();
-            },
-            onDisconnected: () => {
-              setConnectionState(ConnectionState.Disconnected);
-            },
-            onRemoteTrack: (track, stream) => {
-              remoteStreamRef.current = stream;
-              if (typeof window !== 'undefined') {
-                (window as any).__liveconnect_active_remote_stream = stream;
-              }
-              if (track.kind === 'video' && remoteVideoRef.current) {
-                const videoTracks = stream.getVideoTracks();
-                if (videoTracks.length > 0) {
-                  const videoStream = new MediaStream(videoTracks);
-                  if (remoteVideoRef.current.srcObject !== videoStream) {
-                    remoteVideoRef.current.srcObject = videoStream;
-                  }
-                }
-                remoteVideoRef.current.muted = true;
-                remoteVideoRef.current.defaultMuted = true;
-                remoteVideoRef.current.play().catch(() => {});
-              }
-              if (track.kind === 'audio' && remoteAudioRef.current) {
-                const audioTracks = stream.getAudioTracks();
-                if (audioTracks.length > 0) {
-                  const audioStream = new MediaStream(audioTracks);
-                  if (remoteAudioRef.current.srcObject !== audioStream) {
-                    remoteAudioRef.current.srcObject = audioStream;
-                  }
-                }
-                remoteAudioRef.current.volume = 1.0;
-                remoteAudioRef.current.play().catch(() => {});
-              }
-            },
-            onError: (err) => {
-              console.warn('WebRTC P2P notice:', err.message);
-            },
-            onNetworkQualityChange: (quality) => {
-              setActiveCallState((prev) => (prev ? { ...prev, networkQuality: quality } : null));
-            },
+      if (p2pSessionRef.current) {
+        return;
+      }
+
+      setConnectionState(ConnectionState.Connecting);
+      audioTones.releaseForCall();
+
+      const peerId = call.caller_id === user.id ? call.callee_id : call.caller_id;
+      const isCaller = call.caller_id === user.id;
+      const targetDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
+      const currentDeviceId = getClientDeviceId();
+
+      const p2p = new WebRTCP2PSession(
+        call.id,
+        user.id,
+        peerId,
+        isCaller,
+        {
+          onConnected: () => {
+            setConnectionState(ConnectionState.Connected);
+            audioTones.releaseForCall();
+            setNativeSpeakerphone(true).catch(() => {});
           },
-          currentDeviceId,
-          targetDeviceId
-        );
+          onReconnecting: () => {
+            setConnectionState(ConnectionState.Reconnecting);
+          },
+          onDisconnected: () => {
+            setConnectionState(ConnectionState.Disconnected);
+          },
+          onRemoteTrack: (track, remoteStream) => {
+            remoteStreamRef.current = remoteStream;
+            if (typeof window !== 'undefined') {
+              (window as any).__liveconnect_active_remote_stream = remoteStream;
+            }
+            if (track.kind === 'video') {
+              setHasRemoteVideo(true);
+            }
+            track.onunmute = () => {
+              setRemoteStreamVersion((v) => v + 1);
+              attachRemoteStreamToElements(remoteStream, isVideo);
+            };
+            track.onended = () => {
+              if (track.kind === 'video') {
+                setHasRemoteVideo(remoteStream.getVideoTracks().some((t) => t.readyState === 'live'));
+              }
+            };
+            setRemoteStreamVersion((v) => v + 1);
+            attachRemoteStreamToElements(remoteStream, isVideo);
+          },
+          onRemoteAudioLevel: (level) => {
+            setRemoteAudioLevel(level);
+          },
+          onError: (err) => {
+            console.warn('WebRTC P2P notice:', err.message);
+            setCallError(err.message || 'Connection issue during call');
+          },
+          onNetworkQualityChange: (quality) => {
+            setActiveCallState((prev) => (prev ? { ...prev, networkQuality: quality } : null));
+          },
+        },
+        currentDeviceId,
+        targetDeviceId
+      );
 
-        p2pSessionRef.current = p2p;
-        await p2p.start(localStreamRef.current, isVideo);
-        setConnectionState(ConnectionState.Connected);
-        audioTones.playConnectedSound();
-      }
+      p2pSessionRef.current = p2p;
+      await p2p.start(activeLocalStream, isVideo);
     } catch (err: any) {
       console.error('Call connection setup error:', err);
       setCallError(err.message || 'Could not connect to call');
     }
-  }, []);
+  }, [acquireLocalMedia, attachRemoteStreamToElements, startDurationTimer]);
 
   // Subscribe to incoming calls (Firestore real-time when signed in with Firebase; BroadcastChannel + polling otherwise)
   useEffect(() => {
@@ -1024,8 +1130,8 @@ export function useCall(currentUser?: Profile | null) {
           setCallError('Calling is unavailable because one of you has blocked the other.');
           return;
         }
-        if (!rel.isMutual) {
-          setCallError('Follow each other to start calling.');
+        if (!rel.isFriend) {
+          setCallError('Add each other as friends to start calling.');
           return;
         }
       }
@@ -1146,7 +1252,7 @@ export function useCall(currentUser?: Profile | null) {
               }
               cleanupMediaSession().catch(() => {});
               setActiveCallState(null);
-              setCallError(errData.error || 'Follow each other to start calling.');
+              setCallError(errData.error || 'Calling is unavailable for this user.');
             }
           })
           .catch(() => {});
@@ -1256,6 +1362,9 @@ export function useCall(currentUser?: Profile | null) {
     setEndedCallSummary(null);
     setActiveCallState(initialActiveState);
     activeCallStateRef.current = initialActiveState;
+    setConnectionState(ConnectionState.Connecting);
+    startDurationTimer();
+    setNativeSpeakerphone(true).catch(() => {});
 
     const calleeDeviceId = getClientDeviceId();
     callToAnswer.calleeDeviceId = calleeDeviceId;
@@ -1301,7 +1410,6 @@ export function useCall(currentUser?: Profile | null) {
     }
 
     try {
-      await acquireLocalMedia(callToAnswer.call_type === 'video');
       await connectToCallRoom(callToAnswer, callToAnswer.call_type === 'video');
     } catch (err: any) {
       console.error('Failed to answer call:', err);
@@ -1606,13 +1714,18 @@ export function useCall(currentUser?: Profile | null) {
 
       const newVideoTrack = newStream.getVideoTracks()[0];
       if (newVideoTrack) {
-        localStreamRef.current.removeTrack(localStreamRef.current.getVideoTracks()[0]);
+        const oldTrack = localStreamRef.current.getVideoTracks()[0];
+        if (oldTrack) {
+          localStreamRef.current.removeTrack(oldTrack);
+        }
         localStreamRef.current.addTrack(newVideoTrack);
+        setLocalStreamVersion((v) => v + 1);
 
         if (localVideoRef.current) {
           localVideoRef.current.muted = true;
           localVideoRef.current.defaultMuted = true;
           localVideoRef.current.srcObject = new MediaStream([newVideoTrack]);
+          localVideoRef.current.play().catch(() => {});
         }
 
         if (p2pSessionRef.current) {
@@ -1630,53 +1743,30 @@ export function useCall(currentUser?: Profile | null) {
     if (
       activeCallState &&
       activeCallState.call.call_type === 'video' &&
-      localStreamRef.current &&
-      localVideoRef.current
+      localStreamRef.current
     ) {
-      const videoTracks = localStreamRef.current.getVideoTracks();
-      if (videoTracks.length > 0) {
-        localVideoRef.current.muted = true;
-        localVideoRef.current.defaultMuted = true;
-        const currentSrc = localVideoRef.current.srcObject as MediaStream | null;
-        if (!currentSrc || currentSrc.getVideoTracks()[0]?.id !== videoTracks[0].id) {
-          localVideoRef.current.srcObject = new MediaStream(videoTracks);
-        }
-        localVideoRef.current.play().catch(() => {});
-      }
+      attachLocalStreamToVideoEl(localStreamRef.current);
     }
-  }, [activeCallState?.call.id, activeCallState?.call.call_type, activeCallState?.localVideoEnabled]);
+  }, [
+    activeCallState?.call.id,
+    activeCallState?.call.call_type,
+    activeCallState?.localVideoEnabled,
+    localStreamVersion,
+    attachLocalStreamToVideoEl,
+  ]);
 
   useEffect(() => {
     if (!activeCallState) return;
-
     const stream = remoteStreamRef.current || p2pSessionRef.current?.remoteStream;
     if (!stream) return;
-
-    if (remoteAudioRef.current) {
-      const audioTracks = stream.getAudioTracks();
-      if (audioTracks.length > 0) {
-        const currentSrc = remoteAudioRef.current.srcObject as MediaStream | null;
-        if (!currentSrc || currentSrc.getAudioTracks()[0]?.id !== audioTracks[0].id) {
-          remoteAudioRef.current.srcObject = new MediaStream(audioTracks);
-        }
-        remoteAudioRef.current.volume = 1.0;
-        remoteAudioRef.current.play().catch(() => {});
-      }
-    }
-
-    if (activeCallState.call.call_type === 'video' && remoteVideoRef.current) {
-      const videoTracks = stream.getVideoTracks();
-      if (videoTracks.length > 0) {
-        remoteVideoRef.current.muted = true;
-        remoteVideoRef.current.defaultMuted = true;
-        const currentSrc = remoteVideoRef.current.srcObject as MediaStream | null;
-        if (!currentSrc || currentSrc.getVideoTracks()[0]?.id !== videoTracks[0].id) {
-          remoteVideoRef.current.srcObject = new MediaStream(videoTracks);
-        }
-        remoteVideoRef.current.play().catch(() => {});
-      }
-    }
-  }, [activeCallState?.call.id, activeCallState?.status, connectionState]);
+    attachRemoteStreamToElements(stream, activeCallState.call.call_type === 'video');
+  }, [
+    activeCallState?.call.id,
+    activeCallState?.status,
+    connectionState,
+    remoteStreamVersion,
+    attachRemoteStreamToElements,
+  ]);
 
   return {
     incomingCall,
@@ -1684,6 +1774,10 @@ export function useCall(currentUser?: Profile | null) {
     endedCallSummary,
     connectionState,
     callError,
+    localStreamVersion,
+    remoteStreamVersion,
+    hasRemoteVideo,
+    remoteAudioLevel,
     localVideoRef,
     remoteVideoRef,
     remoteAudioRef,

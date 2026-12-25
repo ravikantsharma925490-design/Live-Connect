@@ -102,6 +102,14 @@ service cloud.firestore {
              exists(/databases/$(database)/documents/blocks/$(u2 + '_' + u1));
     }
 
+    function friendDocId(u1, u2) {
+      return u1 < u2 ? (u1 + '_' + u2) : (u2 + '_' + u1);
+    }
+
+    function isFriendPair(u1, u2) {
+      return u1 != u2 && exists(/databases/$(database)/documents/friends/$(friendDocId(u1, u2)));
+    }
+
     function isConversationMember(convId) {
       return isSignedIn() &&
              exists(/databases/$(database)/documents/conversations/$(convId)/members/$(request.auth.uid));
@@ -249,6 +257,40 @@ service cloud.firestore {
              data.blockerId != data.blockedId &&
              isOptionalString(data, 'reason', 300) &&
              data.createdAt is timestamp;
+    }
+
+    function isValidFriendRelation(data, friendId) {
+      return data.keys().hasAll(['id', 'userA', 'userB', 'userIds', 'createdBy', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'userA', 'userB', 'userIds', 'createdBy', 'createdAt']) &&
+             data.id == friendId && isValidCompositeId(data.id) &&
+             isValidId(data.userA) && isValidId(data.userB) &&
+             isValidId(data.createdBy) &&
+             data.userA < data.userB &&
+             data.id == (data.userA + '_' + data.userB) &&
+             data.userIds is list && data.userIds.size() == 2 &&
+             data.userIds[0] is string && data.userIds[1] is string &&
+             data.userIds.hasAll([data.userA, data.userB]) &&
+             (data.createdBy == data.userA || data.createdBy == data.userB) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidFriendRequest(data, requestId) {
+      return data.keys().hasAll(['id', 'requesterId', 'targetId', 'status', 'createdAt']) &&
+             data.keys().hasOnly([
+               'id', 'requesterId', 'targetId', 'status',
+               'requesterDisplayName', 'requesterUsername', 'requesterAvatarUrl',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.id == requestId && isValidCompositeId(data.id) &&
+             isValidId(data.requesterId) && isValidId(data.targetId) &&
+             data.id == (data.requesterId + '_' + data.targetId) &&
+             data.requesterId != data.targetId &&
+             data.status == 'pending' &&
+             isOptionalString(data, 'requesterDisplayName', 80) &&
+             isOptionalString(data, 'requesterUsername', 32) &&
+             isOptionalString(data, 'requesterAvatarUrl', 1024) &&
+             data.createdAt is timestamp &&
+             (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidConversation(data, convId) {
@@ -419,6 +461,7 @@ service cloud.firestore {
              isOptionalString(data, 'actorAvatarUrl', 1024) &&
              data.type in [
                'follow', 'follow_back', 'follow_request', 'follow_request_accepted',
+               'friend_request', 'friend_accepted',
                'message', 'call_audio', 'call_video',
                'account_warning', 'account_restricted', 'account_suspended',
                'account_disabled', 'account_restored', 'appeal_update',
@@ -646,6 +689,7 @@ service cloud.firestore {
       allow create: if isEmailVerified() && isOwner(userId) && isValidId(userId) &&
                        isValidPublicProfile(incoming(), userId) &&
                        (!('isVerified' in incoming()) || incoming().isVerified == false) &&
+                       incoming().isPrivate == true &&
                        incoming().createdAt == request.time &&
                        incoming().updatedAt == request.time;
       allow update: if isEmailVerified() && isValidId(userId) && (
@@ -658,7 +702,9 @@ service cloud.firestore {
                         incoming().diff(existing()).affectedKeys().hasOnly([
                           'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country',
                           'isOnline', 'isPrivate', 'bubbleStyle', 'lastSeen', 'updatedAt'
-                        ])) ||
+                        ]) &&
+                        (!incoming().diff(existing()).affectedKeys().hasAny(['isPrivate']) ||
+                         incoming().isPrivate == true)) ||
                        (isAdmin() &&
                         incoming().id == existing().id &&
                         incoming().createdAt == existing().createdAt &&
@@ -827,6 +873,55 @@ service cloud.firestore {
                      );
     }
 
+    // Mutual friendships (strictly private to the two friends — no public reads/counts)
+    match /friends/{friendId} {
+      allow get: if isSignedIn() && isValidCompositeId(friendId) && (
+                    (resource == null && isCompositeIdParticipant(friendId, request.auth.uid)) ||
+                    (resource != null && (existing().userA == request.auth.uid || existing().userB == request.auth.uid))
+                  );
+      allow list: if isSignedIn() &&
+                     (request.auth.uid in resource.data.userIds);
+      allow create: if isEmailVerified() && isValidCompositeId(friendId) &&
+                       isValidFriendRelation(incoming(), friendId) &&
+                       incoming().createdBy == request.auth.uid &&
+                       incoming().createdAt == request.time &&
+                       !isBlockedPair(incoming().userA, incoming().userB) &&
+                       (
+                         (incoming().userA == request.auth.uid &&
+                          exists(/databases/$(database)/documents/friend_requests/$(incoming().userB + '_' + request.auth.uid))) ||
+                         (incoming().userB == request.auth.uid &&
+                          exists(/databases/$(database)/documents/friend_requests/$(incoming().userA + '_' + request.auth.uid)))
+                       );
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidCompositeId(friendId) && (
+                       (resource == null && isCompositeIdParticipant(friendId, request.auth.uid)) ||
+                       (resource != null && (existing().userA == request.auth.uid || existing().userB == request.auth.uid))
+                     );
+    }
+
+    // Pending friend requests
+    match /friend_requests/{requestId} {
+      allow get: if isSignedIn() && isValidCompositeId(requestId) && (
+                    (resource == null && isCompositeIdParticipant(requestId, request.auth.uid)) ||
+                    (resource != null && (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid))
+                  );
+      allow list: if isSignedIn() &&
+                     (resource.data.requesterId == request.auth.uid || resource.data.targetId == request.auth.uid);
+      allow create: if isEmailVerified() && isValidCompositeId(requestId) &&
+                       isValidFriendRequest(incoming(), requestId) &&
+                       incoming().requesterId == request.auth.uid &&
+                       incoming().createdAt == request.time &&
+                       (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+                       exists(/databases/$(database)/documents/public_profiles/$(incoming().targetId)) &&
+                       !isBlockedPair(incoming().requesterId, incoming().targetId) &&
+                       !isFriendPair(incoming().requesterId, incoming().targetId);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidCompositeId(requestId) && (
+                       (resource == null && isCompositeIdParticipant(requestId, request.auth.uid)) ||
+                       (resource != null && (existing().requesterId == request.auth.uid || existing().targetId == request.auth.uid))
+                     );
+    }
+
     // Conversations (Authoritative metadata + Master Gate membership subcollection)
     match /conversations/{conversationId} {
       allow get: if isSignedIn() && isValidId(conversationId) &&
@@ -872,7 +967,11 @@ service cloud.firestore {
                          exists(/databases/$(database)/documents/public_profiles/$(memberId)) && (
                            // Creator adding initial members during conversation creation batch
                            (getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid &&
-                            !isBlockedPair(request.auth.uid, memberId)) ||
+                            !isBlockedPair(request.auth.uid, memberId) &&
+                            (memberId == request.auth.uid ||
+                             getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' ||
+                             isFriendPair(request.auth.uid, memberId) ||
+                             existsAfter(/databases/$(database)/documents/friends/$(friendDocId(request.auth.uid, memberId))))) ||
                            // Group admin adding a new member
                            (isConversationAdmin(conversationId) &&
                             !isBlockedPair(request.auth.uid, memberId))
@@ -955,7 +1054,10 @@ service cloud.firestore {
                          incoming().updatedAt == request.time &&
                          !isBlockedPair(request.auth.uid, userId) &&
                          isConversationMember(conversationId) &&
-                         exists(/databases/$(database)/documents/conversations/$(conversationId)/members/$(userId));
+                         exists(/databases/$(database)/documents/conversations/$(conversationId)/members/$(userId)) &&
+                         (userId == request.auth.uid ||
+                          get(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' ||
+                          isFriendPair(request.auth.uid, userId));
         allow update: if isEmailVerified() && isValidId(userId) && isValidId(conversationId) && isValidId(messageId) &&
                          isValidMessage(incoming(), conversationId, messageId) &&
                          incoming().id == existing().id &&
@@ -989,6 +1091,7 @@ service cloud.firestore {
                        incoming().createdAt == request.time &&
                        incoming().updatedAt == request.time &&
                        !isBlockedPair(incoming().callerId, incoming().calleeId) &&
+                       isFriendPair(incoming().callerId, incoming().calleeId) &&
                        exists(/databases/$(database)/documents/public_profiles/$(incoming().calleeId));
       allow update: if isEmailVerified() && isValidId(callId) &&
                        isValidCall(incoming(), callId) &&

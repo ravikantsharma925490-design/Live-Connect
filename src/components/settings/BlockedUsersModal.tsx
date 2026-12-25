@@ -16,6 +16,7 @@ import { fetchMultiplePublicProfilesFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface BlockedUsersModalProps {
   isOpen: boolean;
@@ -39,6 +40,17 @@ export const BlockedUsersModal: React.FC<BlockedUsersModalProps> = ({
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
   const [userToUnblock, setUserToUnblock] = useState<Profile | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  useBackHandler(
+    isOpen && Boolean(userToUnblock),
+    () => setUserToUnblock(null),
+    BACK_PRIORITY.TOP_OVERLAY
+  );
+  useBackHandler(
+    isOpen && !userToUnblock,
+    onClose,
+    BACK_PRIORITY.NESTED_MODAL
+  );
 
   const blockedIdsArray: string[] = Array.from(blockedUserIds || []).map((id) => String(id));
 
@@ -140,7 +152,7 @@ export const BlockedUsersModal: React.FC<BlockedUsersModalProps> = ({
                   {t('action.unblock')} {userToUnblock.display_name || `@${userToUnblock.username}`}?
                 </h4>
                 <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                  They will be able to find your profile and follow you again. Previous follow connections are not restored.
+                  They will be able to find your profile and contact you again.
                 </p>
               </div>
 
@@ -332,7 +344,7 @@ export const BlockedUsersModal: React.FC<BlockedUsersModalProps> = ({
         <div className="p-3.5 px-5 bg-neutral-50 dark:bg-neutral-800/40 border-t border-neutral-200/80 dark:border-neutral-800 text-[11px] text-neutral-500 flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 text-neutral-400 shrink-0" />
           <span>
-            Unblocking removes the block entry only. Previous follow connections are not restored automatically.
+            Unblocking removes the block entry and allows normal messaging and calling again.
           </span>
         </div>
       </div>

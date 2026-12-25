@@ -1,17 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Mic, MicOff, PhoneOff, ShieldCheck, Volume2, Volume1, Sparkles, VolumeX } from 'lucide-react';
 import { ActiveCallState, ConnectionState } from '@/src/types';
 import { cn, formatDuration, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
-
-interface AudioRoutePlugin {
-  setSpeakerphoneOn(options: { on: boolean }): Promise<{ success: boolean }>;
-  resetAudioMode(): Promise<{ success: boolean }>;
-}
-const AudioRoute = registerPlugin<AudioRoutePlugin>('AudioRoute');
-
+import { setNativeSpeakerphone, resetNativeAudioMode } from '@/src/lib/audioRoute';
 import { NetworkQualityIndicator } from './NetworkQualityIndicator';
 
 interface AudioCallScreenProps {
@@ -19,6 +12,8 @@ interface AudioCallScreenProps {
   callState?: ActiveCallState;
   connectionState: ConnectionState;
   remoteAudioRef: React.RefObject<HTMLAudioElement | null>;
+  remoteStreamVersion?: number;
+  remoteAudioLevel?: number;
   onToggleMicrophone?: () => void;
   onToggleMic?: () => void;
   onEndCall: () => void;
@@ -29,6 +24,8 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
   callState,
   connectionState,
   remoteAudioRef,
+  remoteStreamVersion = 0,
+  remoteAudioLevel = 0,
   onToggleMicrophone,
   onToggleMic,
   onEndCall,
@@ -39,25 +36,30 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
 
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [isSpeakerOn, setIsSpeakerOn] = useState<boolean>(true);
-  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [isAudioBlocked, setIsAudioBlocked] = useState<boolean>(false);
 
-  const isConnected = currentCallState?.status === 'connected' || connectionState === ConnectionState.Connected;
+  const isCallAccepted = currentCallState?.status === 'connected';
+  const isIceConnected = connectionState === ConnectionState.Connected;
+  const isConnected = isCallAccepted || isIceConnected;
 
-  // Auto-attach remote stream and resume audio playback resilience
+  // Attach remote audio stream and ensure reliable playback whenever track updates
   useEffect(() => {
     const audioEl = remoteAudioRef?.current;
     if (!audioEl) return;
 
-    if (!audioEl.srcObject && (window as any).__liveconnect_active_remote_stream) {
-      const rawStream = (window as any).__liveconnect_active_remote_stream as MediaStream;
+    const rawStream = (window as any).__liveconnect_active_remote_stream as MediaStream | undefined;
+    if (rawStream) {
       const audioTracks = rawStream.getAudioTracks();
       if (audioTracks.length > 0) {
-        audioEl.srcObject = new MediaStream(audioTracks);
+        const currSrc = audioEl.srcObject as MediaStream | null;
+        if (!currSrc || currSrc.getAudioTracks()[0]?.id !== audioTracks[0].id) {
+          audioEl.srcObject = new MediaStream(audioTracks);
+        }
       }
     }
 
     if (audioEl.srcObject) {
+      audioEl.muted = false;
       audioEl.volume = 1.0;
       audioEl
         .play()
@@ -71,80 +73,24 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
           }
         });
     }
-  }, [remoteAudioRef, currentCallState?.status, connectionState, isConnected, isSpeakerOn]);
+  }, [remoteAudioRef, remoteStreamVersion, currentCallState?.status, connectionState, isConnected, isSpeakerOn]);
 
-  // Real-time voice activity and sound level visualizer from remote stream
+  // Configure native Android audio routing immediately when call screen opens
   useEffect(() => {
-    if (!isConnected) {
-      setAudioLevel(0);
-      return;
-    }
+    setNativeSpeakerphone(isSpeakerOn).catch(() => {});
+  }, [isConnected, isSpeakerOn]);
 
-    const audioEl = remoteAudioRef?.current;
-    const stream = (audioEl?.srcObject as MediaStream) || (window as any).__liveconnect_active_remote_stream;
-    if (!stream || stream.getAudioTracks().length === 0) return;
-
-    let audioCtx: AudioContext | null = null;
-    let animId: number | null = null;
-
-    try {
-      const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
-      if (AudioCtxClass) {
-        audioCtx = new AudioCtxClass();
-        if (audioCtx.state === 'suspended') {
-          audioCtx.resume().catch(() => {});
-        }
-        const source = audioCtx.createMediaStreamSource(stream);
-        const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 64;
-        analyser.smoothingTimeConstant = 0.3;
-        source.connect(analyser);
-
-        const dataArray = new Uint8Array(analyser.frequencyBinCount);
-        const updateLevel = () => {
-          analyser.getByteFrequencyData(dataArray);
-          let sum = 0;
-          for (let i = 0; i < dataArray.length; i++) {
-            sum += dataArray[i];
-          }
-          const avg = sum / dataArray.length;
-          // Normal human speaking level maps to 0 - 100
-          setAudioLevel(Math.min(100, Math.round((avg / 100) * 100)));
-          animId = requestAnimationFrame(updateLevel);
-        };
-        animId = requestAnimationFrame(updateLevel);
-      }
-    } catch {
-      // AudioContext fallback
-    }
-
-    return () => {
-      if (animId) cancelAnimationFrame(animId);
-      if (audioCtx && audioCtx.state !== 'closed') {
-        audioCtx.close().catch(() => {});
-      }
-    };
-  }, [isConnected, remoteAudioRef]);
-
-  // Set initial native audio route when call connects
-  useEffect(() => {
-    if (isConnected && Capacitor.isNativePlatform()) {
-      AudioRoute.setSpeakerphoneOn({ on: isSpeakerOn }).catch(() => {});
-    }
-  }, [isConnected]);
-
-  // Reset audio mode on unmount/end call
+  // Reset native audio mode on unmount
   useEffect(() => {
     return () => {
-      if (Capacitor.isNativePlatform()) {
-        AudioRoute.resetAudioMode().catch(() => {});
-      }
+      resetNativeAudioMode().catch(() => {});
     };
   }, []);
 
   if (!currentCallState) return null;
 
   const { peer, localAudioEnabled, durationSeconds, isCaller } = currentCallState;
+  const audioLevel = isIceConnected ? remoteAudioLevel : 0;
 
   const showFeedback = (text: string) => {
     setActionFeedback(text);
@@ -156,11 +102,10 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
   const toggleSpeaker = () => {
     const nextSpeakerState = !isSpeakerOn;
     setIsSpeakerOn(nextSpeakerState);
-    if (Capacitor.isNativePlatform()) {
-      AudioRoute.setSpeakerphoneOn({ on: nextSpeakerState }).catch(() => {});
-    }
+    setNativeSpeakerphone(nextSpeakerState).catch(() => {});
     const audioEl = remoteAudioRef?.current;
-    if (audioEl) {
+    if (audioEl && audioEl.srcObject) {
+      audioEl.muted = false;
       audioEl.volume = 1.0;
       audioEl.play().catch(() => {});
     }
@@ -171,9 +116,14 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
     e?.stopPropagation();
     const audioEl = remoteAudioRef?.current;
     if (audioEl) {
-      if (!audioEl.srcObject && (window as any).__liveconnect_active_remote_stream) {
-        audioEl.srcObject = (window as any).__liveconnect_active_remote_stream;
+      const rawStream = (window as any).__liveconnect_active_remote_stream as MediaStream | undefined;
+      if (!audioEl.srcObject && rawStream) {
+        const audioTracks = rawStream.getAudioTracks();
+        if (audioTracks.length > 0) {
+          audioEl.srcObject = new MediaStream(audioTracks);
+        }
       }
+      audioEl.muted = false;
       audioEl.volume = 1.0;
       audioEl
         .play()
@@ -189,15 +139,43 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
   const username = peer?.username || '';
   const avatarUrl = peer?.avatar_url;
 
+  const statusText = isIceConnected
+    ? `${t('status.connected')} • ${formatDuration(durationSeconds)}`
+    : isCallAccepted
+    ? `Connecting... • ${formatDuration(durationSeconds)}`
+    : isCaller
+    ? 'Ringing...'
+    : 'Connecting...';
+
   return (
     <div
       onClick={handleManualAudioResume}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-neutral-950/95 backdrop-blur-xl animate-in fade-in select-none"
     >
       <NetworkQualityIndicator quality={currentCallState.networkQuality} />
-      
-      {/* Dedicated audio element to playback peer audio with crystal clarity */}
-      <audio ref={remoteAudioRef} autoPlay playsInline />
+
+      {/* Dedicated audio element to playback peer audio cleanly */}
+      <audio
+        ref={remoteAudioRef}
+        autoPlay
+        playsInline
+        onLoadedMetadata={() => {
+          const el = remoteAudioRef?.current;
+          if (el) {
+            el.muted = false;
+            el.volume = 1.0;
+            el.play().then(() => setIsAudioBlocked(false)).catch(() => {});
+          }
+        }}
+        onCanPlay={() => {
+          const el = remoteAudioRef?.current;
+          if (el && el.paused) {
+            el.muted = false;
+            el.volume = 1.0;
+            el.play().then(() => setIsAudioBlocked(false)).catch(() => {});
+          }
+        }}
+      />
 
       <div className="w-full max-w-md bg-neutral-900/95 border border-neutral-800 rounded-3xl p-8 flex flex-col items-center text-center shadow-2xl relative overflow-hidden">
         {/* Glow ambient background */}
@@ -216,33 +194,27 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
             <span
               className={cn(
                 'w-2 h-2 rounded-full',
-                isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-ping'
+                isIceConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-ping'
               )}
             />
-            <span className="text-neutral-200">
-              {isConnected
-                ? `${t('status.connected')} • ${formatDuration(durationSeconds)}`
-                : isCaller
-                ? 'Ringing...'
-                : 'Connecting...'}
-            </span>
+            <span className="text-neutral-200 font-mono">{statusText}</span>
           </div>
         </div>
 
-        {/* Browser Autoplay Prompt if blocked */}
+        {/* Autoplay Prompt if blocked */}
         {isAudioBlocked && isConnected && (
           <button
             onClick={handleManualAudioResume}
             className="mb-4 px-4 py-2 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-medium flex items-center gap-2 animate-bounce shadow-lg cursor-pointer"
           >
             <VolumeX className="w-4 h-4 text-amber-400" />
-            <span>Sound paused by browser — Tap to Listen</span>
+            <span>Sound paused — Tap to Listen</span>
           </button>
         )}
 
         {/* Peer Avatar with real-time soundwave halo */}
         <div className="relative mb-6">
-          {isConnected && (
+          {isIceConnected && (
             <div
               className="absolute -inset-4 rounded-full border-2 border-emerald-500/40 transition-transform duration-100 ease-out"
               style={{
@@ -271,8 +243,8 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
           </div>
         </div>
 
-        {/* Real-time Voice Waveform Visualizer */}
-        {isConnected && (
+        {/* Real-time Voice Waveform Visualizer driven by WebRTC inbound audio stats */}
+        {isIceConnected && (
           <div className="flex items-center justify-center gap-1.5 h-6 mb-4 px-4">
             {[0.4, 0.8, 1.0, 0.8, 0.4].map((multiplier, idx) => {
               const barHeight = Math.max(4, Math.round((audioLevel * multiplier * 24) / 100));
@@ -297,7 +269,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
         {/* Real-time WebRTC Audio info */}
         <div className="flex items-center gap-2 text-xs text-neutral-400 mb-8 bg-neutral-800/70 px-3.5 py-1.5 rounded-full border border-neutral-700/50">
           <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="font-medium text-neutral-300">HD Voice 96kbps Opus</span>
+          <span className="font-medium text-neutral-300">HD Voice Opus</span>
           <span className="text-neutral-500">•</span>
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
           <span>Echo Cancelled</span>
@@ -355,9 +327,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                if (Capacitor.isNativePlatform()) {
-                  AudioRoute.resetAudioMode().catch(() => {});
-                }
+                resetNativeAudioMode().catch(() => {});
                 onEndCall();
               }}
               title={t('action.endCall')}
@@ -374,5 +344,3 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
     </div>
   );
 };
-
-

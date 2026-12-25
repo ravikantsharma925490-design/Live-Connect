@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { X, Search, Globe, Check, Sparkles, Languages } from 'lucide-react';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { WorldLanguage } from '@/src/lib/worldData';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { cn } from '@/src/lib/utils';
 
 const REGION_OPTIONS = [
@@ -26,6 +27,8 @@ export const LanguageSelectorModal: React.FC = () => {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRegion, setSelectedRegion] = useState<string>('All');
+
+  useBackHandler(isLanguageModalOpen, closeLanguageModal, BACK_PRIORITY.TOP_OVERLAY);
 
   const filteredLanguages = useMemo(() => {
     return allLanguages.filter((lang) => {

@@ -354,7 +354,7 @@ export const ReportUserModal: React.FC<ReportUserModalProps> = ({
                       <span>Also block @{targetUser.username}</span>
                     </span>
                     <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
-                      They won&apos;t be able to message, call, follow, or find your profile.
+                      They won&apos;t be able to message, call, or find your profile.
                     </p>
                   </div>
                 </label>

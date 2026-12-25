@@ -5,6 +5,7 @@ import { extractFamilyInviteCode, getFriendlyFamilyError } from '@/src/lib/famil
 import { lookupFamilyByInviteCode } from '@/src/lib/family/familyService';
 import { UserAvatar } from '../ui/UserAvatar';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface JoinFamilyModalProps {
   isOpen: boolean;
@@ -38,6 +39,8 @@ export const JoinFamilyModal: React.FC<JoinFamilyModalProps> = ({
     familyId: string;
     familyName?: string;
   } | null>(null);
+
+  useBackHandler(isOpen, onClose, BACK_PRIORITY.MODAL);
 
   const runLookup = async (inputStr: string) => {
     const code = extractFamilyInviteCode(inputStr);

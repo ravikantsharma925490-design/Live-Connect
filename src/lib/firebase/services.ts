@@ -83,7 +83,7 @@ export function publicProfileDocToProfile(data: Record<string, any>, fallbackId?
     gender: data.gender ?? null,
     country: data.country ?? null,
     is_verified: parseBooleanFlag(data.isVerified ?? data.is_verified),
-    is_private: parseBooleanFlag(data.isPrivate ?? data.is_private),
+    is_private: true,
     bubble_style: isValidBubbleId(data.bubbleStyle ?? data.bubble_style) ? (data.bubbleStyle ?? data.bubble_style) : 'default',
     is_online: parseBooleanFlag(data.isOnline),
     last_seen: tsToIso(data.lastSeen),
@@ -322,7 +322,7 @@ async function ensureSelfPublicProfileDocFs(userId: string, userMeta?: Profile |
       bio: sanitizeOptionalStr(userMeta?.bio, FIREBASE_CONSTRAINTS.MAX_BIO),
       gender: sanitizeOptionalStr(userMeta?.gender, FIREBASE_CONSTRAINTS.MAX_GENDER),
       country: sanitizeOptionalStr(userMeta?.country, FIREBASE_CONSTRAINTS.MAX_COUNTRY),
-      isPrivate: Boolean(userMeta?.is_private),
+      isPrivate: true,
       isOnline: true,
       isPublic: true,
       lastSeen: serverTimestamp(),
@@ -627,7 +627,7 @@ export async function createOnboardingUserDocsFs(
       bio: cleanBio,
       gender: cleanGender,
       country: cleanCountry,
-      ...(details.isPrivate !== undefined ? { isPrivate: Boolean(details.isPrivate) } : {}),
+      isPrivate: true,
       isOnline: true,
       lastSeen: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -642,7 +642,7 @@ export async function createOnboardingUserDocsFs(
         bio: cleanBio,
         gender: cleanGender,
         country: cleanCountry,
-        ...(details.isPrivate !== undefined ? { isPrivate: Boolean(details.isPrivate) } : {}),
+        isPrivate: true,
         isOnline: true,
       },
       serverTimestampFields: ['lastSeen', 'updatedAt'],
@@ -656,7 +656,7 @@ export async function createOnboardingUserDocsFs(
       bio: cleanBio,
       gender: cleanGender,
       country: cleanCountry,
-      isPrivate: Boolean(details.isPrivate ?? false),
+      isPrivate: true,
       isOnline: true,
       isPublic: true,
       lastSeen: serverTimestamp(),
@@ -674,7 +674,7 @@ export async function createOnboardingUserDocsFs(
         bio: cleanBio,
         gender: cleanGender,
         country: cleanCountry,
-        isPrivate: Boolean(details.isPrivate ?? false),
+        isPrivate: true,
         isOnline: true,
         isPublic: true,
       },
@@ -899,9 +899,8 @@ export async function updateUserProfileDocsFs(
     restPublicData.country = countryVal;
   }
   if (updates.is_private !== undefined) {
-    const privVal = Boolean(updates.is_private);
-    publicPatch.isPrivate = privVal;
-    restPublicData.isPrivate = privVal;
+    publicPatch.isPrivate = true;
+    restPublicData.isPrivate = true;
   }
   if (updates.is_online !== undefined) {
     const onlineVal = Boolean(updates.is_online);
@@ -1008,10 +1007,7 @@ export async function updateUserProfileDocsFs(
     const safeBubble = isValidBubbleId(ex.bubbleStyle ?? currentProfile?.bubble_style)
       ? (ex.bubbleStyle ?? currentProfile?.bubble_style)
       : 'default';
-    const nextIsPrivate =
-      updates.is_private !== undefined
-        ? Boolean(updates.is_private)
-        : parseBooleanFlag(ex.isPrivate ?? currentProfile?.is_private ?? false);
+    const nextIsPrivate = true;
 
     if (existingPub.exists) {
       await deleteDoc(doc(db, 'public_profiles', userId)).catch(() => {});
@@ -1287,254 +1283,70 @@ export async function searchPublicProfilesFs(queryText: string, currentUserId: s
 }
 
 // ============================================================================
-// SOCIAL RELATIONS (FOLLOWS & BLOCKS)
+// SOCIAL RELATIONS (FRIENDS & BLOCKS)
 // ============================================================================
 
-async function deleteDocWithRestFallback(docPath: string, ...pathSegments: [string, ...string[]]): Promise<void> {
-  try {
-    await withFirestoreTimeout(deleteDoc(doc(db, ...pathSegments)), 6000);
-  } catch (err) {
-    if (isOfflineOrUnavailableError(err)) {
-      await restCommitWrites([{ type: 'delete', path: docPath }]).catch(() => {});
-    }
-  }
-}
-
-async function sweepStrayFollowRequestsForPairFs(requesterId: string, targetUserId: string): Promise<void> {
-  const canonicalId = `${requesterId}_${targetUserId}`;
-  try {
-    const snap = await withFirestoreTimeout(
-      getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', requesterId))),
-      4000
-    );
-    const matches = snap.docs.filter((d) => d.data()?.targetId === targetUserId || d.id === canonicalId);
-    if (matches.length > 0) {
-      await Promise.all(matches.map((d) => deleteDoc(d.ref).catch(() => {})));
-    }
-  } catch {
-    // Best-effort cleanup
-  }
-}
-
-export async function fetchTargetAccountPrivacyFs(
-  targetUserId: string
-): Promise<{ exists: boolean; isPrivate: boolean; profile: Profile | null }> {
-  if (!targetUserId || !isValidFirestoreId(targetUserId)) {
-    return { exists: false, isPrivate: false, profile: null };
-  }
-  const snap = await getDocDataFromServerWithRestFallback(
-    `public_profiles/${targetUserId}`,
-    'public_profiles',
-    targetUserId
-  ).catch(() => ({ exists: false, data: undefined as Record<string, any> | undefined }));
-
-  if (!snap.exists || !snap.data) {
-    return { exists: false, isPrivate: false, profile: null };
-  }
-  const isPrivate = parseBooleanFlag(snap.data.isPrivate ?? snap.data.is_private);
-  return {
-    exists: true,
-    isPrivate,
-    profile: publicProfileDocToProfile(snap.data, targetUserId),
-  };
-}
-
-export interface PublicFollowGraphSnapshot {
-  followingByUser: Record<string, string[]>;
-  followersByUser: Record<string, string[]>;
-  counts: Record<string, { followers: number; following: number }>;
-}
-
-let cachedPublicFollowGraph: { at: number; graph: PublicFollowGraphSnapshot } | null = null;
-let inFlightPublicFollowGraph: Promise<PublicFollowGraphSnapshot | null> | null = null;
-
-export function invalidatePublicFollowGraphCache(): void {
-  cachedPublicFollowGraph = null;
-}
-
-export async function fetchPublicFollowGraphFs(forceRefresh = false): Promise<PublicFollowGraphSnapshot | null> {
-  if (!auth.currentUser) return null;
-  if (!forceRefresh && cachedPublicFollowGraph && Date.now() - cachedPublicFollowGraph.at < 10_000) {
-    return cachedPublicFollowGraph.graph;
-  }
-  if (!forceRefresh && inFlightPublicFollowGraph) {
-    return inFlightPublicFollowGraph;
-  }
-
-  const job = (async (): Promise<PublicFollowGraphSnapshot | null> => {
-    try {
-      const q = query(collection(db, 'follows'), where('isPublic', '==', true), limit(1000));
-      const snap = forceRefresh
-        ? await withFirestoreTimeout(getDocsFromServer(q), 6000).catch(() =>
-            withFirestoreTimeout(getDocs(q), 4000)
-          )
-        : await withFirestoreTimeout(getDocs(q), 5000).catch(() =>
-            withFirestoreTimeout(getDocsFromServer(q), 6000)
-          );
-
-      const followingMap = new Map<string, Set<string>>();
-      const followersMap = new Map<string, Set<string>>();
-
-      snap.forEach((d) => {
-        const data = d.data() || {};
-        const followerId = String(data.followerId || '');
-        const followingId = String(data.followingId || '');
-        if (!followerId || !followingId || followerId === followingId) return;
-
-        let fg = followingMap.get(followerId);
-        if (!fg) {
-          fg = new Set<string>();
-          followingMap.set(followerId, fg);
-        }
-        fg.add(followingId);
-
-        let fl = followersMap.get(followingId);
-        if (!fl) {
-          fl = new Set<string>();
-          followersMap.set(followingId, fl);
-        }
-        fl.add(followerId);
-      });
-
-      const followingByUser: Record<string, string[]> = {};
-      const followersByUser: Record<string, string[]> = {};
-      const counts: Record<string, { followers: number; following: number }> = {};
-
-      followingMap.forEach((set, uId) => {
-        const arr = Array.from(set);
-        followingByUser[uId] = arr;
-        if (!counts[uId]) counts[uId] = { followers: 0, following: 0 };
-        counts[uId].following = arr.length;
-      });
-      followersMap.forEach((set, uId) => {
-        const arr = Array.from(set);
-        followersByUser[uId] = arr;
-        if (!counts[uId]) counts[uId] = { followers: 0, following: 0 };
-        counts[uId].followers = arr.length;
-      });
-
-      const graph: PublicFollowGraphSnapshot = { followingByUser, followersByUser, counts };
-      cachedPublicFollowGraph = { at: Date.now(), graph };
-      return graph;
-    } catch {
-      return cachedPublicFollowGraph?.graph || null;
-    } finally {
-      inFlightPublicFollowGraph = null;
-    }
-  })();
-
-  inFlightPublicFollowGraph = job;
-  return job;
-}
-
-export async function fetchUserFollowsDirectFs(
-  userId: string
-): Promise<{ followingIds: string[]; followerIds: string[] } | null> {
-  if (!userId || !isValidFirestoreId(userId) || !auth.currentUser) return null;
-  try {
-    const qFollowing = query(collection(db, 'follows'), where('followerId', '==', userId), limit(500));
-    const qFollowers = query(collection(db, 'follows'), where('followingId', '==', userId), limit(500));
-    const [snapFollowing, snapFollowers] = await Promise.all([
-      withFirestoreTimeout(getDocsFromServer(qFollowing), 6000).catch(() =>
-        withFirestoreTimeout(getDocs(qFollowing), 4000)
-      ),
-      withFirestoreTimeout(getDocsFromServer(qFollowers), 6000).catch(() =>
-        withFirestoreTimeout(getDocs(qFollowers), 4000)
-      ),
-    ]);
-
-    const followingSet = new Set<string>();
-    snapFollowing.forEach((d) => {
-      const fid = d.data()?.followingId;
-      if (fid && fid !== userId) followingSet.add(fid);
-    });
-    const followerSet = new Set<string>();
-    snapFollowers.forEach((d) => {
-      const fid = d.data()?.followerId;
-      if (fid && fid !== userId) followerSet.add(fid);
-    });
-    return {
-      followingIds: Array.from(followingSet),
-      followerIds: Array.from(followerSet),
-    };
-  } catch {
-    return null;
-  }
+export function getFriendDocIdFs(userA: string, userB: string): string {
+  return userA < userB ? `${userA}_${userB}` : `${userB}_${userA}`;
 }
 
 export async function fetchRelationStatusFs(userId: string, targetUserId: string): Promise<UserRelationStatus> {
   if (!userId || !targetUserId || userId === targetUserId) {
     return {
-      isFollowing: false,
-      isFollowedBy: false,
-      isMutual: false,
-      isRequested: false,
       isBlockedByMe: false,
       isBlockedByThem: false,
       isBlocked: false,
-      followersCount: 0,
-      followingCount: 0,
+      isFriend: false,
+      hasSentFriendRequest: false,
+      hasReceivedFriendRequest: false,
     };
   }
 
   const forwardId = `${userId}_${targetUserId}`;
   const reverseId = `${targetUserId}_${userId}`;
+  const friendId = getFriendDocIdFs(userId, targetUserId);
 
   try {
-    const [f1, f2, b1, b2, fr, targetPrivacy] = await Promise.all([
-      getDocDataFromServerWithRestFallback(`follows/${forwardId}`, 'follows', forwardId).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`follows/${reverseId}`, 'follows', reverseId).catch(() => ({ exists: false })),
+    const [b1, b2, fr, reqOut, reqIn] = await Promise.all([
       getDocDataFromServerWithRestFallback(`blocks/${forwardId}`, 'blocks', forwardId).catch(() => ({ exists: false })),
       getDocDataFromServerWithRestFallback(`blocks/${reverseId}`, 'blocks', reverseId).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`follow_requests/${forwardId}`, 'follow_requests', forwardId).catch(() => ({ exists: false })),
-      fetchTargetAccountPrivacyFs(targetUserId).catch(() => ({ exists: false, isPrivate: false, profile: null })),
+      getDocDataFromServerWithRestFallback(`friends/${friendId}`, 'friends', friendId).catch(() => ({ exists: false })),
+      getDocDataFromServerWithRestFallback(`friend_requests/${forwardId}`, 'friend_requests', forwardId).catch(() => ({ exists: false })),
+      getDocDataFromServerWithRestFallback(`friend_requests/${reverseId}`, 'friend_requests', reverseId).catch(() => ({ exists: false })),
     ]);
 
     const isBlockedByMe = Boolean(b1?.exists);
     const isBlockedByThem = Boolean(b2?.exists);
     const isBlocked = isBlockedByMe || isBlockedByThem;
-    const isFollowing = !isBlocked && Boolean(f1?.exists);
-    const isFollowedBy = !isBlocked && Boolean(f2?.exists);
-
-    // Self-heal: public accounts NEVER have active pending follow requests
-    const isTargetKnownPublic = targetPrivacy.exists && !targetPrivacy.isPrivate;
-    let isRequested = !isBlocked && !isFollowing && Boolean(fr?.exists);
-    if (fr?.exists && (isBlocked || isFollowing || isTargetKnownPublic)) {
-      isRequested = false;
-      void deleteDocWithRestFallback(`follow_requests/${forwardId}`, 'follow_requests', forwardId);
-    }
+    const isFriend = !isBlocked && Boolean(fr?.exists);
 
     return {
-      isFollowing,
-      isFollowedBy,
-      isMutual: isFollowing && isFollowedBy,
-      isRequested,
       isBlockedByMe,
       isBlockedByThem,
       isBlocked,
-      followersCount: 0,
-      followingCount: 0,
+      isFriend,
+      hasSentFriendRequest: !isBlocked && !isFriend && Boolean(reqOut?.exists),
+      hasReceivedFriendRequest: !isBlocked && !isFriend && Boolean(reqIn?.exists),
     };
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `follows/${forwardId}`);
+    handleFirestoreError(err, OperationType.GET, `friends/${friendId}`);
   }
 }
 
-export async function followUserFs(
+export async function sendFriendRequestFs(
   userId: string,
   targetUserId: string,
   userMeta?: Profile | null,
   targetMeta?: Profile | null
 ): Promise<{
+  isFriend: boolean;
   requested: boolean;
-  isFollowing: boolean;
-  isFollowedBy: boolean;
-  isMutual: boolean;
+  accepted?: boolean;
   conversationId?: string | null;
   conversation?: Conversation | null;
 }> {
   if (!userId || !targetUserId || userId === targetUserId) {
-    throw new Error('You cannot follow yourself.');
+    throw new Error('You cannot add yourself as a friend.');
   }
   if (!isValidFirestoreId(userId) || !isValidFirestoreId(targetUserId)) {
     throw new Error('Invalid user identifier.');
@@ -1544,262 +1356,121 @@ export async function followUserFs(
 
   const forwardId = `${userId}_${targetUserId}`;
   const reverseId = `${targetUserId}_${userId}`;
-  const followPath = `follows/${forwardId}`;
-  const reqPath = `follow_requests/${forwardId}`;
+  const friendId = getFriendDocIdFs(userId, targetUserId);
+  const reqPath = `friend_requests/${forwardId}`;
 
-  // Fetch live blocks, follow docs, and authoritative target public_profiles privacy from server
-  const [b1, b2, f1, f2, fr, targetPrivacy] = await Promise.all([
+  const [b1, b2, fr, reqIn, reqOut] = await Promise.all([
     getDocDataFromServerWithRestFallback(`blocks/${forwardId}`, 'blocks', forwardId).catch(() => ({ exists: false })),
     getDocDataFromServerWithRestFallback(`blocks/${reverseId}`, 'blocks', reverseId).catch(() => ({ exists: false })),
-    getDocDataFromServerWithRestFallback(followPath, 'follows', forwardId).catch(() => ({ exists: false })),
-    getDocDataFromServerWithRestFallback(`follows/${reverseId}`, 'follows', reverseId).catch(() => ({ exists: false })),
-    getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', forwardId).catch(() => ({ exists: false })),
-    fetchTargetAccountPrivacyFs(targetUserId),
+    getDocDataFromServerWithRestFallback(`friends/${friendId}`, 'friends', friendId).catch(() => ({ exists: false })),
+    getDocDataFromServerWithRestFallback(`friend_requests/${reverseId}`, 'friend_requests', reverseId).catch(() => ({ exists: false })),
+    getDocDataFromServerWithRestFallback(reqPath, 'friend_requests', forwardId).catch(() => ({ exists: false })),
   ]);
 
   if (b1?.exists || b2?.exists) {
-    throw new Error('Cannot follow this user.');
+    throw new Error('Cannot send friend request to this user.');
   }
 
-  const alreadyFollowing = Boolean(f1?.exists);
-  const isFollowedBy = Boolean(f2?.exists);
-
-  if (!targetPrivacy.exists && !alreadyFollowing) {
-    const missingErr = new Error('This profile is unavailable.') as Error & { code?: string };
-    missingErr.code = 'target-profile-missing';
-    throw missingErr;
-  }
-
-  // Strictly determined from live server public_profiles doc (NEVER from stale targetMeta stub)
-  const isTargetPrivate = targetPrivacy.isPrivate;
-  const liveTargetProfile = targetPrivacy.profile || targetMeta || null;
-  const actorName = userMeta?.display_name || userMeta?.username || 'Someone';
-
-  // Helper: create pending request ONLY when target is confirmed PRIVATE
-  const createPrivateFollowRequest = async () => {
-    if (fr?.exists) {
-      return {
-        requested: true,
-        isFollowing: false,
-        isFollowedBy,
-        isMutual: false,
-        conversationId: null,
-        conversation: null,
-      };
-    }
-
-    const reqPayload = {
-      id: forwardId,
-      requesterId: userId,
-      targetId: targetUserId,
-      status: 'pending',
-      requesterDisplayName: sanitizeOptionalStr(userMeta?.display_name, 80),
-      requesterUsername: sanitizeOptionalStr(userMeta?.username, 32),
-      requesterAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
-    };
-
-    try {
-      await withFirestoreTimeout(
-        setDoc(doc(db, 'follow_requests', forwardId), {
-          ...reqPayload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        6000
-      );
-    } catch (writeErr) {
-      if (isOfflineOrUnavailableError(writeErr)) {
-        await restCommitWrites([
-          {
-            type: 'set',
-            path: reqPath,
-            data: reqPayload,
-            serverTimestampFields: ['createdAt', 'updatedAt'],
-          },
-        ]).catch((restErr) => {
-          handleFirestoreError(restErr, OperationType.CREATE, reqPath);
-        });
-      } else {
-        const existingReq = await getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', forwardId).catch(
-          () => ({ exists: false })
-        );
-        if (!existingReq.exists) {
-          handleFirestoreError(writeErr, OperationType.CREATE, reqPath);
-        }
-      }
-    }
-
-    const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
-    await setDoc(doc(db, 'users', targetUserId, 'notifications', notifId), {
-      id: notifId,
-      userId: targetUserId,
-      actorId: userId,
-      actorDisplayName: sanitizeOptionalStr(userMeta?.display_name, 80),
-      actorUsername: sanitizeOptionalStr(userMeta?.username, 32),
-      actorAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
-      type: 'follow_request',
-      title: 'Follow Request',
-      message: `${actorName} wants to follow you.`,
-      referenceId: userId,
-      isRead: false,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
-
+  if (fr?.exists) {
     return {
+      isFriend: true,
+      requested: false,
+      conversationId: getDeterministicDirectConvId(userId, targetUserId),
+      conversation: null,
+    };
+  }
+
+  // If the other user already sent a request to us, accepting creates the friendship + auto chat right away!
+  if (reqIn?.exists) {
+    const accepted = await respondFriendRequestFs(userId, targetUserId, 'accept', userMeta, targetMeta);
+    return {
+      isFriend: true,
+      requested: false,
+      accepted: true,
+      conversationId: accepted.conversationId,
+      conversation: accepted.conversation,
+    };
+  }
+
+  if (reqOut?.exists) {
+    return {
+      isFriend: false,
       requested: true,
-      isFollowing: false,
-      isFollowedBy,
-      isMutual: false,
       conversationId: null,
       conversation: null,
     };
+  }
+
+  const reqPayload = {
+    id: forwardId,
+    requesterId: userId,
+    targetId: targetUserId,
+    status: 'pending',
+    requesterDisplayName: sanitizeOptionalStr(userMeta?.display_name, 80),
+    requesterUsername: sanitizeOptionalStr(userMeta?.username, 32),
+    requesterAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
   };
 
-  // Private account & not already following -> send follow request
-  if (isTargetPrivate && !alreadyFollowing) {
-    return await createPrivateFollowRequest();
-  }
-
-  // Public account (or already following): direct follow and clean up any stale request
   try {
-    if (!alreadyFollowing) {
-      invalidatePublicFollowGraphCache();
-      const followData = {
-        id: forwardId,
-        followerId: userId,
-        followingId: targetUserId,
-        isPublic: true,
-      };
-      try {
-        await withFirestoreTimeout(
-          setDoc(doc(db, 'follows', forwardId), {
-            ...followData,
-            createdAt: serverTimestamp(),
-          }),
-          6000
-        );
-      } catch (writeErr) {
-        if (isOfflineOrUnavailableError(writeErr)) {
-          await restCommitWrites([
-            {
-              type: 'set',
-              path: followPath,
-              data: followData,
-              serverTimestampFields: ['createdAt'],
-            },
-          ]).catch(async (restErr) => {
-            if (isPermissionDeniedError(restErr)) {
-              const recheck = await fetchTargetAccountPrivacyFs(targetUserId).catch(() => null);
-              if (recheck?.exists && recheck.isPrivate) {
-                throw Object.assign(new Error('__TARGET_BECAME_PRIVATE__'), { isPrivateSwitch: true });
-              }
-            }
-            throw restErr;
-          });
-        } else if (isPermissionDeniedError(writeErr)) {
-          const existingFollow = await getDocDataFromServerWithRestFallback(followPath, 'follows', forwardId).catch(
-            () => ({ exists: false })
-          );
-          if (!existingFollow.exists) {
-            const recheck = await fetchTargetAccountPrivacyFs(targetUserId).catch(() => null);
-            if (recheck?.exists && recheck.isPrivate) {
-              return await createPrivateFollowRequest();
-            }
-            throw writeErr;
-          }
-        } else {
-          throw writeErr;
-        }
-      }
+    await withFirestoreTimeout(
+      setDoc(doc(db, 'friend_requests', forwardId), {
+        ...reqPayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      6000
+    );
+  } catch (err) {
+    if (isOfflineOrUnavailableError(err)) {
+      await restCommitWrites([
+        {
+          type: 'set',
+          path: reqPath,
+          data: reqPayload,
+          serverTimestampFields: ['createdAt', 'updatedAt'],
+        },
+      ]);
+    } else {
+      handleFirestoreError(err, OperationType.CREATE, reqPath);
     }
-
-    // Remove any stale follow_requests doc if this target was previously private
-    if (fr?.exists) {
-      await deleteDocWithRestFallback(reqPath, 'follow_requests', forwardId);
-    }
-    void sweepStrayFollowRequestsForPairFs(userId, targetUserId);
-
-    const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
-    const notifType = isFollowedBy ? 'follow_back' : 'follow';
-    await setDoc(doc(db, 'users', targetUserId, 'notifications', notifId), {
-      id: notifId,
-      userId: targetUserId,
-      actorId: userId,
-      actorDisplayName: sanitizeOptionalStr(userMeta?.display_name, 80),
-      actorUsername: sanitizeOptionalStr(userMeta?.username, 32),
-      actorAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
-      type: notifType,
-      title: isFollowedBy ? 'Mutual Follow!' : 'New Follower',
-      message: isFollowedBy
-        ? `${actorName} followed you back! You can now message and call each other.`
-        : `${actorName} started following you.`,
-      referenceId: userId,
-      isRead: false,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
-
-    let autoConv: Conversation | null = null;
-    let convId: string | null = null;
-    if (isFollowedBy) {
-      convId = getDeterministicDirectConvId(userId, targetUserId);
-      const nowIso = new Date().toISOString();
-      const myProf: Profile =
-        userMeta ||
-        (await fetchPublicProfileFs(userId).catch(() => null)) || {
-          id: userId,
-          username: 'user',
-          display_name: 'User',
-          avatar_url: null,
-          bio: null,
-          is_online: true,
-          last_seen: nowIso,
-          created_at: nowIso,
-          updated_at: nowIso,
-        };
-      const peerProf: Profile =
-        liveTargetProfile ||
-        (await fetchPublicProfileFs(targetUserId, userId).catch(() => null)) || {
-          id: targetUserId,
-          username: 'user',
-          display_name: 'User',
-          avatar_url: null,
-          bio: null,
-          is_online: false,
-          last_seen: nowIso,
-          created_at: nowIso,
-          updated_at: nowIso,
-        };
-      autoConv = await createOrGetDirectConversationFs(convId, myProf, peerProf).catch(() => null);
-    }
-
-    return {
-      requested: false,
-      isFollowing: true,
-      isFollowedBy,
-      isMutual: isFollowedBy,
-      conversationId: autoConv?.id || convId,
-      conversation: autoConv,
-    };
-  } catch (err: any) {
-    if (err?.isPrivateSwitch) {
-      return await createPrivateFollowRequest();
-    }
-    handleFirestoreError(err, OperationType.CREATE, followPath);
   }
+
+  const actorName = userMeta?.display_name || userMeta?.username || 'Someone';
+  const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+  await setDoc(doc(db, 'users', targetUserId, 'notifications', notifId), {
+    id: notifId,
+    userId: targetUserId,
+    actorId: userId,
+    actorDisplayName: sanitizeOptionalStr(userMeta?.display_name, 80),
+    actorUsername: sanitizeOptionalStr(userMeta?.username, 32),
+    actorAvatarUrl: sanitizeOptionalStr(userMeta?.avatar_url, 1024),
+    type: 'friend_request',
+    title: 'New Friend Request',
+    message: `${actorName} sent you a friend request.`,
+    referenceId: userId,
+    isRead: false,
+    createdAt: serverTimestamp(),
+  }).catch(() => {});
+
+  return {
+    isFriend: false,
+    requested: true,
+    conversationId: null,
+    conversation: null,
+  };
 }
 
-export async function cancelFollowRequestFs(requesterId: string, targetUserId: string): Promise<void> {
+export async function cancelFriendRequestFs(requesterId: string, targetUserId: string): Promise<void> {
   if (!requesterId || !targetUserId) return;
   const reqId = `${requesterId}_${targetUserId}`;
-  const reqPath = `follow_requests/${reqId}`;
-
+  const reqPath = `friend_requests/${reqId}`;
   try {
-    await withFirestoreTimeout(deleteDoc(doc(db, 'follow_requests', reqId)), 6000);
+    await withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 6000);
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
       await restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {});
     } else {
-      const existing = await getDocDataFromServerWithRestFallback(reqPath, 'follow_requests', reqId).catch(() => ({
+      const existing = await getDocDataFromServerWithRestFallback(reqPath, 'friend_requests', reqId).catch(() => ({
         exists: false,
       }));
       if (existing.exists) {
@@ -1807,80 +1478,77 @@ export async function cancelFollowRequestFs(requesterId: string, targetUserId: s
       }
     }
   }
-
-  await sweepStrayFollowRequestsForPairFs(requesterId, targetUserId);
 }
 
-export async function respondFollowRequestFs(
+export async function respondFriendRequestFs(
   targetId: string,
   requesterId: string,
   action: 'accept' | 'reject',
   targetProfile?: Profile | null,
   requesterProfile?: Profile | null
 ): Promise<{
-  isMutual: boolean;
+  isFriend: boolean;
   conversationId: string | null;
   conversation: Conversation | null;
 }> {
   const reqId = `${requesterId}_${targetId}`;
-  const reqPath = `follow_requests/${reqId}`;
-  const followPath = `follows/${reqId}`;
+  const reqPath = `friend_requests/${reqId}`;
+  const reverseReqId = `${targetId}_${requesterId}`;
+  const friendId = getFriendDocIdFs(targetId, requesterId);
+  const friendPath = `friends/${friendId}`;
+  const [userA, userB] = targetId < requesterId ? [targetId, requesterId] : [requesterId, targetId];
 
   if (action === 'reject') {
-    await deleteDocWithRestFallback(reqPath, 'follow_requests', reqId);
-    return { isMutual: false, conversationId: null, conversation: null };
+    await withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 6000).catch(() =>
+      restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {})
+    );
+    return { isFriend: false, conversationId: null, conversation: null };
   }
 
-  const existingFollow = await getDocDataFromServerWithRestFallback(followPath, 'follows', reqId).catch(() => ({
+  // Create friendship FIRST (so Firestore rules recognize isFriendPair before creating chat & welcome message)
+  const existingFriend = await getDocDataFromServerWithRestFallback(friendPath, 'friends', friendId).catch(() => ({
     exists: false,
   }));
 
-  if (existingFollow.exists) {
-    await deleteDocWithRestFallback(reqPath, 'follow_requests', reqId);
-  } else {
-    invalidatePublicFollowGraphCache();
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'follows', reqId), {
-      id: reqId,
-      followerId: requesterId,
-      followingId: targetId,
-      isPublic: true,
-      createdAt: serverTimestamp(),
-    });
-    batch.delete(doc(db, 'follow_requests', reqId));
+  if (!existingFriend.exists) {
+    const friendData = {
+      id: friendId,
+      userA,
+      userB,
+      userIds: [userA, userB],
+      createdBy: targetId,
+    };
     try {
-      await withFirestoreTimeout(batch.commit(), 6000);
+      await withFirestoreTimeout(
+        setDoc(doc(db, 'friends', friendId), {
+          ...friendData,
+          createdAt: serverTimestamp(),
+        }),
+        6000
+      );
     } catch (err) {
       if (isOfflineOrUnavailableError(err)) {
         await restCommitWrites([
           {
             type: 'set',
-            path: followPath,
-            data: {
-              id: reqId,
-              followerId: requesterId,
-              followingId: targetId,
-              isPublic: true,
-            },
+            path: friendPath,
+            data: friendData,
             serverTimestampFields: ['createdAt'],
-          },
-          {
-            type: 'delete',
-            path: reqPath,
           },
         ]);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, followPath);
+        handleFirestoreError(err, OperationType.CREATE, friendPath);
       }
     }
   }
 
-  const reverseRes = await getDocDataFromServerWithRestFallback(
-    `follows/${targetId}_${requesterId}`,
-    'follows',
-    `${targetId}_${requesterId}`
-  ).catch(() => ({ exists: false }));
-  const isMutual = Boolean(reverseRes.exists);
+  // Delete incoming request (and any reverse request if both sent simultaneously)
+  await Promise.all([
+    deleteDoc(doc(db, 'friend_requests', reqId)).catch(() =>
+      restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {})
+    ),
+    deleteDoc(doc(db, 'friend_requests', reverseReqId)).catch(() => {}),
+  ]);
 
   const actorName = targetProfile?.display_name || targetProfile?.username || 'Someone';
   const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
@@ -1891,137 +1559,80 @@ export async function respondFollowRequestFs(
     actorDisplayName: sanitizeOptionalStr(targetProfile?.display_name, 80),
     actorUsername: sanitizeOptionalStr(targetProfile?.username, 32),
     actorAvatarUrl: sanitizeOptionalStr(targetProfile?.avatar_url, 1024),
-    type: 'follow_request_accepted',
-    title: 'Follow Request Accepted',
-    message: `${actorName} accepted your follow request.`,
+    type: 'friend_accepted',
+    title: 'Friend Request Accepted',
+    message: `${actorName} accepted your friend request! You can now chat and call.`,
     referenceId: targetId,
     isRead: false,
     createdAt: serverTimestamp(),
   }).catch(() => {});
 
-  let convId: string | null = null;
-  let autoConv: Conversation | null = null;
-  if (isMutual) {
-    convId = getDeterministicDirectConvId(targetId, requesterId);
-    const nowIso = new Date().toISOString();
-    const myProf: Profile =
-      targetProfile ||
-      (await fetchPublicProfileFs(targetId).catch(() => null)) || {
-        id: targetId,
-        username: 'user',
-        display_name: 'User',
-        avatar_url: null,
-        bio: null,
-        is_online: true,
-        last_seen: nowIso,
-        created_at: nowIso,
-        updated_at: nowIso,
-      };
-    const peerProf: Profile =
-      requesterProfile ||
-      (await fetchPublicProfileFs(requesterId, targetId).catch(() => null)) || {
-        id: requesterId,
-        username: 'user',
-        display_name: 'User',
-        avatar_url: null,
-        bio: null,
-        is_online: false,
-        last_seen: nowIso,
-        created_at: nowIso,
-        updated_at: nowIso,
-      };
-    autoConv = await createOrGetDirectConversationFs(convId, myProf, peerProf).catch(() => null);
+  // Auto-create direct conversation & send subtle welcome system message so chat appears immediately for BOTH users
+  const convId = getDeterministicDirectConvId(targetId, requesterId);
+  const nowIso = new Date().toISOString();
+  const myProf: Profile =
+    targetProfile ||
+    (await fetchPublicProfileFs(targetId).catch(() => null)) || {
+      id: targetId,
+      username: 'user',
+      display_name: 'User',
+      avatar_url: null,
+      bio: null,
+      is_online: true,
+      last_seen: nowIso,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+  const peerProf: Profile =
+    requesterProfile ||
+    (await fetchPublicProfileFs(requesterId, targetId).catch(() => null)) || {
+      id: requesterId,
+      username: 'user',
+      display_name: 'User',
+      avatar_url: null,
+      bio: null,
+      is_online: false,
+      last_seen: nowIso,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+  const autoConv = await createOrGetDirectConversationFs(convId, myProf, peerProf, {
+    skipRelationCheck: true,
+  }).catch(() => null);
+
+  // Send welcome system message if this conversation has no messages yet
+  if (autoConv && !autoConv.last_message) {
+    const sysMsgId = `sys_fr_${convId.slice(0, 18)}_${Date.now()}`;
+    await sendMessageToFirestoreFs({
+      messageId: sysMsgId,
+      conversationId: convId,
+      senderProfile: myProf,
+      receiverId: requesterId,
+      receiverProfile: peerProf,
+      content: 'You are now friends! Say hi 👋',
+      mediaType: 'system',
+    }).catch(() => {});
   }
 
   return {
-    isMutual,
+    isFriend: true,
     conversationId: autoConv?.id || convId,
     conversation: autoConv,
   };
 }
 
-export async function autoAcceptAllFollowRequestsFs(
-  targetId: string,
-  targetProfile?: Profile | null
-): Promise<void> {
-  if (!targetId || !isValidFirestoreId(targetId)) return;
-  try {
-    const q = query(collection(db, 'follow_requests'), where('targetId', '==', targetId));
-    const snap = await withFirestoreTimeout(getDocsFromServer(q), 6000).catch(() =>
-      withFirestoreTimeout(getDocs(q), 4000)
-    );
-    const pendingDocs = snap.docs.filter((d) => (d.data()?.status ?? 'pending') === 'pending');
-    if (pendingDocs.length === 0) return;
-
-    await Promise.all(
-      pendingDocs.map((d) => {
-        const reqId = d.data()?.requesterId || String(d.id).split('_')[0];
-        if (!reqId || reqId === targetId) return Promise.resolve();
-        return respondFollowRequestFs(targetId, reqId, 'accept', targetProfile).catch(() => {});
-      })
-    );
-  } catch {
-    // Non-fatal
-  }
-}
-
-export async function unfollowUserFs(userId: string, targetUserId: string): Promise<void> {
-  if (!userId || !targetUserId) return;
-  invalidatePublicFollowGraphCache();
-  const followId = `${userId}_${targetUserId}`;
-  const followPath = `follows/${followId}`;
-  const reqPath = `follow_requests/${followId}`;
-
-  try {
-    await Promise.all([
-      withFirestoreTimeout(deleteDoc(doc(db, 'follows', followId)), 6000),
-      withFirestoreTimeout(deleteDoc(doc(db, 'follow_requests', followId)), 6000).catch(() => {}),
-    ]);
-  } catch (err) {
-    if (isOfflineOrUnavailableError(err)) {
-      await restCommitWrites([
-        { type: 'delete', path: followPath },
-        { type: 'delete', path: reqPath },
-      ]);
-    } else {
-      const existing = await getDocDataFromServerWithRestFallback(followPath, 'follows', followId).catch(() => ({
-        exists: true,
-      }));
-      if (existing.exists) {
-        handleFirestoreError(err, OperationType.DELETE, followPath);
-      }
-    }
-  }
-
-  try {
-    const [extraFollowsSnap, extraReqSnap] = await Promise.all([
-      withFirestoreTimeout(
-        getDocs(query(collection(db, 'follows'), where('followerId', '==', userId))),
-        4000
-      ).catch(() => null),
-      withFirestoreTimeout(
-        getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', userId))),
-        4000
-      ).catch(() => null),
-    ]);
-
-    const extraDeletes: Promise<void>[] = [];
-    extraFollowsSnap?.docs.forEach((d) => {
-      if (d.id !== followId && d.data()?.followingId === targetUserId) {
-        extraDeletes.push(deleteDoc(d.ref).catch(() => {}));
-      }
-    });
-    extraReqSnap?.docs.forEach((d) => {
-      if (d.id !== followId && d.data()?.targetId === targetUserId) {
-        extraDeletes.push(deleteDoc(d.ref).catch(() => {}));
-      }
-    });
-    if (extraDeletes.length > 0) {
-      await Promise.all(extraDeletes);
-    }
-  } catch {
-    // Best-effort sweep
-  }
+export async function removeFriendFs(userId: string, targetUserId: string): Promise<void> {
+  if (!userId || !targetUserId || userId === targetUserId) return;
+  const friendId = getFriendDocIdFs(userId, targetUserId);
+  const friendPath = `friends/${friendId}`;
+  await Promise.all([
+    deleteDoc(doc(db, 'friends', friendId)).catch(() =>
+      restCommitWrites([{ type: 'delete', path: friendPath }]).catch(() => {})
+    ),
+    deleteDoc(doc(db, 'friend_requests', `${userId}_${targetUserId}`)).catch(() => {}),
+    deleteDoc(doc(db, 'friend_requests', `${targetUserId}_${userId}`)).catch(() => {}),
+  ]);
 }
 
 export async function blockUserFs(
@@ -2035,20 +1646,14 @@ export async function blockUserFs(
   const path = `blocks/${blockId}`;
 
   try {
-    const batch = writeBatch(db);
-    // Deterministic document ID {blockerId}_{blockedId} prevents duplicate entries
-    batch.set(doc(db, 'blocks', blockId), {
+    await setDoc(doc(db, 'blocks', blockId), {
       id: blockId,
       blockerId: userId,
       blockedId: targetUserId,
       createdAt: serverTimestamp(),
     });
-    // Atomically remove both follow directions and any pending follow requests between A and B without notifying B
-    batch.delete(doc(db, 'follows', `${userId}_${targetUserId}`));
-    batch.delete(doc(db, 'follows', `${targetUserId}_${userId}`));
-    batch.delete(doc(db, 'follow_requests', `${userId}_${targetUserId}`));
-    batch.delete(doc(db, 'follow_requests', `${targetUserId}_${userId}`));
-    await batch.commit();
+    // Also remove friendship & pending requests in both directions immediately
+    await removeFriendFs(userId, targetUserId).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -2059,7 +1664,6 @@ export async function unblockUserFs(userId: string, targetUserId: string): Promi
   const blockId = `${userId}_${targetUserId}`;
   const path = `blocks/${blockId}`;
   try {
-    // Only deletes the block entry; old follow connections are never restored
     await deleteDoc(doc(db, 'blocks', blockId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
@@ -2206,6 +1810,9 @@ export async function createOrGetDirectConversationFs(
     const rel = await fetchRelationStatusFs(userId, targetUserId);
     if (rel.isBlocked) {
       throw new Error('Cannot start conversation with a blocked user.');
+    }
+    if (!rel.isFriend) {
+      throw new Error('Add each other as friends to start messaging.');
     }
   }
 
@@ -2480,8 +2087,8 @@ export async function sendMessageToFirestoreFs(params: {
     if (rel.isBlocked) {
       throw new Error('Messaging is unavailable because one of you has blocked the other.');
     }
-    if (!rel.isMutual) {
-      throw new Error('Follow each other to start messaging.');
+    if (!rel.isFriend) {
+      throw new Error('Add each other as friends to start messaging.');
     }
   }
 
@@ -3044,16 +2651,17 @@ export async function deleteFirebaseAccountDataFs(userId: string): Promise<void>
       await nBatch.commit().catch(() => {});
     }
 
-    // Clean up pending follow requests involving this user
-    const [reqOutSnap, reqInSnap] = await Promise.all([
-      getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', userId))).catch(() => null),
-      getDocs(query(collection(db, 'follow_requests'), where('targetId', '==', userId))).catch(() => null),
+    // Clean up pending friend requests and friendships involving this user
+    const [reqOutSnap, reqInSnap, friendSnap] = await Promise.all([
+      getDocs(query(collection(db, 'friend_requests'), where('requesterId', '==', userId))).catch(() => null),
+      getDocs(query(collection(db, 'friend_requests'), where('targetId', '==', userId))).catch(() => null),
+      getDocs(query(collection(db, 'friends'), where('userIds', 'array-contains', userId))).catch(() => null),
     ]);
-    const frDocs = [...(reqOutSnap?.docs || []), ...(reqInSnap?.docs || [])];
-    if (frDocs.length > 0) {
-      const frBatch = writeBatch(db);
-      frDocs.forEach((d) => frBatch.delete(d.ref));
-      await frBatch.commit().catch(() => {});
+    const relDocs = [...(reqOutSnap?.docs || []), ...(reqInSnap?.docs || []), ...(friendSnap?.docs || [])];
+    if (relDocs.length > 0) {
+      const relBatch = writeBatch(db);
+      relDocs.forEach((d) => relBatch.delete(d.ref));
+      await relBatch.commit().catch(() => {});
     }
 
     if (auth.currentUser && auth.currentUser.uid === userId) {

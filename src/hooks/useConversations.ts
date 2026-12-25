@@ -788,6 +788,14 @@ export function useConversations(
       };
       window.addEventListener('liveconnect_conversation_theme', handleLocalConvTheme);
 
+      const handleConvUnlocked = (e: any) => {
+        const detail = e?.detail;
+        if (detail?.conversationId) {
+          unrecordDeletedConvId(currentUserId, detail.conversationId);
+        }
+      };
+      window.addEventListener('liveconnect:conversation-unlocked', handleConvUnlocked);
+
       return () => {
         unsub();
         window.removeEventListener('liveconnect_conversation_message', handleLocalConvMessage);
@@ -796,6 +804,7 @@ export function useConversations(
         window.removeEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
         window.removeEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
         window.removeEventListener('liveconnect_conversation_theme', handleLocalConvTheme);
+        window.removeEventListener('liveconnect:conversation-unlocked', handleConvUnlocked);
       };
     }
 
@@ -1023,16 +1032,26 @@ export function useConversations(
       );
     };
 
+    const handleConvUnlockedRest = (e: any) => {
+      const detail = e?.detail;
+      if (detail?.conversationId) {
+        unrecordDeletedConvId(currentUserId, detail.conversationId);
+      }
+      void fetchConversations();
+    };
+
     window.addEventListener('liveconnect_conversation_message', handleLocalConvMessage);
     window.addEventListener('liveconnect_conversation_created', handleLocalConvCreated);
     window.addEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
     window.addEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
+    window.addEventListener('liveconnect:conversation-unlocked', handleConvUnlockedRest);
 
     return () => {
       window.removeEventListener('liveconnect_conversation_message', handleLocalConvMessage);
       window.removeEventListener('liveconnect_conversation_created', handleLocalConvCreated);
       window.removeEventListener('liveconnect_conversation_pinned', handleLocalConvPinned);
       window.removeEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
+      window.removeEventListener('liveconnect:conversation-unlocked', handleConvUnlockedRest);
       clearInterval(pollInterval);
       if (msgBusRef.current) {
         msgBusRef.current.close();

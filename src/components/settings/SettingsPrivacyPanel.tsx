@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { isCapacitor } from '@/src/lib/platform';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import {
   AccountSecurityState,
   Profile,
@@ -271,27 +272,12 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
     }
   }, [onClose, selectedSecurityAlert, subView]);
 
-  // Handle Escape key and Android Capacitor backbutton while panel is open
-  useEffect(() => {
-    if (!isOpen || stepUpModal || typeof window === 'undefined') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        handleBack();
-      }
-    };
-    const onBackButton = (e: Event) => {
-      e.preventDefault();
-      e.stopImmediatePropagation?.();
-      handleBack();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    document.addEventListener('backbutton', onBackButton, true);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('backbutton', onBackButton, true);
-    };
-  }, [isOpen, stepUpModal, handleBack]);
+  useBackHandler(
+    isOpen && !stepUpModal,
+    handleBack,
+    BACK_PRIORITY.PANEL,
+    { layerKey: `${subView}:${selectedSecurityAlert?.id || ''}` }
+  );
 
   const visibleHandles = (
     socialMediaHandles && socialMediaHandles.length > 0
@@ -300,22 +286,6 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   ).filter((item) => item.enabled !== false);
 
   if (!isOpen) return null;
-
-  const handleSetPrivacyMode = async (nextPrivate: boolean) => {
-    if (!onUpdatePrivacySettings || savingKey || nextPrivate === isPrivate) return;
-    setPrivacyError(null);
-    setSavingKey('private');
-    try {
-      const res = await onUpdatePrivacySettings({ isPrivate: nextPrivate });
-      if (res && res.success === false) {
-        setPrivacyError(res.error || 'Failed to update account privacy.');
-      }
-    } catch (err: any) {
-      setPrivacyError(err?.message || 'Failed to update account privacy.');
-    } finally {
-      setSavingKey(null);
-    }
-  };
 
   const handleToggleLocation = async () => {
     if (!onUpdatePrivacySettings || savingKey) return;
@@ -503,41 +473,27 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                   </h4>
                 </div>
 
-                {/* Tab: Account Privacy (Public / Private) */}
+                {/* Tab: Account Privacy (Always Private) */}
                 <button
                   type="button"
                   onClick={() => setSubView('account_privacy')}
                   className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div
-                      className={cn(
-                        'p-2.5 rounded-2xl shrink-0',
-                        isPrivate
-                          ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                      )}
-                    >
-                      {isPrivate ? <Lock className="w-5 h-5" /> : <Globe className="w-5 h-5" />}
+                    <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
+                      <Lock className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
                           Account Privacy
                         </h5>
-                        <span
-                          className={cn(
-                            'text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider',
-                            isPrivate
-                              ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
-                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
-                          )}
-                        >
-                          {isPrivate ? 'Private' : 'Public'}
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300">
+                          Private
                         </span>
                       </div>
                       <p className="text-xs text-neutral-500">
-                        Choose Public or Private account and location discovery
+                        Always private · Manage location discovery
                       </p>
                     </div>
                   </div>
@@ -1237,78 +1193,17 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
               <div className="p-5 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
                 <div>
                   <h3 className="text-base font-extrabold text-neutral-900 dark:text-neutral-100">
-                    Choose Account Visibility
+                    Account Privacy
                   </h3>
                   <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-                    Decide whether anyone can follow you immediately or only people you approve.
+                    Every account is created private automatically and cannot be switched to public.
                   </p>
                 </div>
 
-                {/* Public Option Card */}
-                <button
-                  type="button"
-                  disabled={savingKey === 'private'}
-                  onClick={() => handleSetPrivacyMode(false)}
-                  className={cn(
-                    'w-full p-4 rounded-2xl border text-start flex items-center justify-between gap-3 transition-all cursor-pointer disabled:opacity-60',
-                    !isPrivate
-                      ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-500/60 ring-1 ring-emerald-500/30'
-                      : 'bg-neutral-50 dark:bg-neutral-800/50 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                  )}
-                >
+                {/* Locked Private Account Status Card */}
+                <div className="w-full p-4 rounded-2xl border flex items-center justify-between gap-3 bg-blue-50/70 dark:bg-blue-950/30 border-blue-500/60 ring-1 ring-blue-500/30">
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div
-                      className={cn(
-                        'p-2.5 rounded-2xl shrink-0',
-                        !isPrivate
-                          ? 'bg-emerald-500 text-white'
-                          : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-500'
-                      )}
-                    >
-                      <Globe className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                        Public Account
-                      </h4>
-                      <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                        Anyone can follow you and view your profile. Switching from Private to Public approves pending follow requests.
-                      </p>
-                    </div>
-                  </div>
-                  <div
-                    className={cn(
-                      'w-6 h-6 rounded-full flex items-center justify-center shrink-0 border',
-                      !isPrivate
-                        ? 'bg-emerald-500 border-emerald-500 text-white'
-                        : 'border-neutral-300 dark:border-neutral-600'
-                    )}
-                  >
-                    {!isPrivate && <Check className="w-3.5 h-3.5" />}
-                  </div>
-                </button>
-
-                {/* Private Option Card */}
-                <button
-                  type="button"
-                  disabled={savingKey === 'private'}
-                  onClick={() => handleSetPrivacyMode(true)}
-                  className={cn(
-                    'w-full p-4 rounded-2xl border text-start flex items-center justify-between gap-3 transition-all cursor-pointer disabled:opacity-60',
-                    isPrivate
-                      ? 'bg-blue-50/70 dark:bg-blue-950/30 border-blue-500/60 ring-1 ring-blue-500/30'
-                      : 'bg-neutral-50 dark:bg-neutral-800/50 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                  )}
-                >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div
-                      className={cn(
-                        'p-2.5 rounded-2xl shrink-0',
-                        isPrivate
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-500'
-                      )}
-                    >
+                    <div className="p-2.5 rounded-2xl shrink-0 bg-blue-600 text-white">
                       <Lock className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
@@ -1316,21 +1211,14 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                         Private Account
                       </h4>
                       <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                        Only people you approve can follow you and see your bio, followers, and following lists.
+                        Always enabled for your privacy and cannot be turned off.
                       </p>
                     </div>
                   </div>
-                  <div
-                    className={cn(
-                      'w-6 h-6 rounded-full flex items-center justify-center shrink-0 border',
-                      isPrivate
-                        ? 'bg-blue-600 border-blue-600 text-white'
-                        : 'border-neutral-300 dark:border-neutral-600'
-                    )}
-                  >
-                    {isPrivate && <Check className="w-3.5 h-3.5" />}
+                  <div className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 border bg-blue-600 border-blue-600 text-white">
+                    <Check className="w-3.5 h-3.5" />
                   </div>
-                </button>
+                </div>
               </div>
 
               {/* Location Discovery Toggle Card */}
@@ -1532,7 +1420,7 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
               </div>
 
               <div className="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/20 text-xs text-red-700 dark:text-red-300 leading-relaxed">
-                This will permanently erase your profile, phone number, age, location data, follow requests, messages, and call history.
+                This will permanently erase your profile, phone number, age, location data, messages, and call history.
               </div>
 
               <div>

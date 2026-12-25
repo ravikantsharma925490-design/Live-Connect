@@ -1262,7 +1262,7 @@ export function useMessages(
         if (relayRes.status === 403) {
           const errorData = await relayRes.json().catch(() => ({}));
           updateMessagesState((prev) => prev.filter((m) => m.id !== tempId && m.client_id !== tempId));
-          setError(errorData.error || 'Follow each other to start messaging.');
+          setError(errorData.error || 'Unable to send message to this user.');
           return false;
         }
 

@@ -70,6 +70,12 @@ import {
   normalizeProfileLinkTarget,
 } from '@/src/lib/profileShare';
 import { Profile, UserReportSource } from '@/src/types';
+import {
+  BACK_PRIORITY,
+  exitCapacitorApp,
+  initBackNavigation,
+  useBackHandler,
+} from '@/src/lib/backNavigation';
 
 // Ensures the cinematic launch animation plays strictly once on cold app launch
 let launchSplashCompleted = false;
@@ -368,6 +374,10 @@ function LiveConnectApp() {
     endedCallSummary,
     connectionState,
     callError,
+    localStreamVersion,
+    remoteStreamVersion,
+    hasRemoteVideo,
+    remoteAudioLevel,
     localVideoRef,
     remoteVideoRef,
     remoteAudioRef,
@@ -405,6 +415,7 @@ function LiveConnectApp() {
   const [profileLinkToast, setProfileLinkToast] = useState<string | null>(null);
   const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
   const [showAddFriends, setShowAddFriends] = useState(false);
+  const [addFriendsInitialRequests, setAddFriendsInitialRequests] = useState(false);
   const [isAdSupportModalOpen, setIsAdSupportModalOpen] = useState(false);
 
   useEffect(() => {
@@ -419,7 +430,6 @@ function LiveConnectApp() {
     return () => clearTimeout(timer);
   }, [profileLinkToast]);
 
-  const [addFriendsInitialRequests, setAddFriendsInitialRequests] = useState(false);
   const [showLocationPrompt, setShowLocationPrompt] = useState(false);
   const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
   const [reportingTarget, setReportingTarget] = useState<{
@@ -466,17 +476,27 @@ function LiveConnectApp() {
   const safeStartConversation = useCallback(
     async (targetId: string, targetProfile?: Profile) => {
       if (socialRelations.isBlocked(targetId)) return null;
+      const isSelfChat = Boolean(readyProfile?.id && targetId === readyProfile.id);
+      if (!isSelfChat && !socialRelations.isFriend(targetId)) {
+        setProfileLinkToast('Add each other as friends first to chat.');
+        return null;
+      }
       return startConversation(targetId, targetProfile);
     },
-    [startConversation, socialRelations.isBlocked]
+    [startConversation, socialRelations.isBlocked, socialRelations.isFriend, readyProfile?.id]
   );
 
   const safeStartCall = useCallback(
     (peer: Profile, callType: 'audio' | 'video') => {
       if (peer?.id && socialRelations.isBlocked(peer.id)) return;
+      const isSelfCall = Boolean(readyProfile?.id && peer?.id === readyProfile.id);
+      if (peer?.id && !isSelfCall && !socialRelations.isFriend(peer.id)) {
+        setProfileLinkToast('Add each other as friends first to call.');
+        return;
+      }
       startCall(peer, callType);
     },
-    [startCall, socialRelations.isBlocked]
+    [startCall, socialRelations.isBlocked, socialRelations.isFriend, readyProfile?.id]
   );
 
   const stripProfileParamFromUrl = useCallback(() => {
@@ -635,27 +655,48 @@ function LiveConnectApp() {
   );
 
   // Sync browser path & PWA shortcut query (?tab=) for routing consistency
+  const resolveTabFromPath = useCallback(
+    (path: string): TabType | null => {
+      if (path === '/app/messages') return 'messages';
+      if (path === '/app/search') return 'search';
+      if (path === '/app/calls' || path === '/app/call-history') return 'calls';
+      if (path === '/app/family') return 'family';
+      if (path === '/app/profile' || path.startsWith('/app/help') || path === '/app/subscription') {
+        return 'profile';
+      }
+      if (path === '/app' || path === '/' || path === '') return 'messages';
+      return null;
+    },
+    []
+  );
+
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const path = window.location.pathname;
       const tabParam = new URLSearchParams(window.location.search).get('tab');
 
-      if (tabParam === 'messages' || path === '/app/messages') {
+      if (tabParam === 'messages') {
         setActiveTab('messages');
-      } else if (tabParam === 'search' || path === '/app/search') {
+      } else if (tabParam === 'search') {
         setActiveTab('search');
-      } else if (tabParam === 'calls' || path === '/app/calls' || path === '/app/call-history') {
+      } else if (tabParam === 'calls') {
         setActiveTab('calls');
         markHistoryAsViewed();
-      } else if (tabParam === 'family' || path === '/app/family') {
+      } else if (tabParam === 'family') {
         setActiveTab('family');
-      } else if (tabParam === 'profile' || path === '/app/profile' || path.startsWith('/app/help') || path === '/app/subscription') {
+      } else if (tabParam === 'profile') {
         setActiveTab('profile');
-      } else if (path === '/app' || path === '/' || path === '') {
-        setActiveTab('messages');
+      } else {
+        const resolved = resolveTabFromPath(path);
+        if (resolved) {
+          setActiveTab(resolved);
+          if (resolved === 'calls') {
+            markHistoryAsViewed();
+          }
+        }
       }
     }
-  }, [markHistoryAsViewed]);
+  }, [markHistoryAsViewed, resolveTabFromPath]);
 
   const handleTabChange = (tab: TabType) => {
     const nextTab = tab === 'call-history' ? 'calls' : tab;
@@ -665,9 +706,170 @@ function LiveConnectApp() {
     }
     if (typeof window !== 'undefined' && window.history?.pushState) {
       const targetRoute = nextTab === 'messages' ? '/app' : `/app/${nextTab}`;
-      window.history.pushState({}, '', targetRoute);
+      if (window.location.pathname !== targetRoute) {
+        window.history.pushState({ __lcTab: nextTab }, '', targetRoute);
+      }
     }
   };
+
+  // Unified Back Button / Gesture State (Android APK @capacitor/app + Web popstate + Escape)
+  const [exitAppToast, setExitAppToast] = useState(false);
+  const lastRootBackAtRef = useRef(0);
+
+  useEffect(() => {
+    if (!exitAppToast) return;
+    const timer = setTimeout(() => setExitAppToast(false), 2000);
+    return () => clearTimeout(timer);
+  }, [exitAppToast]);
+
+  useEffect(() => {
+    initBackNavigation({
+      onRootBack: () => {
+        const now = Date.now();
+        if (now - lastRootBackAtRef.current < 2000) {
+          setExitAppToast(false);
+          void exitCapacitorApp();
+        } else {
+          lastRootBackAtRef.current = now;
+          setExitAppToast(true);
+        }
+      },
+      onUrlPopState: (pathname) => {
+        const resolved = resolveTabFromPath(pathname);
+        if (resolved) {
+          setActiveTab(resolved);
+          if (resolved === 'calls') {
+            markHistoryAsViewed();
+          }
+        }
+      },
+    });
+  }, [resolveTabFromPath, markHistoryAsViewed]);
+
+  // Keep active calls & incoming call screens protected from accidental Back exit
+  useBackHandler(
+    Boolean(activeCallState || incomingCall),
+    () => {
+      if (incomingCall && !activeCallState) {
+        return true;
+      }
+      return true;
+    },
+    BACK_PRIORITY.CALL_GUARD,
+    { syncHistory: false }
+  );
+
+  // Guard mandatory moderation warnings banner from accidental dismissal
+  useBackHandler(
+    Boolean(appConfig?.unreadWarnings && appConfig.unreadWarnings.length > 0),
+    () => true,
+    BACK_PRIORITY.CRITICAL_MODAL,
+    { syncHistory: false }
+  );
+
+  // Standalone public legal pages (/terms, /privacy, /delete-account)
+  const currentPathname = typeof window !== 'undefined' ? window.location.pathname : '';
+  const isStandaloneLegalPath =
+    currentPathname === '/terms' ||
+    currentPathname === '/privacy' ||
+    currentPathname === '/delete-account' ||
+    currentPathname === '/app/help/delete-account' ||
+    ((!user || (!profile && !needsOnboarding)) &&
+      (currentPathname === '/app/help/terms' || currentPathname === '/app/help/privacy'));
+
+  useBackHandler(
+    isStandaloneLegalPath,
+    () => {
+      if (typeof window !== 'undefined') {
+        window.history.pushState({}, '', '/app');
+        window.location.href = '/';
+      }
+    },
+    BACK_PRIORITY.PANEL,
+    { syncHistory: false }
+  );
+
+  // Top-level app modals & sub-screens controlled in App.tsx
+  useBackHandler(
+    Boolean(reportingTarget),
+    () => setReportingTarget(null),
+    BACK_PRIORITY.NESTED_MODAL
+  );
+  useBackHandler(
+    isRequestVerificationOpen,
+    () => setIsRequestVerificationOpen(false),
+    BACK_PRIORITY.NESTED_MODAL
+  );
+  useBackHandler(
+    isAccountStatusOpen,
+    () => setIsAccountStatusOpen(false),
+    BACK_PRIORITY.NESTED_MODAL
+  );
+  useBackHandler(
+    isQrScannerOpen,
+    () => setIsQrScannerOpen(false),
+    BACK_PRIORITY.NESTED_MODAL
+  );
+  useBackHandler(
+    isAdSupportModalOpen,
+    () => setIsAdSupportModalOpen(false),
+    BACK_PRIORITY.NESTED_MODAL
+  );
+  useBackHandler(
+    Boolean(forwardingMessage),
+    () => setForwardingMessage(null),
+    BACK_PRIORITY.MODAL
+  );
+  useBackHandler(
+    isSearchOpen,
+    () => setIsSearchOpen(false),
+    BACK_PRIORITY.MODAL
+  );
+  useBackHandler(
+    isNotificationOpen,
+    () => setIsNotificationOpen(false),
+    BACK_PRIORITY.MODAL
+  );
+  useBackHandler(
+    isSettingsOpen && !isBlockedModalOpen && !isAccountStatusOpen && !isRequestVerificationOpen && !isBubblePickerOpen,
+    () => setIsSettingsOpen(false),
+    BACK_PRIORITY.MODAL
+  );
+  useBackHandler(
+    showLocationPrompt,
+    () => {
+      setShowLocationPrompt(false);
+      if (readyProfile?.id && typeof window !== 'undefined') {
+        localStorage.setItem(`liveconnect_loc_prompt_done_${readyProfile.id}`, '1');
+      }
+    },
+    BACK_PRIORITY.MODAL
+  );
+  useBackHandler(
+    Boolean(!activeCallState && endedCallSummary && !isSettingsOpen && !isBlockedModalOpen && !isAccountStatusOpen),
+    dismissEndedCall,
+    BACK_PRIORITY.MODAL
+  );
+
+  // Open chat / family room back navigation
+  useBackHandler(
+    Boolean(readyProfile) && activeTab === 'messages' && Boolean(activeConversationId),
+    () => setActiveConversationId(null),
+    BACK_PRIORITY.CHAT_VIEW
+  );
+  useBackHandler(
+    Boolean(readyProfile) && activeTab === 'family' && Boolean(activeFamilyId),
+    () => setActiveFamilyId(null),
+    BACK_PRIORITY.CHAT_VIEW
+  );
+
+  // Non-home tab -> Messages tab (native Android / fallback without creating duplicate browser entries)
+  useBackHandler(
+    Boolean(readyProfile) && activeTab !== 'messages',
+    () => handleTabChange('messages'),
+    BACK_PRIORITY.TAB,
+    { syncHistory: false }
+  );
 
   // Prompt coarse location once per user after profile completion if enabled
   useEffect(() => {
@@ -967,6 +1169,10 @@ function LiveConnectApp() {
               setAddFriendsInitialRequests(false);
               setShowAddFriends(true);
             }}
+            onOpenFriendRequests={() => {
+              setAddFriendsInitialRequests(true);
+              setShowAddFriends(true);
+            }}
             incomingRequestsCount={socialRelations.incomingRequestsCount}
             onOpenForwardModal={(m) => setForwardingMessage(m)}
             onStartCall={safeStartCall}
@@ -985,10 +1191,11 @@ function LiveConnectApp() {
             isUserOnline={isUserOnline}
             getUserLastSeen={getUserLastSeen}
             getRelationStatus={socialRelations.getRelationStatus}
-            onFollow={socialRelations.followUser}
-            onUnfollow={socialRelations.unfollowUser}
-            onCancelRequest={socialRelations.cancelFollowRequest}
             onUnblock={socialRelations.unblockUser}
+            onSendFriendRequest={socialRelations.sendFriendRequest}
+            onCancelFriendRequest={socialRelations.cancelFriendRequest}
+            onRespondFriendRequest={socialRelations.respondFriendRequest}
+            onRemoveFriend={socialRelations.removeFriend}
             onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
             onReportUser={(peer, conversationId, reportedMessage) => {
               setReportingTarget({
@@ -1020,10 +1227,10 @@ function LiveConnectApp() {
             }}
             isUserOnline={isUserOnline}
             getRelationStatus={socialRelations.getRelationStatus}
-            getFollowStatus={socialRelations.getFollowStatus}
-            onFollow={socialRelations.followUser}
-            onUnfollow={socialRelations.unfollowUser}
-            onCancelRequest={socialRelations.cancelFollowRequest}
+            onSendFriendRequest={socialRelations.sendFriendRequest}
+            onCancelFriendRequest={socialRelations.cancelFriendRequest}
+            onRespondFriendRequest={socialRelations.respondFriendRequest}
+            onRemoveFriend={socialRelations.removeFriend}
             onReportUser={(peer) => {
               setReportingTarget({ user: peer, source: 'search' });
             }}
@@ -1098,18 +1305,6 @@ function LiveConnectApp() {
             onOpenAccountStatus={() => setIsAccountStatusOpen(true)}
             onOpenRequestVerification={() => setIsRequestVerificationOpen(true)}
             onSignOut={signOut}
-            followersCount={socialRelations.followersCount}
-            followingCount={socialRelations.followingCount}
-            fetchFollowers={socialRelations.fetchFollowersList}
-            fetchFollowing={socialRelations.fetchFollowingList}
-            getFollowStatus={socialRelations.getFollowStatus}
-            onFollow={socialRelations.followUser}
-            onUnfollow={socialRelations.unfollowUser}
-            onCancelRequest={socialRelations.cancelFollowRequest}
-            onSelectUser={(u) => {
-              setViewingProfile(u);
-              setIsProfileOpen(true);
-            }}
             isPrivate={Boolean(selfMeta?.isPrivate ?? profile?.is_private)}
             useMyLocation={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
             onUpdatePrivacySettings={updatePrivacyAndFriendSettings}
@@ -1159,6 +1354,8 @@ function LiveConnectApp() {
           callState={activeCallState}
           connectionState={connectionState}
           remoteAudioRef={remoteAudioRef}
+          remoteStreamVersion={remoteStreamVersion}
+          remoteAudioLevel={remoteAudioLevel}
           onToggleMicrophone={toggleMicrophone}
           onToggleMic={toggleMicrophone}
           onEndCall={endCall}
@@ -1173,6 +1370,9 @@ function LiveConnectApp() {
           localVideoRef={localVideoRef}
           remoteVideoRef={remoteVideoRef}
           remoteAudioRef={remoteAudioRef}
+          localStreamVersion={localStreamVersion}
+          remoteStreamVersion={remoteStreamVersion}
+          hasRemoteVideo={hasRemoteVideo}
           onToggleMicrophone={toggleMicrophone}
           onToggleMic={toggleMicrophone}
           onToggleCamera={toggleCamera}
@@ -1246,7 +1446,7 @@ function LiveConnectApp() {
           }
         }}
         onRespondFamilyInvite={respondFamilyInvite}
-        onOpenFollowRequests={() => {
+        onOpenFriendRequests={() => {
           setIsNotificationOpen(false);
           setAddFriendsInitialRequests(true);
           setShowAddFriends(true);
@@ -1290,6 +1490,12 @@ function LiveConnectApp() {
         }}
         onSearch={filteredSearchUsers}
         isUserOnline={isUserOnline}
+        currentUserId={profile?.id}
+        getRelationStatus={socialRelations.getRelationStatus}
+        onSendFriendRequest={socialRelations.sendFriendRequest}
+        onCancelFriendRequest={socialRelations.cancelFriendRequest}
+        onRespondFriendRequest={socialRelations.respondFriendRequest}
+        onRemoveFriend={socialRelations.removeFriend}
       />
 
       <ProfileModal
@@ -1331,33 +1537,17 @@ function LiveConnectApp() {
             ? socialRelations.getRelationStatus(profile.id)
             : undefined
         }
-        getFollowStatus={socialRelations.getFollowStatus}
-        onFollow={socialRelations.followUser}
-        onUnfollow={socialRelations.unfollowUser}
-        onCancelRequest={socialRelations.cancelFollowRequest}
-        fetchFollowers={socialRelations.fetchFollowersList}
-        fetchFollowing={socialRelations.fetchFollowingList}
-        followersCount={
-          viewingProfile
-            ? socialRelations.getFollowersCount(viewingProfile.id)
-            : socialRelations.followersCount
-        }
-        followingCount={
-          viewingProfile
-            ? socialRelations.getFollowingCount(viewingProfile.id)
-            : socialRelations.followingCount
-        }
-        onSelectUser={(u) => {
-          setViewingProfile(u);
-        }}
         isUserOnline={isUserOnline}
         onBlock={socialRelations.blockUser}
         onUnblock={socialRelations.unblockUser}
+        onSendFriendRequest={socialRelations.sendFriendRequest}
+        onCancelFriendRequest={socialRelations.cancelFriendRequest}
+        onRespondFriendRequest={socialRelations.respondFriendRequest}
+        onRemoveFriend={socialRelations.removeFriend}
         onReportUser={(peer) => {
           setReportingTarget({ user: peer, source: 'profile' });
         }}
         onOpenQrScanner={() => setIsQrScannerOpen(true)}
-        onRefreshUserRelations={socialRelations.refreshUserRelations}
       />
 
       <ReportUserModal
@@ -1418,19 +1608,26 @@ function LiveConnectApp() {
         onToggleFindFriends={(enabled) =>
           updatePrivacyAndFriendSettings({ findFriendsEnabled: enabled })
         }
-        followRequests={socialRelations.followRequests}
-        incomingRequestsCount={socialRelations.incomingRequestsCount}
-        onRespondFollowRequest={socialRelations.respondFollowRequest}
-        getFollowStatus={socialRelations.getFollowStatus}
-        onFollow={socialRelations.followUser}
-        onUnfollow={socialRelations.unfollowUser}
-        onCancelRequest={socialRelations.cancelFollowRequest}
         onSelectUser={(p) => {
           setViewingProfile(p);
           setIsProfileOpen(true);
         }}
-        initialShowRequests={addFriendsInitialRequests}
+        onStartChat={async (targetId, targetProfile) => {
+          setActiveTab('messages');
+          const convId = await safeStartConversation(targetId, targetProfile);
+          if (convId) {
+            setActiveConversationId(convId);
+          }
+        }}
         onOpenQrScanner={() => setIsQrScannerOpen(true)}
+        incomingRequests={socialRelations.incomingRequests}
+        incomingRequestsCount={socialRelations.incomingRequestsCount}
+        initialShowRequests={addFriendsInitialRequests}
+        getRelationStatus={socialRelations.getRelationStatus}
+        onSendFriendRequest={socialRelations.sendFriendRequest}
+        onCancelFriendRequest={socialRelations.cancelFriendRequest}
+        onRespondFriendRequest={socialRelations.respondFriendRequest}
+        onRemoveFriend={socialRelations.removeFriend}
       />
 
       <LocationPermissionPromptModal
@@ -1563,6 +1760,15 @@ function LiveConnectApp() {
         onInstall={pwa.promptInstall}
         onDismiss={pwa.dismissInstallBanner}
       />
+      {exitAppToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[120] px-4 py-2 rounded-full bg-neutral-900/95 dark:bg-neutral-100/95 text-white dark:text-neutral-900 text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 pointer-events-none animate-in fade-in duration-150"
+        >
+          {t('toast.pressBackToExit', 'Press back again to exit')}
+        </div>
+      )}
       {splashMounted && <SplashScreen isExiting={splashExiting} />}
     </>
   );

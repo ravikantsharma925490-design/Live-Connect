@@ -2,6 +2,7 @@ import React from 'react';
 import { X, Download } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface ImageViewerModalProps {
   imageUrl: string | null;
@@ -14,6 +15,8 @@ export const ImageViewerModal: React.FC<ImageViewerModalProps> = ({
   caption,
   onClose,
 }) => {
+  useBackHandler(Boolean(imageUrl), onClose, BACK_PRIORITY.TOP_OVERLAY);
+
   if (!imageUrl) return null;
 
   const resolvedImageUrl = resolveServerUrl(imageUrl);

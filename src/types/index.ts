@@ -241,8 +241,8 @@ export interface CallParticipant {
 
 
 export type NotificationType =
-  | 'follow'
-  | 'follow_back'
+  | 'friend_request'
+  | 'friend_accepted'
   | 'message'
   | 'call_audio'
   | 'call_video'
@@ -265,8 +265,6 @@ export type NotificationType =
   | 'support_reply'
   | 'verification_approved'
   | 'verification_rejected'
-  | 'follow_request'
-  | 'follow_request_accepted'
   | 'security_alert';
 
 export interface AppNotification {
@@ -282,15 +280,6 @@ export interface AppNotification {
   actor?: Profile;
 }
 
-export interface FollowRelationship {
-  id: string;
-  follower_id: string;
-  following_id: string;
-  created_at: string;
-  follower?: Profile;
-  following?: Profile;
-}
-
 export interface BlockedUser {
   id: string;
   blocker_id: string;
@@ -299,19 +288,23 @@ export interface BlockedUser {
   blocked?: Profile;
 }
 
-export type FollowState = 'none' | 'following' | 'mutual';
+export interface FriendRequestItem {
+  id: string;
+  requesterId: string;
+  targetId: string;
+  status: 'pending';
+  createdAt: string;
+  profile: Profile;
+}
 
 export interface UserRelationStatus {
-  isFollowing: boolean;
-  isFollowedBy: boolean;
-  isMutual: boolean;
-  isRequested?: boolean;
   isPrivate?: boolean;
   isBlockedByMe: boolean;
   isBlockedByThem: boolean;
   isBlocked: boolean;
-  followersCount: number;
-  followingCount: number;
+  isFriend: boolean;
+  hasSentFriendRequest: boolean;
+  hasReceivedFriendRequest: boolean;
 }
 
 export interface ActiveCallState {
@@ -604,20 +597,6 @@ export interface FriendSuggestion {
   subtitle: string | null;
 }
 
-export interface FollowRequestItem {
-  requesterId: string;
-  createdAt: string;
-  user: {
-    id: string;
-    username: string;
-    display_name: string;
-    avatar_url: string | null;
-    is_verified: boolean;
-    is_private: boolean;
-    is_online: boolean;
-  };
-}
-
 export interface ContactMatchUser {
   id: string;
   username: string;
@@ -626,8 +605,6 @@ export interface ContactMatchUser {
   is_verified: boolean;
   is_private: boolean;
   is_online: boolean;
-  is_following: boolean;
-  is_requested: boolean;
   inputIndices: number[];
 }
 

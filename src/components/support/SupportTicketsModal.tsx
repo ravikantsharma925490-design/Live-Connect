@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { X, LifeBuoy, Send, Loader2, MessageSquare, CheckCircle2, Clock } from 'lucide-react';
 import { getAuthHeaders } from '@/src/lib/authHeader';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { cn } from '@/src/lib/utils';
 
 interface TicketReply {
@@ -86,6 +87,19 @@ export const SupportTicketsModal: React.FC<SupportTicketsModalProps> = ({
     setSubject(initialSubject);
     void loadTickets();
   }, [isOpen, initialView, initialCategory, initialSubject, loadTickets]);
+
+  useBackHandler(
+    isOpen,
+    () => {
+      if (view === 'detail' || (view === 'new' && initialView !== 'new')) {
+        setView('list');
+      } else {
+        onClose();
+      }
+    },
+    BACK_PRIORITY.NESTED_MODAL,
+    { layerKey: view }
+  );
 
   if (!isOpen) return null;
 

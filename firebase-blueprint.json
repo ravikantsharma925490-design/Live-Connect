@@ -117,6 +117,37 @@
       },
       "required": ["id", "blockerId", "blockedId", "createdAt"]
     },
+    "FriendRelation": {
+      "title": "FriendRelation",
+      "description": "Mutual friendship link keyed by sorted {userA}_{userB}. Strictly private to both participants so friend counts cannot be inspected by others.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userA": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userB": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userIds": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userA", "userB", "userIds", "createdBy", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Pending friend request from requesterId to targetId. Accepting creates a mutual FriendRelation and unlocks direct chat and calls.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requesterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["pending"] },
+        "requesterDisplayName": { "type": "string", "maxLength": 80 },
+        "requesterUsername": { "type": "string", "maxLength": 32 },
+        "requesterAvatarUrl": { "type": "string", "maxLength": 1024 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "requesterId", "targetId", "status", "createdAt"]
+    },
     "Conversation": {
       "title": "Conversation",
       "description": "Authoritative direct or group conversation metadata.",
@@ -838,6 +869,14 @@
     "/blocks/{blockId}": {
       "schema": { "$ref": "#/entities/BlockRelation" },
       "description": "Block links keyed by {blockerId}_{blockedId}."
+    },
+    "/friends/{friendId}": {
+      "schema": { "$ref": "#/entities/FriendRelation" },
+      "description": "Private mutual friendship records keyed by sorted {userA}_{userB}."
+    },
+    "/friend_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Pending friend requests keyed by {requesterId}_{targetId}."
     },
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },

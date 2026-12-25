@@ -15,13 +15,16 @@ import {
   Lock,
   Sparkles,
   QrCode,
+  MessageSquare,
 } from 'lucide-react';
 import {
   ContactMatchUser,
-  FollowRequestItem,
+  FriendRequestItem,
   FriendSuggestion,
   Profile,
+  UserRelationStatus,
 } from '@/src/types';
+import { AddFriendButton, FriendActionHandlers } from '@/src/components/profile/AddFriendButton';
 import {
   dismissFriendSuggestionApi,
   fetchFriendSuggestionsApi,
@@ -35,27 +38,24 @@ import {
 import { getDialCodeForCountryName } from '@/src/lib/phoneCountries';
 import { UserAvatar } from '@/src/components/ui/UserAvatar';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
-import { FollowButton, FollowStatus } from '@/src/components/profile/FollowButton';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { cn } from '@/src/lib/utils';
 
 type FriendsTab = 'find' | 'contacts';
 
-interface AddFriendsScreenProps {
+interface AddFriendsScreenProps extends FriendActionHandlers {
   isOpen: boolean;
   onClose: () => void;
   currentUser: Profile | null;
   findFriendsEnabled: boolean;
   onToggleFindFriends: (enabled: boolean) => Promise<any>;
-  followRequests: FollowRequestItem[];
-  incomingRequestsCount: number;
-  onRespondFollowRequest: (requesterId: string, action: 'accept' | 'reject') => Promise<boolean>;
-  getFollowStatus: (userId: string) => FollowStatus;
-  onFollow: (target: Profile | string) => Promise<boolean | void>;
-  onUnfollow: (target: Profile | string) => Promise<boolean | void>;
-  onCancelRequest: (target: Profile | string) => Promise<boolean | void>;
   onSelectUser: (profile: Profile) => void;
-  initialShowRequests?: boolean;
+  onStartChat?: (userId: string, profile?: Profile) => void;
   onOpenQrScanner?: () => void;
+  incomingRequests?: FriendRequestItem[];
+  incomingRequestsCount?: number;
+  initialShowRequests?: boolean;
+  getRelationStatus?: (userId: string) => UserRelationStatus;
 }
 
 function toProfileStub(u: {
@@ -89,21 +89,24 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
   currentUser,
   findFriendsEnabled,
   onToggleFindFriends,
-  followRequests,
-  incomingRequestsCount,
-  onRespondFollowRequest,
-  getFollowStatus,
-  onFollow,
-  onUnfollow,
-  onCancelRequest,
   onSelectUser,
-  initialShowRequests = false,
+  onStartChat,
   onOpenQrScanner,
+  incomingRequests = [],
+  incomingRequestsCount = 0,
+  initialShowRequests = false,
+  getRelationStatus,
+  onSendFriendRequest,
+  onCancelFriendRequest,
+  onRespondFriendRequest,
+  onRemoveFriend,
 }) => {
   const [activeTab, setActiveTab] = useState<FriendsTab>('find');
-  const [showRequestsView, setShowRequestsView] = useState(initialShowRequests);
+  const [showRequestsView, setShowRequestsView] = useState<boolean>(initialShowRequests);
   const [menuOpen, setMenuOpen] = useState(false);
   const [togglingFindFriends, setTogglingFindFriends] = useState(false);
+  const [requestBusyId, setRequestBusyId] = useState<string | null>(null);
+  const [requestNotice, setRequestNotice] = useState<string | null>(null);
 
   // Suggestions pagination
   const [suggestions, setSuggestions] = useState<FriendSuggestion[]>([]);
@@ -113,9 +116,6 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
   const [nextOffset, setNextOffset] = useState(0);
   const [suggestionsError, setSuggestionsError] = useState<string | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-
-  // Follow request row busy map
-  const [requestBusy, setRequestBusy] = useState<Record<string, boolean>>({});
 
   // Contacts state
   const [contactsStep, setContactsStep] = useState<'prompt' | 'loading' | 'loaded' | 'error'>('prompt');
@@ -127,13 +127,35 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setShowRequestsView(initialShowRequests);
-      if (initialShowRequests) {
-        setActiveTab('find');
-      }
       setMenuOpen(false);
+      setShowRequestsView(Boolean(initialShowRequests));
+      setRequestNotice(null);
     }
   }, [isOpen, initialShowRequests]);
+
+  useEffect(() => {
+    if (!requestNotice) return;
+    const t = setTimeout(() => setRequestNotice(null), 2800);
+    return () => clearTimeout(t);
+  }, [requestNotice]);
+
+  useBackHandler(
+    isOpen && menuOpen,
+    () => setMenuOpen(false),
+    BACK_PRIORITY.TOP_OVERLAY
+  );
+
+  useBackHandler(
+    isOpen && !menuOpen && showRequestsView,
+    () => setShowRequestsView(false),
+    BACK_PRIORITY.NESTED_MODAL
+  );
+
+  useBackHandler(
+    isOpen && !menuOpen && !showRequestsView,
+    onClose,
+    BACK_PRIORITY.MODAL
+  );
 
   const loadSuggestionsPage = useCallback(
     async (offsetToLoad: number, replace: boolean) => {
@@ -184,13 +206,13 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
   );
 
   useEffect(() => {
-    if (!isOpen || activeTab !== 'find' || showRequestsView) return;
+    if (!isOpen || activeTab !== 'find') return;
     void loadSuggestionsPage(0, true);
-  }, [isOpen, activeTab, showRequestsView, findFriendsEnabled, loadSuggestionsPage]);
+  }, [isOpen, activeTab, findFriendsEnabled, loadSuggestionsPage]);
 
   // Infinite scroll observer
   useEffect(() => {
-    if (!isOpen || activeTab !== 'find' || showRequestsView || !hasMore || loadingMore || suggestionsLoading) {
+    if (!isOpen || activeTab !== 'find' || !hasMore || loadingMore || suggestionsLoading) {
       return;
     }
     const target = sentinelRef.current;
@@ -206,7 +228,7 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
     );
     observer.observe(target);
     return () => observer.disconnect();
-  }, [isOpen, activeTab, showRequestsView, hasMore, loadingMore, suggestionsLoading, nextOffset, loadSuggestionsPage]);
+  }, [isOpen, activeTab, hasMore, loadingMore, suggestionsLoading, nextOffset, loadSuggestionsPage]);
 
   if (!isOpen) return null;
 
@@ -223,16 +245,6 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
   const handleDismissSuggestion = async (targetId: string) => {
     setSuggestions((prev) => prev.filter((s) => s.id !== targetId));
     await dismissFriendSuggestionApi(targetId);
-  };
-
-  const handleRespondRequest = async (requesterId: string, action: 'accept' | 'reject') => {
-    if (requestBusy[requesterId]) return;
-    setRequestBusy((prev) => ({ ...prev, [requesterId]: true }));
-    try {
-      await onRespondFollowRequest(requesterId, action);
-    } finally {
-      setRequestBusy((prev) => ({ ...prev, [requesterId]: false }));
-    }
   };
 
   const handleAllowContacts = async () => {
@@ -341,7 +353,7 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
             <ArrowLeft className="w-5 h-5" />
           </button>
           <h1 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
-            {showRequestsView ? 'Follow Requests' : 'Add Friends'}
+            {showRequestsView ? 'Friend Requests' : 'Add Friends'}
           </h1>
         </div>
 
@@ -409,7 +421,7 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
         </div>
       </header>
 
-      {/* Two Tabs when not inside Follow Requests sub-view */}
+      {/* Two Tabs (hidden while viewing incoming Friend Requests sub-screen) */}
       {!showRequestsView && (
         <div className="shrink-0 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 px-4">
           <div className="max-w-2xl mx-auto grid grid-cols-2">
@@ -447,103 +459,142 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
       {/* Body */}
       <div className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 pb-20">
         <div className="max-w-2xl mx-auto space-y-4">
-          {/* FOLLOW REQUESTS SUB-VIEW */}
+          {requestNotice && (
+            <div className="px-4 py-2.5 rounded-2xl bg-emerald-500/12 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center gap-2">
+              <UserCheck className="w-4 h-4 shrink-0" />
+              <span>{requestNotice}</span>
+            </div>
+          )}
+
           {showRequestsView ? (
-            followRequests.length === 0 ? (
-              <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-10 text-center space-y-2">
-                <div className="w-12 h-12 rounded-2xl bg-neutral-100 dark:bg-neutral-800 text-neutral-400 flex items-center justify-center mx-auto">
-                  <UserCheck className="w-6 h-6" />
+            <div className="space-y-3">
+              {incomingRequests.length === 0 ? (
+                <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl p-10 text-center space-y-2">
+                  <div className="w-12 h-12 rounded-2xl bg-neutral-100 dark:bg-neutral-800 text-neutral-400 flex items-center justify-center mx-auto">
+                    <UserPlus className="w-6 h-6" />
+                  </div>
+                  <h3 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                    No pending friend requests
+                  </h3>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    When someone sends you a friend request, it will appear here.
+                  </p>
                 </div>
-                <h3 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                  No pending Follow Requests
-                </h3>
-                <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                  When someone requests to follow your private account, they will appear here.
-                </p>
-              </div>
-            ) : (
-              <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl divide-y divide-neutral-100 dark:divide-neutral-800 overflow-hidden">
-                {followRequests.map((req) => {
-                  const busy = Boolean(requestBusy[req.requesterId]);
-                  const profStub = toProfileStub(req.user);
-                  return (
-                    <div
-                      key={req.requesterId}
-                      className="p-3.5 sm:p-4 flex items-center justify-between gap-3"
-                    >
+              ) : (
+                <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl divide-y divide-neutral-100 dark:divide-neutral-800 overflow-hidden">
+                  {incomingRequests.map((req) => {
+                    const busyThis = requestBusyId === req.requesterId;
+                    return (
                       <div
-                        onClick={() => onSelectUser(profStub)}
-                        className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
+                        key={req.id}
+                        className="p-3.5 sm:p-4 flex items-center justify-between gap-3"
                       >
-                        <UserAvatar
-                          src={req.user.avatar_url}
-                          name={req.user.display_name}
-                          id={req.user.id}
-                          size="lg"
-                          showStatus
-                          isOnline={req.user.is_online}
-                        />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1 min-w-0">
-                            <span className="text-sm font-bold text-neutral-900 dark:text-neutral-100 truncate">
-                              {req.user.display_name}
-                            </span>
-                            {req.user.is_verified && <VerifiedBadge size="xs" />}
+                        <div
+                          onClick={() => onSelectUser(req.profile)}
+                          className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
+                        >
+                          <UserAvatar
+                            src={req.profile.avatar_url}
+                            name={req.profile.display_name}
+                            id={req.profile.id}
+                            size="lg"
+                            showStatus
+                            isOnline={req.profile.is_online}
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <span className="text-sm font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                                {req.profile.display_name}
+                              </span>
+                              {req.profile.is_verified && <VerifiedBadge size="xs" />}
+                            </div>
+                            <p className="text-xs text-neutral-500 truncate">
+                              @{req.profile.username}
+                            </p>
                           </div>
-                          <p className="text-xs text-neutral-500 truncate">@{req.user.username}</p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busyThis || !onRespondFriendRequest}
+                            onClick={async () => {
+                              if (!onRespondFriendRequest) return;
+                              setRequestBusyId(req.requesterId);
+                              try {
+                                const res = await onRespondFriendRequest(
+                                  req.requesterId,
+                                  'accept',
+                                  req.profile
+                                );
+                                if (res.success) {
+                                  setRequestNotice('You are now friends! Chat and calling unlocked.');
+                                } else if (res.error) {
+                                  setRequestNotice(res.error);
+                                }
+                              } finally {
+                                setRequestBusyId(null);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            {busyThis ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                            <span>Accept</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyThis || !onRespondFriendRequest}
+                            onClick={async () => {
+                              if (!onRespondFriendRequest) return;
+                              setRequestBusyId(req.requesterId);
+                              try {
+                                await onRespondFriendRequest(req.requesterId, 'reject', req.profile);
+                              } finally {
+                                setRequestBusyId(null);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Reject</span>
+                          </button>
                         </div>
                       </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleRespondRequest(req.requesterId, 'accept')}
-                          className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer transition-colors"
-                        >
-                          {busy ? '...' : 'Accept'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleRespondRequest(req.requesterId, 'reject')}
-                          className="px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 disabled:opacity-50 text-neutral-700 dark:text-neutral-300 text-xs font-semibold cursor-pointer transition-colors"
-                        >
-                          Reject
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           ) : activeTab === 'find' ? (
             <>
-              {/* Top Follow Requests Entry Row */}
+              {/* Friend Requests entry row (pending count badge only for signed-in user) */}
               <button
                 type="button"
                 onClick={() => setShowRequestsView(true)}
-                className="w-full p-3.5 sm:p-4 rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-800/60 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                className="w-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-700 rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-2xl bg-blue-600/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <div className="w-10 h-10 rounded-xl bg-blue-600/12 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
                     <UserPlus className="w-5 h-5" />
                   </div>
                   <div className="text-start min-w-0">
-                    <p className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                      Follow Requests
+                    <p className="text-sm font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                      Friend Requests
                     </p>
                     <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
                       {incomingRequestsCount > 0
-                        ? `${incomingRequestsCount} pending request${incomingRequestsCount === 1 ? '' : 's'}`
-                        : 'Approve or ignore incoming follow requests'}
+                        ? 'Accept requests to start chatting and calling'
+                        : 'No pending requests'}
                     </p>
                   </div>
                 </div>
-
                 <div className="flex items-center gap-2 shrink-0">
                   {incomingRequestsCount > 0 && (
-                    <span className="px-2 py-0.5 rounded-full bg-blue-600 text-white text-[11px] font-bold tabular-nums">
+                    <span className="min-w-5 h-5 px-1.5 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
                       {incomingRequestsCount > 99 ? '99+' : incomingRequestsCount}
                     </span>
                   )}
@@ -604,7 +655,6 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
                 <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl divide-y divide-neutral-100 dark:divide-neutral-800 overflow-hidden">
                   {suggestions.map((item) => {
                     const profStub = toProfileStub(item);
-                    const fStatus = getFollowStatus(item.id);
                     return (
                       <div
                         key={item.id}
@@ -639,15 +689,27 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <FollowButton
-                            currentUserId={currentUser?.id}
-                            targetUser={profStub}
-                            followStatus={fStatus}
-                            onFollow={onFollow}
-                            onUnfollow={onUnfollow}
-                            onCancelRequest={onCancelRequest}
-                            idleLabel="Add"
-                            size="sm"
+                          <AddFriendButton
+                            targetUserId={item.id}
+                            targetProfile={profStub}
+                            relationStatus={getRelationStatus ? getRelationStatus(item.id) : undefined}
+                            onSendFriendRequest={onSendFriendRequest}
+                            onCancelFriendRequest={onCancelFriendRequest}
+                            onRespondFriendRequest={onRespondFriendRequest}
+                            onRemoveFriend={onRemoveFriend}
+                            showChatWhenFriend={Boolean(onStartChat)}
+                            onOpenChat={
+                              onStartChat
+                                ? (uid, prof) => {
+                                    onStartChat(uid, prof);
+                                    onClose();
+                                  }
+                                : undefined
+                            }
+                            onAccepted={() =>
+                              setRequestNotice('You are now friends! Chat and calling unlocked.')
+                            }
+                            onError={(msg) => setRequestNotice(msg)}
                           />
                           <button
                             type="button"
@@ -765,15 +827,6 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
                       <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-3xl divide-y divide-neutral-100 dark:divide-neutral-800 overflow-hidden">
                         {filteredMatches.map((m) => {
                           const profStub = toProfileStub(m);
-                          const hookStatus = getFollowStatus(m.id);
-                          const resolvedStatus: FollowStatus =
-                            hookStatus !== 'not_following'
-                              ? hookStatus
-                              : m.is_following
-                              ? 'following'
-                              : m.is_requested
-                              ? 'requested'
-                              : 'not_following';
                           return (
                             <div
                               key={m.id}
@@ -802,16 +855,30 @@ export const AddFriendsScreen: React.FC<AddFriendsScreenProps> = ({
                                 </div>
                               </div>
 
-                              <FollowButton
-                                currentUserId={currentUser?.id}
-                                targetUser={profStub}
-                                followStatus={resolvedStatus}
-                                onFollow={onFollow}
-                                onUnfollow={onUnfollow}
-                                onCancelRequest={onCancelRequest}
-                                idleLabel="Add"
-                                size="sm"
-                              />
+                              <div className="shrink-0">
+                                <AddFriendButton
+                                  targetUserId={m.id}
+                                  targetProfile={profStub}
+                                  relationStatus={getRelationStatus ? getRelationStatus(m.id) : undefined}
+                                  onSendFriendRequest={onSendFriendRequest}
+                                  onCancelFriendRequest={onCancelFriendRequest}
+                                  onRespondFriendRequest={onRespondFriendRequest}
+                                  onRemoveFriend={onRemoveFriend}
+                                  showChatWhenFriend={Boolean(onStartChat)}
+                                  onOpenChat={
+                                    onStartChat
+                                      ? (uid, prof) => {
+                                          onStartChat(uid, prof);
+                                          onClose();
+                                        }
+                                      : undefined
+                                  }
+                                  onAccepted={() =>
+                                    setRequestNotice('You are now friends! Chat and calling unlocked.')
+                                  }
+                                  onError={(msg) => setRequestNotice(msg)}
+                                />
+                              </div>
                             </div>
                           );
                         })}

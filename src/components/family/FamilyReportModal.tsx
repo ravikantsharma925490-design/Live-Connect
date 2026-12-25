@@ -5,6 +5,7 @@ import { FAMILY_REPORT_OPTIONS, getFriendlyFamilyError } from '@/src/lib/family/
 import { submitUserReport } from '@/src/lib/reportCategories';
 import { notifyFamilyAdminsOfReportFs } from '@/src/lib/family/familyService';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { cn } from '@/src/lib/utils';
 
 interface FamilyReportModalProps {
@@ -32,7 +33,9 @@ export const FamilyReportModal: React.FC<FamilyReportModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const isFamilyReport = targetType === 'family' || !message;
-  if (!isOpen || !currentUser || !family || (!isFamilyReport && !message)) return null;
+  const isModalVisible = Boolean(isOpen && currentUser && family && (isFamilyReport || message));
+  useBackHandler(isModalVisible, onClose, BACK_PRIORITY.NESTED_MODAL);
+  if (!isModalVisible) return null;
 
   const selectedLabel =
     FAMILY_REPORT_OPTIONS.find((opt) => opt.id === selectedCategory)?.label || selectedCategory;

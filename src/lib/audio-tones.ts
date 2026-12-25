@@ -15,7 +15,7 @@ class AudioToneService {
       this.masterGain = null;
     }
     if (this.ctx.state === 'suspended') {
-      this.ctx.resume();
+      this.ctx.resume().catch(() => {});
     }
     if (!this.masterGain) {
       this.masterGain = this.ctx.createGain();
@@ -227,6 +227,13 @@ class AudioToneService {
     });
     this.activeOscillators = [];
     this.masterGain = null;
+  }
+
+  releaseForCall() {
+    this.stop();
+    if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    }
   }
 }
 

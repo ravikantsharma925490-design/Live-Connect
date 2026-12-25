@@ -73,6 +73,7 @@ import {
 import { uploadMediaToServer } from '@/src/lib/mediaUpload';
 import { UserAvatar } from '../ui/UserAvatar';
 import { cn, formatLastSeen } from '@/src/lib/utils';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 
 interface FamilyInfoDrawerModalProps {
   isOpen: boolean;
@@ -159,6 +160,43 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
   const isAdmin = role === 'admin';
   const isPrivileged = isOwner || isAdmin;
   const isMuted = membership ? isFamilyMembershipMuted(membership) : false;
+
+  const hasInnerConfirm = Boolean(
+    editingTagMember || confirmLeave || confirmClear || showMuteMenu || transferTarget || editingName
+  );
+
+  useBackHandler(
+    isOpen && hasInnerConfirm,
+    () => {
+      if (editingTagMember) {
+        setEditingTagMember(null);
+      } else if (transferTarget) {
+        setTransferTarget(null);
+      } else if (confirmLeave) {
+        setConfirmLeave(false);
+      } else if (confirmClear) {
+        setConfirmClear(false);
+      } else if (showMuteMenu) {
+        setShowMuteMenu(false);
+      } else if (editingName) {
+        setEditingName(false);
+      }
+    },
+    BACK_PRIORITY.TOP_OVERLAY
+  );
+
+  useBackHandler(
+    isOpen && !hasInnerConfirm,
+    () => {
+      if (subView !== 'main') {
+        setSubView('main');
+      } else {
+        onClose();
+      }
+    },
+    BACK_PRIORITY.MODAL,
+    { layerKey: subView }
+  );
 
   const flashBanner = (type: 'ok' | 'err', text: string) => {
     setStatusBanner({ type, text });
@@ -876,7 +914,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
           {subView === 'share-dm' && (
             <div className="space-y-3">
               <p className="text-xs text-neutral-500">
-                Only contacts who mutually follow you and are not blocked appear here.
+                Only non-blocked contacts appear here.
               </p>
               {!inviteUrl ? (
                 <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-700 dark:text-amber-300">

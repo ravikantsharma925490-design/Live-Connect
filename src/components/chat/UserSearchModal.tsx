@@ -1,18 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import { Search, X, MessageSquare, AtSign, Phone, Video } from 'lucide-react';
-import { Profile } from '@/src/types';
+import { Profile, UserRelationStatus } from '@/src/types';
+import { AddFriendButton, FriendActionHandlers } from '@/src/components/profile/AddFriendButton';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 
-interface UserSearchModalProps {
+interface UserSearchModalProps extends FriendActionHandlers {
   isOpen: boolean;
   onClose: () => void;
   onSearch: (query: string) => Promise<Profile[]>;
   onSelectUser: (userId: string, profile?: Profile) => void;
   onStartCall?: (peer: Profile, callType: 'audio' | 'video') => void;
   isUserOnline: (profile?: Profile | null) => boolean;
+  currentUserId?: string;
+  getRelationStatus?: (userId: string) => UserRelationStatus;
 }
 
 export const UserSearchModal: React.FC<UserSearchModalProps> = ({
@@ -22,6 +25,12 @@ export const UserSearchModal: React.FC<UserSearchModalProps> = ({
   onSelectUser,
   onStartCall,
   isUserOnline,
+  currentUserId,
+  getRelationStatus,
+  onSendFriendRequest,
+  onCancelFriendRequest,
+  onRespondFriendRequest,
+  onRemoveFriend,
 }) => {
   const { t } = useLanguage();
   const [query, setQuery] = useState('');
@@ -146,12 +155,20 @@ export const UserSearchModal: React.FC<UserSearchModalProps> = ({
               {results.map((u) => {
                 const online = isUserOnline(u);
                 const isSelected = selectingUserId === u.id;
+                const isSelf = Boolean(currentUserId && u.id === currentUserId);
+                const rel = getRelationStatus ? getRelationStatus(u.id) : undefined;
+                const canCommunicate = isSelf || (Boolean(rel?.isFriend) && !rel?.isBlocked);
 
                 return (
                   <div
                     key={u.id}
-                    onClick={() => handleSelect(u)}
-                    className="p-3 rounded-2xl flex items-center justify-between hover:bg-blue-50/80 dark:hover:bg-blue-950/40 bg-neutral-50/50 dark:bg-neutral-800/30 border border-neutral-200/60 dark:border-neutral-800 cursor-pointer transition-all active:scale-[0.99] group"
+                    onClick={() => {
+                      if (canCommunicate) void handleSelect(u);
+                    }}
+                    className={cn(
+                      'p-3 rounded-2xl flex items-center justify-between gap-2 bg-neutral-50/50 dark:bg-neutral-800/30 border border-neutral-200/60 dark:border-neutral-800 transition-all group',
+                      canCommunicate && 'hover:bg-blue-50/80 dark:hover:bg-blue-950/40 cursor-pointer active:scale-[0.99]'
+                    )}
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <div className="relative shrink-0">
@@ -193,49 +210,63 @@ export const UserSearchModal: React.FC<UserSearchModalProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {onStartCall && (
+                      {canCommunicate ? (
                         <>
+                          {onStartCall && !isSelf && (
+                            <>
+                              <button
+                                type="button"
+                                title={t('action.audioCall', 'Audio Call')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onStartCall(u, 'audio');
+                                }}
+                                className="p-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 text-emerald-600 dark:text-emerald-400 transition-colors cursor-pointer"
+                              >
+                                <Phone className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title={t('action.videoCall', 'Video Call')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onStartCall(u, 'video');
+                                }}
+                                className="p-2 rounded-xl bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/50 dark:hover:bg-purple-900/60 text-purple-600 dark:text-purple-400 transition-colors cursor-pointer"
+                              >
+                                <Video className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+
                           <button
                             type="button"
-                            title={t('action.audioCall', 'Audio Call')}
+                            disabled={isSelected}
                             onClick={(e) => {
                               e.stopPropagation();
-                              onStartCall(u, 'audio');
+                              void handleSelect(u);
                             }}
-                            className="p-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 text-emerald-600 dark:text-emerald-400 transition-colors cursor-pointer"
+                            className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-all hover:scale-105 active:scale-95 cursor-pointer"
                           >
-                            <Phone className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            title={t('action.videoCall', 'Video Call')}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onStartCall(u, 'video');
-                            }}
-                            className="p-2 rounded-xl bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/50 dark:hover:bg-purple-900/60 text-purple-600 dark:text-purple-400 transition-colors cursor-pointer"
-                          >
-                            <Video className="w-3.5 h-3.5" />
+                            {isSelected ? (
+                              <div className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                            ) : (
+                              <MessageSquare className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isSelected ? '...' : t('label.chat', 'Chat')}</span>
                           </button>
                         </>
+                      ) : (
+                        <AddFriendButton
+                          targetUserId={u.id}
+                          targetProfile={u}
+                          relationStatus={rel}
+                          onSendFriendRequest={onSendFriendRequest}
+                          onCancelFriendRequest={onCancelFriendRequest}
+                          onRespondFriendRequest={onRespondFriendRequest}
+                          onRemoveFriend={onRemoveFriend}
+                        />
                       )}
-
-                      <button
-                        type="button"
-                        disabled={isSelected}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSelect(u);
-                        }}
-                        className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-all hover:scale-105 active:scale-95 cursor-pointer"
-                      >
-                        {isSelected ? (
-                          <div className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                        ) : (
-                          <MessageSquare className="w-3.5 h-3.5" />
-                        )}
-                        <span>{isSelected ? '...' : t('label.chat', 'Chat')}</span>
-                      </button>
                     </div>
                   </div>
                 );

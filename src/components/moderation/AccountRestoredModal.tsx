@@ -26,7 +26,7 @@ export const AccountRestoredModal: React.FC<AccountRestoredModalProps> = ({
         <div className="space-y-2">
           <h2 className="text-xl font-bold tracking-tight">Your account has been restored</h2>
           <p className="text-sm text-neutral-600 dark:text-neutral-400 leading-relaxed">
-            Your profile, follower counts, search visibility, direct messages, and calls are active again.
+            Your profile, search visibility, direct messages, and calls are active again.
           </p>
         </div>
 

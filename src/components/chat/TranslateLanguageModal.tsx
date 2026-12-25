@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { X, Search, Languages, Check, Sparkles } from 'lucide-react';
 import { WORLD_LANGUAGES, WorldLanguage } from '@/src/lib/worldData';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
 import { cn } from '@/src/lib/utils';
 
 const REGION_OPTIONS = [
@@ -46,15 +47,12 @@ export const TranslateLanguageModal: React.FC<TranslateLanguageModalProps> = ({
       searchInputRef.current?.focus();
     }, 60);
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', handleKeyDown);
     return () => {
       clearTimeout(timer);
-      document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
+
+  useBackHandler(isOpen, onClose, BACK_PRIORITY.TOP_OVERLAY);
 
   const filteredLanguages = useMemo(() => {
     return WORLD_LANGUAGES.filter((lang) => {
