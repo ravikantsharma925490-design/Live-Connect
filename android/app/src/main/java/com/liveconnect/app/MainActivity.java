@@ -99,11 +99,7 @@ public class MainActivity extends BridgeActivity {
         }
 
         if (!wantsAudio && !wantsVideo) {
-            try {
-                request.grant(requestedResources);
-            } catch (Exception ignored) {
-                request.deny();
-            }
+            request.deny();
             return;
         }
 
@@ -140,8 +136,6 @@ public class MainActivity extends BridgeActivity {
                     == PackageManager.PERMISSION_GRANTED) {
                     approved.add(res);
                 }
-            } else {
-                approved.add(res);
             }
         }
 

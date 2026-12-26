@@ -64,7 +64,15 @@ public class AdMobInterstitialPlugin extends Plugin {
             @Override
             public void run() {
                 try {
-                    MobileAds.initialize(getContext(), new OnInitializationCompleteListener() {
+                    android.content.Context ctx = getContext();
+                    if (ctx == null) {
+                        JSObject ret = new JSObject();
+                        ret.put("success", false);
+                        ret.put("error", "Context unavailable");
+                        call.resolve(ret);
+                        return;
+                    }
+                    MobileAds.initialize(ctx, new OnInitializationCompleteListener() {
                         @Override
                         public void onInitializationComplete(@NonNull InitializationStatus initializationStatus) {
                             isSdkInitialized = true;
@@ -125,9 +133,20 @@ public class AdMobInterstitialPlugin extends Plugin {
             @Override
             public void run() {
                 try {
+                    android.content.Context ctx = getContext();
+                    if (ctx == null) {
+                        isLoading = false;
+                        if (call != null) {
+                            JSObject ret = new JSObject();
+                            ret.put("success", false);
+                            ret.put("error", "Context unavailable");
+                            call.resolve(ret);
+                        }
+                        return;
+                    }
                     AdRequest adRequest = new AdRequest.Builder().build();
                     InterstitialAd.load(
-                        getContext(),
+                        ctx,
                         adUnitId,
                         adRequest,
                         new InterstitialAdLoadCallback() {
@@ -255,6 +274,10 @@ public class AdMobInterstitialPlugin extends Plugin {
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override
             public void run() {
+                android.app.Activity activity = getActivity();
+                if (getContext() == null || (activity != null && (activity.isFinishing() || activity.isDestroyed()))) {
+                    return;
+                }
                 loadInternal(resolveAdUnitId(lastAdUnitId), null);
             }
         }, 1500);

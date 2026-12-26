@@ -42,14 +42,34 @@ export function getGoogleWebClientId(): string {
 
 export function isGoogleCancelError(err: any): boolean {
   const code = String(err?.code || '').toUpperCase();
-  const msg = String(err?.message || '').toLowerCase();
-  return (
+  const msg = String(err?.message || '').toLowerCase().trim();
+  if (
     code === 'CANCELLED' ||
     code === 'AUTH/POPUP-CLOSED-BY-USER' ||
-    code === 'AUTH/CANCELLED-POPUP-REQUEST' ||
-    msg.includes('was cancelled') ||
-    msg.includes('was canceled') ||
-    msg.includes('cancel')
+    code === 'AUTH/CANCELLED-POPUP-REQUEST'
+  ) {
+    return true;
+  }
+  if (
+    msg.includes('developer error') ||
+    msg.includes('sha-1') ||
+    msg.includes('sha1') ||
+    msg.includes('misconfigur') ||
+    msg.includes('not registered') ||
+    msg.includes('play services')
+  ) {
+    return false;
+  }
+  return (
+    msg === 'cancelled' ||
+    msg === 'canceled' ||
+    msg.includes('sign-in was cancelled') ||
+    msg.includes('sign-in was canceled') ||
+    msg.includes('user cancelled') ||
+    msg.includes('user canceled') ||
+    msg.includes('popup closed by user') ||
+    msg.includes('operation was cancelled') ||
+    msg.includes('operation was canceled')
   );
 }
 

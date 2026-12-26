@@ -1016,6 +1016,7 @@ export function useCall(currentUser?: Profile | null) {
               const nextActive = { ...currentActive, status: 'connected' as const };
               activeCallStateRef.current = nextActive;
               setActiveCallState(nextActive);
+              startDurationTimer();
               if (currentUser?.id) {
                 updateCallInHistory(currentUser.id, callId, {
                   status: 'accepted',
@@ -1026,7 +1027,7 @@ export function useCall(currentUser?: Profile | null) {
               if (isCaller) {
                 await connectToCallRoom(currentActive.call, currentActive.call.call_type === 'video');
               }
-            } else if (data.exists && ['rejected', 'ended', 'cancelled', 'missed'].includes(data.status)) {
+            } else if (data.exists && TERMINAL_CALL_STATUSES.includes(data.status)) {
               const wasConnected =
                 currentActive.status === 'connected' || (currentActive.durationSeconds || 0) > 0;
               activeCallStateRef.current = null;

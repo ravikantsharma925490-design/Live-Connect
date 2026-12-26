@@ -11,6 +11,9 @@ class AudioToneService {
   private getContext(): { ctx: AudioContext; masterGain: GainNode } {
     if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) {
+        throw new Error('AudioContext is not supported in this browser.');
+      }
       this.ctx = new AudioCtx();
       this.masterGain = null;
     }
@@ -60,6 +63,15 @@ class AudioToneService {
         osc1.stop(now + 2.0);
         osc2.stop(now + 2.0);
 
+        osc1.onended = () => {
+          this.activeOscillators = this.activeOscillators.filter((o) => o !== osc1);
+          try { osc1.disconnect(); } catch {}
+        };
+        osc2.onended = () => {
+          this.activeOscillators = this.activeOscillators.filter((o) => o !== osc2);
+          try { osc2.disconnect(); gainNode.disconnect(); } catch {}
+        };
+
         this.activeOscillators.push(osc1, osc2);
       };
 
@@ -108,6 +120,10 @@ class AudioToneService {
 
           osc.start(timeOffset);
           osc.stop(timeOffset + note.d);
+          osc.onended = () => {
+            this.activeOscillators = this.activeOscillators.filter((o) => o !== osc);
+            try { osc.disconnect(); gain.disconnect(); } catch {}
+          };
           this.activeOscillators.push(osc);
 
           timeOffset += note.d + 0.05;
@@ -214,9 +230,12 @@ class AudioToneService {
       clearInterval(this.currentInterval);
       this.currentInterval = null;
     }
-    if (this.masterGain && this.ctx && this.ctx.state !== 'closed') {
+    if (this.masterGain) {
       try {
-        this.masterGain.gain.setValueAtTime(0, this.ctx.currentTime);
+        if (this.ctx && this.ctx.state !== 'closed') {
+          this.masterGain.gain.setValueAtTime(0, this.ctx.currentTime);
+        }
+        this.masterGain.disconnect();
       } catch (e) {}
     }
     this.activeOscillators.forEach((osc) => {

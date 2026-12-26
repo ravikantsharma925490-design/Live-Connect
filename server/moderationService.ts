@@ -81,6 +81,35 @@ export interface RenderedModerationTemplate {
   emailHtml: string;
 }
 
+function escapeEmailHtml(input: unknown): string {
+  return String(input ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function resolveDefaultAppealUrl(): string {
+  const base = (
+    process.env.APP_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    'https://live-connect-qh01.onrender.com'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  if (base.includes('?')) return base;
+  return `${base}/?action=appeal`;
+}
+
+function sanitizeHrefUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    return escapeEmailHtml(trimmed);
+  }
+  return escapeEmailHtml(resolveDefaultAppealUrl());
+}
+
 export function buildModerationTemplate(params: {
   kind: 'warning' | 'restricted' | 'suspend' | 'permanent_ban' | 'restore' | 'appeal_update';
   displayName: string;
@@ -104,7 +133,7 @@ export function buildModerationTemplate(params: {
     strikeCount,
     banUntil,
     scheduledDeletionAt,
-    appealUrl = process.env.APP_URL || 'http://localhost:3000/?action=appeal',
+    appealUrl = resolveDefaultAppealUrl(),
     adminNote,
   } = params;
 
@@ -191,6 +220,20 @@ export function buildModerationTemplate(params: {
     ctaLabel = 'View Appeal Status';
   }
 
+  const safeBadgeLabel = escapeEmailHtml(badgeLabel);
+  const safeHeadline = escapeEmailHtml(headline);
+  const safeDisplayName = escapeEmailHtml(displayName || username);
+  const safeUsername = escapeEmailHtml(username);
+  const safeBodyLead = escapeEmailHtml(bodyLead);
+  const safeRuleTitle = escapeEmailHtml(ruleTitle);
+  const safeReason = escapeEmailHtml(reason);
+  const safeEndDate = formattedEndDate ? escapeEmailHtml(formattedEndDate) : null;
+  const safeDeletionDate = formattedDeletionDate ? escapeEmailHtml(formattedDeletionDate) : null;
+  const safeAdminNote = adminNote ? escapeEmailHtml(adminNote) : null;
+  const safeAppealHref = sanitizeHrefUrl(appealUrl);
+  const safeCtaLabel = escapeEmailHtml(ctaLabel);
+  const safeEmail = escapeEmailHtml(email);
+
   const emailHtml = `<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
@@ -198,21 +241,21 @@ export function buildModerationTemplate(params: {
   <div style="max-width:540px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
     <div style="padding:24px 28px;border-bottom:1px solid #f1f5f9;">
       <div style="font-size:18px;font-weight:800;color:#0f172a;letter-spacing:-0.02em;">LiveConnect Safety</div>
-      <div style="margin-top:6px;font-size:12px;font-weight:700;color:${accent};text-transform:uppercase;letter-spacing:0.06em;">${badgeLabel}</div>
+      <div style="margin-top:6px;font-size:12px;font-weight:700;color:${accent};text-transform:uppercase;letter-spacing:0.06em;">${safeBadgeLabel}</div>
     </div>
     <div style="padding:28px;">
-      <h1 style="margin:0 0 10px 0;font-size:20px;font-weight:800;color:#0f172a;">${headline}</h1>
-      <p style="margin:0 0 18px 0;font-size:14px;line-height:1.6;color:#475569;">Hi <strong>${displayName || username}</strong> (@${username}), ${bodyLead}</p>
+      <h1 style="margin:0 0 10px 0;font-size:20px;font-weight:800;color:#0f172a;">${safeHeadline}</h1>
+      <p style="margin:0 0 18px 0;font-size:14px;line-height:1.6;color:#475569;">Hi <strong>${safeDisplayName}</strong> (@${safeUsername}), ${safeBodyLead}</p>
       <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:20px;">
         <div style="font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;">Policy & Details</div>
-        <div style="margin-top:6px;font-size:14px;font-weight:700;color:#0f172a;">${ruleTitle}</div>
-        <div style="margin-top:4px;font-size:13px;color:#334155;line-height:1.5;">${reason}</div>
-        ${formattedEndDate && (kind === 'suspend' || kind === 'restricted') ? `<div style="margin-top:10px;font-size:12px;color:#0f172a;"><strong>Restriction ends:</strong> ${formattedEndDate}</div>` : ''}
-        ${formattedDeletionDate && kind === 'permanent_ban' ? `<div style="margin-top:10px;font-size:12px;color:#991b1b;"><strong>Scheduled data removal:</strong> ${formattedDeletionDate} (unless appeal approved)</div>` : ''}
-        ${adminNote ? `<div style="margin-top:10px;font-size:12px;color:#334155;"><strong>Reviewer Note:</strong> ${adminNote}</div>` : ''}
+        <div style="margin-top:6px;font-size:14px;font-weight:700;color:#0f172a;">${safeRuleTitle}</div>
+        <div style="margin-top:4px;font-size:13px;color:#334155;line-height:1.5;">${safeReason}</div>
+        ${safeEndDate && (kind === 'suspend' || kind === 'restricted') ? `<div style="margin-top:10px;font-size:12px;color:#0f172a;"><strong>Restriction ends:</strong> ${safeEndDate}</div>` : ''}
+        ${safeDeletionDate && kind === 'permanent_ban' ? `<div style="margin-top:10px;font-size:12px;color:#991b1b;"><strong>Scheduled data removal:</strong> ${safeDeletionDate} (unless appeal approved)</div>` : ''}
+        ${safeAdminNote ? `<div style="margin-top:10px;font-size:12px;color:#334155;"><strong>Reviewer Note:</strong> ${safeAdminNote}</div>` : ''}
       </div>
-      <a href="${appealUrl}" style="display:inline-block;padding:12px 22px;background-color:${kind === 'restore' ? '#0095F6' : accent};color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;border-radius:10px;">${ctaLabel}</a>
-      <p style="margin:20px 0 0 0;font-size:12px;color:#94a3b8;">Sent to ${email} · LiveConnect Trust &amp; Safety</p>
+      <a href="${safeAppealHref}" style="display:inline-block;padding:12px 22px;background-color:${kind === 'restore' ? '#0095F6' : accent};color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;border-radius:10px;">${safeCtaLabel}</a>
+      <p style="margin:20px 0 0 0;font-size:12px;color:#94a3b8;">Sent to ${safeEmail} · LiveConnect Trust &amp; Safety</p>
     </div>
   </div>
 </body>
