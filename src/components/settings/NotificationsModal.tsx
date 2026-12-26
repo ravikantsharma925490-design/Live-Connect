@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Bell,
@@ -10,6 +10,7 @@ import {
   AlertCircle,
   Sparkles,
   Info,
+  Vibrate,
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { audioTones } from '@/src/lib/audio-tones';
@@ -45,8 +46,13 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     return notificationService.isPushEnabled();
   });
 
+  const [vibrationEnabled, setVibrationEnabled] = useState<boolean>(() => {
+    return notificationService.isVibrationEnabled();
+  });
+
   const [isPlayingRingtone, setIsPlayingRingtone] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
+  const ringtoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useBackHandler(isOpen, onClose, BACK_PRIORITY.NESTED_MODAL);
 
@@ -54,16 +60,30 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     setPushNotifEnabled(notificationService.isPushEnabled());
   };
 
+  const stopRingtonePreview = () => {
+    if (ringtoneTimerRef.current) {
+      clearTimeout(ringtoneTimerRef.current);
+      ringtoneTimerRef.current = null;
+    }
+    audioTones.stop();
+    setIsPlayingRingtone(false);
+  };
+
   useEffect(() => {
     if (isOpen) {
       checkStatus();
       setStatusMessage(null);
     } else {
-      if (isPlayingRingtone) {
-        audioTones.stop();
-        setIsPlayingRingtone(false);
+      if (isPlayingRingtone || ringtoneTimerRef.current) {
+        stopRingtonePreview();
       }
     }
+    return () => {
+      if (ringtoneTimerRef.current) {
+        clearTimeout(ringtoneTimerRef.current);
+        ringtoneTimerRef.current = null;
+      }
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -73,13 +93,26 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     const nextVal = !callSoundEnabled;
     setCallSoundEnabled(nextVal);
     localStorage.setItem('liveconnect_perm_call_sound', nextVal ? 'true' : 'false');
+    if (!nextVal && isPlayingRingtone) {
+      stopRingtonePreview();
+    }
   };
 
-  // Toggle Message Alert Sound
+  // Toggle Message & Friend Notification Sound
   const handleToggleMsgSound = () => {
     const nextVal = !msgSoundEnabled;
     setMsgSoundEnabled(nextVal);
     localStorage.setItem('liveconnect_perm_msg_sound', nextVal ? 'true' : 'false');
+  };
+
+  // Toggle Vibration
+  const handleToggleVibration = () => {
+    const nextVal = !vibrationEnabled;
+    setVibrationEnabled(nextVal);
+    notificationService.setVibrationEnabled(nextVal);
+    if (nextVal) {
+      audioTones.triggerNotificationVibration();
+    }
   };
 
   // Toggle Push Notifications
@@ -172,22 +205,24 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   // Test Ringtone Sound
   const toggleTestSound = () => {
     if (isPlayingRingtone) {
-      audioTones.stop();
-      setIsPlayingRingtone(false);
+      stopRingtonePreview();
     } else {
+      if (ringtoneTimerRef.current) {
+        clearTimeout(ringtoneTimerRef.current);
+      }
       audioTones.startIncomingRingtone();
       setIsPlayingRingtone(true);
-      setTimeout(() => {
-        audioTones.stop();
-        setIsPlayingRingtone(false);
+      ringtoneTimerRef.current = setTimeout(() => {
+        stopRingtonePreview();
       }, 4000);
     }
   };
 
   const testMessageChime = () => {
-    audioTones.playMessageNotificationSound();
+    audioTones.playMessageNotificationSound(true);
+    audioTones.triggerNotificationVibration();
     setStatusMessage({
-      text: 'Message chime sound played.',
+      text: 'Notification sound & vibration played (used for messages, friend requests, and alerts).',
       type: 'info',
     });
   };
@@ -351,7 +386,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
             </button>
           </div>
 
-          {/* 3. Message Alert Sound */}
+          {/* 3. Unified Notification Sound (Messages + Friend Requests + Alerts) */}
           <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3.5 min-w-0">
               <div
@@ -367,7 +402,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                    Message Alert Tone
+                    Notification Sound
                   </h4>
                   <span
                     className={cn(
@@ -381,7 +416,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                   </span>
                 </div>
                 <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 truncate">
-                  Play gentle chime tone when new message arrives
+                  Same chime for messages, friend requests, and alerts
                 </p>
               </div>
             </div>
@@ -400,6 +435,60 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                 className={cn(
                   'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
                   msgSoundEnabled ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
+                )}
+              />
+            </button>
+          </div>
+
+          {/* 4. Vibration for Calls & Notifications */}
+          <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div
+                className={cn(
+                  'p-2.5 rounded-2xl shrink-0 transition-colors',
+                  vibrationEnabled
+                    ? 'bg-amber-500/10 text-amber-500'
+                    : 'bg-neutral-200 dark:bg-neutral-700 text-neutral-400'
+                )}
+              >
+                <Vibrate className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                    Vibration
+                  </h4>
+                  <span
+                    className={cn(
+                      'text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider',
+                      vibrationEnabled
+                        ? 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+                        : 'bg-neutral-200 text-neutral-600 dark:bg-neutral-700 dark:text-neutral-300'
+                    )}
+                  >
+                    {vibrationEnabled ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 truncate">
+                  Vibrate on incoming calls, messages, and friend alerts
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={vibrationEnabled}
+              onClick={handleToggleVibration}
+              className={cn(
+                'relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out',
+                vibrationEnabled ? 'bg-amber-500' : 'bg-neutral-300 dark:bg-neutral-700'
+              )}
+            >
+              <span
+                className={cn(
+                  'pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out',
+                  vibrationEnabled ? 'ltr:translate-x-5 rtl:-translate-x-5' : 'translate-x-0'
                 )}
               />
             </button>
@@ -455,7 +544,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                 className="p-3 rounded-2xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-800/80 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-800 dark:text-neutral-200 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
               >
                 <MessageSquare className="w-4 h-4 text-purple-500" />
-                <span>Test Message Chime</span>
+                <span>Test Notification Sound</span>
               </button>
             </div>
           </div>

@@ -47,8 +47,12 @@ const GLOBAL_DEFAULT_ICE_SERVERS: RTCConfiguration = {
     { urls: 'stun:stun4.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.services.mozilla.com' },
+    { urls: 'stun:free.expressturn.com:3478' },
     {
-      urls: 'turn:free.expressturn.com:3478',
+      urls: [
+        'turn:free.expressturn.com:3478',
+        'turn:free.expressturn.com:3478?transport=tcp',
+      ],
       username: '000000002104365271',
       credential: 'Jm1+P1ebN0sYSg6A3DHDSfciAys',
     },
@@ -69,6 +73,58 @@ const GLOBAL_DEFAULT_ICE_SERVERS: RTCConfiguration = {
 };
 
 let cachedIceConfiguration: RTCConfiguration = GLOBAL_DEFAULT_ICE_SERVERS;
+let lastIceFetchAt = 0;
+let iceFetchPromise: Promise<void> | null = null;
+
+async function refreshIceConfiguration(): Promise<void> {
+  const now = Date.now();
+  if (now - lastIceFetchAt < 5 * 60 * 1000) return;
+  if (iceFetchPromise) return iceFetchPromise;
+
+  iceFetchPromise = (async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1200);
+      const res = await fetch('/api/webrtc/ice-servers', { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) return;
+
+      const data = await res.json();
+      if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) {
+        const merged: RTCIceServer[] = [...data.iceServers];
+        const hasExpressTurn = merged.some((s) =>
+          (Array.isArray(s.urls) ? s.urls : [s.urls]).some(
+            (u) => typeof u === 'string' && u.includes('expressturn') && u.startsWith('turn')
+          )
+        );
+        if (!hasExpressTurn) {
+          const fallbackExpress = GLOBAL_DEFAULT_ICE_SERVERS.iceServers?.filter((s) =>
+            (Array.isArray(s.urls) ? s.urls : [s.urls]).some(
+              (u) => typeof u === 'string' && u.includes('expressturn')
+            )
+          );
+          if (fallbackExpress?.length) {
+            merged.push(...fallbackExpress);
+          }
+        }
+
+        cachedIceConfiguration = {
+          iceServers: merged,
+          iceCandidatePoolSize: data.iceCandidatePoolSize ?? GLOBAL_DEFAULT_ICE_SERVERS.iceCandidatePoolSize,
+          bundlePolicy: data.bundlePolicy ?? GLOBAL_DEFAULT_ICE_SERVERS.bundlePolicy,
+          rtcpMuxPolicy: data.rtcpMuxPolicy ?? GLOBAL_DEFAULT_ICE_SERVERS.rtcpMuxPolicy,
+        };
+        lastIceFetchAt = Date.now();
+      }
+    } catch {
+      // Fallback silently to GLOBAL_DEFAULT_ICE_SERVERS
+    } finally {
+      iceFetchPromise = null;
+    }
+  })();
+
+  return iceFetchPromise;
+}
 
 function serializeSdpWithinLimit(sdp: RTCSessionDescriptionInit, maxJsonLen: number): string | null {
   const type = sdp.type;
@@ -253,6 +309,11 @@ export class WebRTCP2PSession {
     this.localStream = localStream;
     this.isVideo = isVideo;
     this.isClosed = false;
+
+    await Promise.race([
+      refreshIceConfiguration(),
+      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+    ]);
 
     this.initPeerConnection();
     this.startSignalingPolling();

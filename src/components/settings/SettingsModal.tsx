@@ -19,7 +19,12 @@ import {
   Share2,
   ExternalLink,
   Palette,
+  Bell,
+  Users,
+  Bluetooth,
+  CheckCircle2,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
 import { cn } from '@/src/lib/utils';
 import { Profile, SocialMediaHandleItem } from '@/src/types';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
@@ -31,6 +36,15 @@ import { deleteFirebaseAccountDataFs } from '@/src/lib/firebase/services';
 import { getAuthHeaders } from '@/src/lib/authHeader';
 import { getCoarseCoordinatesSafe } from '@/src/lib/capacitorPlugins';
 import { syncCoarseGpsLocationApi } from '@/src/lib/friendsApi';
+import {
+  AppPermissionKey,
+  AppPermissionsMap,
+  DEFAULT_APP_PERMISSIONS,
+  checkAllAppPermissions,
+  openNativeAppSettings,
+  requestAllAppPermissions,
+  requestSingleAppPermission,
+} from '@/src/lib/appPermissions';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
 function getSafeSocialUrl(raw?: string | null): string | null {
@@ -104,6 +118,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isTestingMedia, setIsTestingMedia] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [savingPrivacy, setSavingPrivacy] = useState<string | null>(null);
+  const [appPerms, setAppPerms] = useState<AppPermissionsMap>(DEFAULT_APP_PERMISSIONS);
+  const [busyPermKey, setBusyPermKey] = useState<AppPermissionKey | 'all' | null>(null);
 
   // Delete account modal states
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -114,9 +130,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
+  const refreshLivePermissions = async () => {
+    const map = await checkAllAppPermissions();
+    setAppPerms(map);
+    if (map.microphone === 'granted') setMicEnabled(true);
+    if (map.camera === 'granted') setCamEnabled(true);
+  };
+
   useEffect(() => {
     if (isOpen) {
       if (onRefreshSocialHandles) void onRefreshSocialHandles();
+      void refreshLivePermissions();
+
+      const onVisibility = () => {
+        if (document.visibilityState === 'visible') {
+          void refreshLivePermissions();
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibility);
+      return () => document.removeEventListener('visibilitychange', onVisibility);
     } else {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
@@ -545,6 +577,114 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* App Permissions Overview & Live Controls */}
+          <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
+                  App Permissions
+                </h4>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  Manage access for calls, alerts, contacts, and Bluetooth
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={busyPermKey !== null}
+                  onClick={async () => {
+                    setBusyPermKey('all');
+                    try {
+                      const next = await requestAllAppPermissions();
+                      setAppPerms(next);
+                      if (next.microphone === 'granted') setMicEnabled(true);
+                      if (next.camera === 'granted') setCamEnabled(true);
+                    } finally {
+                      setBusyPermKey(null);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  {busyPermKey === 'all' ? 'Requesting...' : 'Allow All'}
+                </button>
+                {Capacitor.isNativePlatform() && (
+                  <button
+                    type="button"
+                    onClick={() => void openNativeAppSettings()}
+                    className="px-3 py-1.5 rounded-lg border border-neutral-300 dark:border-neutral-700 text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    App Info
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-neutral-200 dark:border-neutral-700/60 bg-neutral-50 dark:bg-neutral-800/40 divide-y divide-neutral-200/70 dark:divide-neutral-700/50">
+              {(
+                [
+                  { key: 'notifications', label: 'Notifications', desc: 'Calls & message alerts', icon: Bell, nativeOnly: false },
+                  { key: 'microphone', label: 'Microphone', desc: 'Voice & video calls', icon: Mic, nativeOnly: false },
+                  { key: 'camera', label: 'Camera', desc: 'Video calls & QR scan', icon: Video, nativeOnly: false },
+                  { key: 'contacts', label: 'Contacts', desc: 'Find friends from phonebook', icon: Users, nativeOnly: true },
+                  { key: 'location', label: 'Location', desc: 'Suggest nearby people', icon: MapPin, nativeOnly: false },
+                  { key: 'bluetooth', label: 'Bluetooth', desc: 'Wireless earbuds audio', icon: Bluetooth, nativeOnly: true },
+                ] as const
+              )
+                .filter((item) => !item.nativeOnly || Capacitor.isNativePlatform())
+                .map((item) => {
+                  const Icon = item.icon;
+                  const status = appPerms[item.key];
+                  const isGranted = status === 'granted';
+                  const isBusy = busyPermKey === item.key;
+
+                  return (
+                    <div key={item.key} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <Icon className="w-4 h-4 text-neutral-500 dark:text-neutral-400 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                            {item.label}
+                          </div>
+                          <div className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                            {item.desc}
+                          </div>
+                        </div>
+                      </div>
+
+                      {isGranted ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Allowed
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyPermKey !== null}
+                          onClick={async () => {
+                            setBusyPermKey(item.key);
+                            try {
+                              const res = await requestSingleAppPermission(item.key);
+                              setAppPerms(res.all);
+                              if (res.all.microphone === 'granted') setMicEnabled(true);
+                              if (res.all.camera === 'granted') setCamEnabled(true);
+                              if (res.status !== 'granted' && Capacitor.isNativePlatform()) {
+                                await openNativeAppSettings();
+                              }
+                            } finally {
+                              setBusyPermKey(null);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg border border-blue-600/30 bg-blue-600/10 hover:bg-blue-600/20 text-blue-600 dark:text-blue-400 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+                        >
+                          {isBusy ? '...' : status === 'denied' && Capacitor.isNativePlatform() ? 'Settings' : 'Allow'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
           </div>
 
           {/* Chat Bubble */}

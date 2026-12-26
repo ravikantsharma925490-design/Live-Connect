@@ -27,6 +27,8 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AdMobInterstitialPlugin.class);
         registerPlugin(AudioRoutePlugin.class);
+        registerPlugin(AppPermissionsPlugin.class);
+        registerPlugin(NativeNotificationsPlugin.class);
         registerPlugin(PasskeyPlugin.class);
         registerPlugin(GoogleAuthPlugin.class);
         super.onCreate(savedInstanceState);

@@ -7688,6 +7688,7 @@ app.get('/api/webrtc/ice-servers', (_req, res) => {
       { urls: 'stun:stun4.l.google.com:19302' },
       { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'stun:stun.services.mozilla.com' },
+      { urls: 'stun:free.expressturn.com:3478' },
       {
         urls: [
           'turn:openrelay.metered.ca:80',
@@ -7702,7 +7703,7 @@ app.get('/api/webrtc/ice-servers', (_req, res) => {
 
     if (customTurnUrl) {
       iceServers.unshift({
-        urls: customTurnUrl.split(','),
+        urls: customTurnUrl.split(',').map((u) => u.trim()).filter(Boolean),
         username: customTurnUser || undefined,
         credential: customTurnPass || undefined,
       });

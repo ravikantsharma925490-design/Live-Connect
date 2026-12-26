@@ -437,6 +437,7 @@ export function useConversations(
                   title: c.other_member?.display_name || 'New LiveConnect Message',
                   body: c.last_message.content || 'You have received a new message.',
                   tag: `msg-${c.id}`,
+                  category: 'message',
                   onClick: () => {
                     setActiveConversationId(c.id);
                   },

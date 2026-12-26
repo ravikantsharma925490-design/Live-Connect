@@ -224,6 +224,7 @@ export function useCall(currentUser?: Profile | null) {
     setRemoteStreamVersion((v) => v + 1);
 
     resetNativeAudioMode().catch(() => {});
+    notificationService.cancelCallNotifications();
     setConnectionState(ConnectionState.Disconnected);
   }, [clearCallTimers]);
 
@@ -559,9 +560,7 @@ export function useCall(currentUser?: Profile | null) {
               });
 
               const isCallSoundEnabled = localStorage.getItem('liveconnect_perm_call_sound') !== 'false';
-              if (isCallSoundEnabled) {
-                audioTones.startIncomingRingtone();
-              }
+              audioTones.startIncomingRingtone({ playAudio: isCallSoundEnabled });
 
               const callerName = matchedCall.caller?.display_name || 'Someone';
               notificationService.sendNotification({
@@ -569,6 +568,7 @@ export function useCall(currentUser?: Profile | null) {
                 body: `${callerName} is calling you on LiveConnect...`,
                 icon: matchedCall.caller?.avatar_url || '/icon.svg',
                 tag: `call-${matchedCall.id}`,
+                category: 'call',
               });
 
               if (matchedCall.status === 'calling') {
@@ -617,9 +617,7 @@ export function useCall(currentUser?: Profile | null) {
           });
 
           const isCallSoundEnabled = localStorage.getItem('liveconnect_perm_call_sound') !== 'false';
-          if (isCallSoundEnabled) {
-            audioTones.startIncomingRingtone();
-          }
+          audioTones.startIncomingRingtone({ playAudio: isCallSoundEnabled });
 
           const callerName = callerProfile?.display_name || 'Someone';
           notificationService.sendNotification({
@@ -627,6 +625,7 @@ export function useCall(currentUser?: Profile | null) {
             body: `${callerName} is calling you on LiveConnect...`,
             icon: callerProfile?.avatar_url || '/icon.svg',
             tag: `call-${incoming.id}`,
+            category: 'call',
           });
         }
       } else if (data.type === 'CALL_ACCEPTED') {
@@ -765,9 +764,7 @@ export function useCall(currentUser?: Profile | null) {
             });
 
             const isCallSoundEnabled = localStorage.getItem('liveconnect_perm_call_sound') !== 'false';
-            if (isCallSoundEnabled) {
-              audioTones.startIncomingRingtone();
-            }
+            audioTones.startIncomingRingtone({ playAudio: isCallSoundEnabled });
 
             const callerName = foundCall.caller?.display_name || 'Someone';
             notificationService.sendNotification({
@@ -775,6 +772,7 @@ export function useCall(currentUser?: Profile | null) {
               body: `${callerName} is calling you on LiveConnect...`,
               icon: foundCall.caller?.avatar_url || '/icon.svg',
               tag: `call-${foundCall.id}`,
+              category: 'call',
             });
 
             fetch('/api/calls/action', {
@@ -787,6 +785,7 @@ export function useCall(currentUser?: Profile | null) {
           if (Date.now() - incomingCallReceivedAtRef.current > 45000) {
             const timedOutCallId = incomingCallRef.current.id;
             audioTones.stop();
+            notificationService.cancelCallNotifications();
             setIncomingCall(null);
             updateCallInHistory(currentUser.id, timedOutCallId, {
               status: 'missed',
@@ -1335,6 +1334,7 @@ export function useCall(currentUser?: Profile | null) {
     setIncomingCall(null);
     incomingCallRef.current = null;
     audioTones.stop();
+    notificationService.cancelCallNotifications();
 
     const peer =
       callToAnswer.caller ||
@@ -1427,6 +1427,7 @@ export function useCall(currentUser?: Profile | null) {
     const callToReject = incomingCall;
     setIncomingCall(null);
     audioTones.stop();
+    notificationService.cancelCallNotifications();
     audioTones.playCallEndedSound();
 
     if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {

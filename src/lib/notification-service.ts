@@ -1,14 +1,32 @@
-import { Capacitor } from '@capacitor/core';
-import { audioTones } from './audio-tones';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+import { audioTones, isVibrationSettingEnabled } from './audio-tones';
+
+export type NotificationCategory = 'call' | 'message' | 'friend' | 'alert';
 
 export interface PushNotificationPayload {
   title: string;
   body: string;
   icon?: string;
   tag?: string;
+  category?: NotificationCategory;
+  silent?: boolean;
   data?: any;
   onClick?: () => void;
 }
+
+interface NativeNotificationsPluginInterface {
+  showNotification(options: {
+    title: string;
+    body: string;
+    category: NotificationCategory;
+    playSound: boolean;
+    vibrate: boolean;
+    tag?: string;
+  }): Promise<{ shown: boolean; id?: number }>;
+  cancelCallNotifications(): Promise<{ cancelled: boolean }>;
+}
+
+const NativeNotifications = registerPlugin<NativeNotificationsPluginInterface>('NativeNotifications');
 
 type NotificationListener = (payload: PushNotificationPayload) => void;
 
@@ -103,13 +121,31 @@ class NotificationService {
     return localStorage.getItem('liveconnect_perm_notif') === 'true';
   }
 
+  isVibrationEnabled(): boolean {
+    return isVibrationSettingEnabled();
+  }
+
+  setVibrationEnabled(enabled: boolean): void {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('liveconnect_perm_vibration', enabled ? 'true' : 'false');
+    }
+    if (!enabled) {
+      audioTones.stopVibration();
+    }
+  }
+
+  cancelCallNotifications(): void {
+    audioTones.stopVibration();
+    if (Capacitor.isNativePlatform()) {
+      NativeNotifications.cancelCallNotifications().catch(() => {});
+    }
+  }
+
   // Request permission from browser
   async requestPermission(): Promise<boolean> {
     if (typeof window === 'undefined') return false;
 
     if (!('Notification' in window)) {
-      // If Notification API is not supported (some WebView/mobile environments),
-      // we still enable in-app push notifications!
       localStorage.setItem('liveconnect_perm_notif', 'true');
       return true;
     }
@@ -120,16 +156,13 @@ class NotificationService {
         localStorage.setItem('liveconnect_perm_notif', 'true');
         return true;
       } else if (permission === 'denied') {
-        // Browser explicitly blocked notifications
         localStorage.setItem('liveconnect_perm_notif', 'false');
         return false;
       } else {
-        // Default / dismissed
         localStorage.setItem('liveconnect_perm_notif', 'false');
         return false;
       }
-    } catch (err) {
-      // In some iframe contexts, requestPermission throws. Enable in-app push as fallback.
+    } catch {
       localStorage.setItem('liveconnect_perm_notif', 'true');
       return true;
     }
@@ -142,35 +175,65 @@ class NotificationService {
     }
   }
 
-  // Send a push notification (both system/browser level and in-app heads-up)
+  // Send a push notification (in-app heads-up + native Android / browser system alert)
   async sendNotification(payload: PushNotificationPayload): Promise<boolean> {
     const isEnabled = this.isPushEnabled();
     if (!isEnabled) {
       return false;
     }
 
-    // 1. Play notification chime if message sound is enabled
-    const isMsgSound = typeof window !== 'undefined' ? localStorage.getItem('liveconnect_perm_msg_sound') !== 'false' : true;
-    if (isMsgSound) {
-      audioTones.playMessageNotificationSound();
-    }
+    const category: NotificationCategory =
+      payload.category ||
+      (payload.title.toLowerCase().includes('call') ? 'call' : 'message');
+    const isCall = category === 'call';
+    const isForeground =
+      typeof document === 'undefined' || document.visibilityState === 'visible';
+    const isMsgSoundEnabled =
+      typeof window !== 'undefined'
+        ? localStorage.getItem('liveconnect_perm_msg_sound') !== 'false'
+        : true;
+    const isCallSoundEnabled =
+      typeof window !== 'undefined'
+        ? localStorage.getItem('liveconnect_perm_call_sound') !== 'false'
+        : true;
+    const isVibeEnabled = this.isVibrationEnabled();
 
-    // 2. Trigger vibration on mobile if supported
-    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-      try {
-        navigator.vibrate([100, 50, 100]);
-      } catch {
-        // ignore
+    // 1. In-app sound & vibration (never play message chime on incoming calls!)
+    if (!payload.silent && !isCall) {
+      if (isMsgSoundEnabled && (isForeground || !Capacitor.isNativePlatform())) {
+        audioTones.playMessageNotificationSound();
+      }
+      if (isVibeEnabled && (isForeground || !Capacitor.isNativePlatform())) {
+        audioTones.triggerNotificationVibration();
       }
     }
 
-    // 3. Emit in-app Heads-up alert
+    // 2. Emit in-app Heads-up banner
     this.notifyInAppListeners(payload);
 
-    // 4. Send native browser notification
+    // 3. Native Android Notification (avoid double sound/vibration when foreground JS already plays it)
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const shouldNativeSound = !payload.silent && !isForeground && (isCall ? isCallSoundEnabled : isMsgSoundEnabled);
+        const shouldNativeVibe = !payload.silent && !isForeground && isVibeEnabled;
+        await NativeNotifications.showNotification({
+          title: payload.title,
+          body: payload.body,
+          category,
+          playSound: shouldNativeSound,
+          vibrate: shouldNativeVibe,
+          tag: payload.tag,
+        });
+        return true;
+      } catch {
+        // Fallback silently to in-app banner
+      }
+      return true;
+    }
+
+    // 4. Native Browser / PWA Notification
     if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
       try {
-        // Try ServiceWorker first for mobile & desktop consistency
         if (this.swRegistration && 'showNotification' in this.swRegistration) {
           await this.swRegistration.showNotification(payload.title, {
             body: payload.body,
@@ -182,7 +245,6 @@ class NotificationService {
           return true;
         }
 
-        // Fallback to standard new Notification
         const n = new Notification(payload.title, {
           body: payload.body,
           icon: payload.icon || '/icon.svg',

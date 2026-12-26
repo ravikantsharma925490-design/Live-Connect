@@ -46,6 +46,12 @@ import { VerifyEmailLinkScreen } from '@/src/components/auth/VerifyEmailLinkScre
 import { CompleteProfileModal } from '@/src/components/auth/CompleteProfileModal';
 import { AddFriendsScreen } from '@/src/components/friends/AddFriendsScreen';
 import { LocationPermissionPromptModal } from '@/src/components/friends/LocationPermissionPromptModal';
+import { AppPermissionsPromptModal } from '@/src/components/permissions/AppPermissionsPromptModal';
+import {
+  checkAllAppPermissions,
+  isAppPermissionsPromptDone,
+  markAppPermissionsPromptDone,
+} from '@/src/lib/appPermissions';
 import { BannedScreen } from '@/src/components/auth/BannedScreen';
 import { AccountStatusModal } from '@/src/components/moderation/AccountStatusModal';
 import { AccountRestoredModal } from '@/src/components/moderation/AccountRestoredModal';
@@ -431,6 +437,7 @@ function LiveConnectApp() {
   }, [profileLinkToast]);
 
   const [showLocationPrompt, setShowLocationPrompt] = useState(false);
+  const [showPermissionsPrompt, setShowPermissionsPrompt] = useState(false);
   const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
   const [reportingTarget, setReportingTarget] = useState<{
     user: Profile;
@@ -836,7 +843,15 @@ function LiveConnectApp() {
     BACK_PRIORITY.MODAL
   );
   useBackHandler(
-    showLocationPrompt,
+    showPermissionsPrompt,
+    () => {
+      setShowPermissionsPrompt(false);
+      markAppPermissionsPromptDone(readyProfile?.id);
+    },
+    BACK_PRIORITY.MODAL
+  );
+  useBackHandler(
+    showLocationPrompt && !showPermissionsPrompt,
     () => {
       setShowLocationPrompt(false);
       if (readyProfile?.id && typeof window !== 'undefined') {
@@ -871,23 +886,47 @@ function LiveConnectApp() {
     { syncHistory: false }
   );
 
-  // Prompt coarse location once per user after profile completion if enabled
+  // Prompt coarse location once per user after profile completion if enabled (only after main permissions prompt)
   useEffect(() => {
-    if (!readyProfile?.id || !selfMeta?.profileCompleted || !selfMeta?.useMyLocation) {
+    if (!readyProfile?.id || !selfMeta?.profileCompleted || !selfMeta?.useMyLocation || showPermissionsPrompt) {
       setShowLocationPrompt(false);
       return;
     }
     if (typeof window === 'undefined') return;
+    if (!isAppPermissionsPromptDone(readyProfile.id)) return;
     const key = `liveconnect_loc_prompt_done_${readyProfile.id}`;
     if (!localStorage.getItem(key)) {
       setShowLocationPrompt(true);
     }
-  }, [readyProfile?.id, selfMeta?.profileCompleted, selfMeta?.useMyLocation]);
+  }, [readyProfile?.id, selfMeta?.profileCompleted, selfMeta?.useMyLocation, showPermissionsPrompt]);
 
   // Splash screen state: 0-2600ms 5-phase sequence + 400ms fade-out (3000ms total), only on cold launch
   const [minSplashDone, setMinSplashDone] = useState(() => launchSplashCompleted);
   const [splashExiting, setSplashExiting] = useState(false);
   const [splashMounted, setSplashMounted] = useState(() => !launchSplashCompleted);
+
+  // First-launch / post-login unified App Permissions prompt (Allow on top, Deny below)
+  useEffect(() => {
+    if (!readyProfile?.id || !selfMeta?.profileCompleted || splashMounted) {
+      return;
+    }
+    if (isAppPermissionsPromptDone(readyProfile.id)) {
+      return;
+    }
+    let cancelled = false;
+    void checkAllAppPermissions().then((status) => {
+      if (cancelled) return;
+      const needsPrompt = Object.values(status).some((s) => s === 'prompt');
+      if (needsPrompt) {
+        setShowPermissionsPrompt(true);
+      } else {
+        markAppPermissionsPromptDone(readyProfile.id);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [readyProfile?.id, selfMeta?.profileCompleted, splashMounted]);
 
   useEffect(() => {
     if (launchSplashCompleted) return;
@@ -1630,8 +1669,21 @@ function LiveConnectApp() {
         onRemoveFriend={socialRelations.removeFriend}
       />
 
+      <AppPermissionsPromptModal
+        isOpen={showPermissionsPrompt}
+        syncLocationOnGrant={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
+        onAllowComplete={() => {
+          setShowPermissionsPrompt(false);
+          markAppPermissionsPromptDone(readyProfile?.id);
+        }}
+        onDeny={() => {
+          setShowPermissionsPrompt(false);
+          markAppPermissionsPromptDone(readyProfile?.id);
+        }}
+      />
+
       <LocationPermissionPromptModal
-        isOpen={showLocationPrompt}
+        isOpen={showLocationPrompt && !showPermissionsPrompt}
         onDismiss={() => {
           setShowLocationPrompt(false);
           if (readyProfile?.id && typeof window !== 'undefined') {

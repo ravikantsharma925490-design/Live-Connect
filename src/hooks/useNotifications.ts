@@ -79,12 +79,23 @@ export function useNotifications(
               notif.type === 'message' &&
               Boolean(notif.reference_id) &&
               Boolean(isConvMutedRef.current?.(notif.reference_id!));
-            if (!seenIdsRef.current.has(notif.id) && !notif.is_read && !isMutedMsg) {
+            if (
+              !seenIdsRef.current.has(notif.id) &&
+              !notif.is_read &&
+              !isMutedMsg &&
+              notif.type !== 'call_audio' &&
+              notif.type !== 'call_video'
+            ) {
+              const category =
+                notif.type === 'friend_request' || notif.type === 'friend_accepted'
+                  ? 'friend'
+                  : 'message';
               notificationService.sendNotification({
                 title: notif.title || 'LiveConnect Notification',
                 body: notif.message || 'You have a new update',
                 icon: notif.type === 'official_chat' ? '/icon.svg' : notif.actor?.avatar_url || '/icon.svg',
                 tag: `notif-${notif.id}`,
+                category,
               });
             }
           });
@@ -156,12 +167,23 @@ export function useNotifications(
                 notif.type === 'message' &&
                 Boolean(notif.reference_id) &&
                 Boolean(isConvMutedRef.current?.(notif.reference_id!));
-              if (!seenIdsRef.current.has(notif.id) && !notif.is_read && !isMutedMsg) {
+              if (
+                !seenIdsRef.current.has(notif.id) &&
+                !notif.is_read &&
+                !isMutedMsg &&
+                notif.type !== 'call_audio' &&
+                notif.type !== 'call_video'
+              ) {
+                const category =
+                  notif.type === 'friend_request' || notif.type === 'friend_accepted'
+                    ? 'friend'
+                    : 'message';
                 notificationService.sendNotification({
                   title: notif.title || 'LiveConnect Notification',
                   body: notif.message || 'You have a new update',
                   icon: notif.type === 'official_chat' ? '/icon.svg' : notif.actor?.avatar_url || '/icon.svg',
                   tag: `notif-${notif.id}`,
+                  category,
                 });
               }
             });
