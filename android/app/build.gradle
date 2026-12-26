@@ -16,10 +16,22 @@ android {
              ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        debug {
+            def customDebugStore = System.getenv('DEBUG_KEYSTORE_PATH')
+            if (customDebugStore != null && customDebugStore.trim().length() > 0 && file(customDebugStore).exists()) {
+                storeFile file(customDebugStore)
+                storePassword System.getenv('DEBUG_KEYSTORE_PASSWORD') ?: 'android'
+                keyAlias System.getenv('DEBUG_KEY_ALIAS') ?: 'androiddebugkey'
+                keyPassword System.getenv('DEBUG_KEY_PASSWORD') ?: 'android'
+            }
+        }
+    }
     buildTypes {
         debug {
             debuggable true
             minifyEnabled false
+            signingConfig signingConfigs.debug
         }
         release {
             minifyEnabled false

@@ -46,12 +46,46 @@ jobs:
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
         run: |
+          set -e
+          mkdir -p "$HOME/.android"
+          TARGET_KS="$HOME/.android/debug.keystore"
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+
           if [ -n "$KEYSTORE_B64" ]; then
-            mkdir -p "$HOME/.android"
-            printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-            echo "Restored fixed debug keystore."
+            CLEAN_B64="$(printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]')"
+            if ! printf '%s' "$CLEAN_B64" | base64 -d > "$TARGET_KS" 2>/dev/null; then
+              if ! printf '%s' "$CLEAN_B64" | base64 --decode --ignore-garbage > "$TARGET_KS" 2>/dev/null; then
+                echo "::error::ANDROID_DEBUG_KEYSTORE_BASE64 could not be decoded as valid Base64!"
+                exit 1
+              fi
+            fi
+
+            KS_SIZE=$(wc -c < "$TARGET_KS" | tr -d '[:space:]')
+            echo "Decoded keystore size: ${KS_SIZE} bytes"
+            if [ "$KS_SIZE" -lt 100 ]; then
+              echo "::error::Decoded debug.keystore is too small (${KS_SIZE} bytes). Check ANDROID_DEBUG_KEYSTORE_BASE64 secret value."
+              exit 1
+            fi
+
+            KEYTOOL_BIN="$(command -v keytool || true)"
+            if [ -z "$KEYTOOL_BIN" ] && [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/keytool" ]; then
+              KEYTOOL_BIN="$JAVA_HOME/bin/keytool"
+            fi
+            if [ -n "$KEYTOOL_BIN" ]; then
+              if ! LC_ALL=C "$KEYTOOL_BIN" -list -keystore "$TARGET_KS" -alias androiddebugkey -storepass android -keypass android >/dev/null 2>&1; then
+                echo "::error::Decoded debug.keystore is invalid OR its alias/password is not androiddebugkey / android!"
+                LC_ALL=C "$KEYTOOL_BIN" -list -keystore "$TARGET_KS" -storepass android 2>&1 || true
+                exit 1
+              fi
+            fi
+
+            cp "$TARGET_KS" "$GITHUB_WORKSPACE/android/app/debug.keystore"
+            echo "DEBUG_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/app/debug.keystore" >> "$GITHUB_ENV"
+            echo "KEYSTORE_SOURCE=FIXED_SECRET (${KS_SIZE} bytes)" >> "$GITHUB_ENV"
+            echo "Restored and verified fixed debug keystore."
           else
-            echo "No ANDROID_DEBUG_KEYSTORE_BASE64 secret set; Gradle will generate a debug keystore for this build."
+            echo "KEYSTORE_SOURCE=AUTO_GENERATED (Secret ANDROID_DEBUG_KEYSTORE_BASE64 is empty/not found!)" >> "$GITHUB_ENV"
+            echo "::warning::ANDROID_DEBUG_KEYSTORE_BASE64 secret was EMPTY — Gradle will generate a NEW random SHA-1/SHA-256 on this build!"
           fi
 
       - name: Build web assets & sync Capacitor Android
@@ -166,12 +200,14 @@ jobs:
             [ -z "$SHA256" ] && SHA256=$(echo "$JP_OUT" | grep -i -m1 'SHA256:' | sed -E 's/.*SHA256:[[:space:]]*//' | tr -d '\r')
           fi
 
+          echo "KEYSTORE_SOURCE=${KEYSTORE_SOURCE:-UNKNOWN}"
           echo "SHA1: ${SHA1:-NOT_FOUND}"
           echo "SHA256: ${SHA256:-NOT_FOUND}"
           {
             echo "## LiveConnect Debug APK Built"
             echo "- Backend URL: \`${VITE_API_BASE_URL}\`"
             echo "- Package: \`com.liveconnect.app\`"
+            echo "- Keystore Used: \`${KEYSTORE_SOURCE:-UNKNOWN}\`"
             echo ""
             echo "### Signing Fingerprints (Firebase: both SHA-1 & SHA-256 | Render: SHA-256 only)"
             echo '```'
