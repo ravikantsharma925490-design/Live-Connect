@@ -891,8 +891,9 @@ export function useConversations(
     }
 
     const pollInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchConversations();
-    }, 1200);
+    }, 3500);
 
     const handleLocalConvMessage = (e: any) => {
       const detail = e.detail;

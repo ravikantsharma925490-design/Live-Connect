@@ -17,6 +17,7 @@ import { cn } from '@/src/lib/utils';
 import { AppealFlowModal } from './AppealFlowModal';
 import { ModerationTemplatesModal } from './ModerationTemplatesModal';
 import { useLanguage } from '@/src/lib/LanguageContext';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 interface AccountStatusModalProps {
   isOpen: boolean;
@@ -63,22 +64,18 @@ export const AccountStatusModal: React.FC<AccountStatusModalProps> = ({
   const [confirmDeactivate, setConfirmDeactivate] = useState(false);
   const [deactivating, setDeactivating] = useState(false);
 
-  const getToken = () =>
-    typeof window !== 'undefined' ? localStorage.getItem('liveconnect_session_token') || '' : '';
-
   const fetchAccountStatus = useCallback(async () => {
-    const token = getToken();
-    if (!token) {
-      setError('Sign in with a valid LiveConnect session to view live account status.');
-      return;
-    }
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/account/status', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = await res.json();
+      const headers = await getAuthHeaders();
+      if (!headers.Authorization) {
+        setError('Sign in with a valid LiveConnect session to view live account status.');
+        setLoading(false);
+        return;
+      }
+      const res = await fetch('/api/account/status', { headers });
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json.error || 'Failed to load account status');
       setData(json);
     } catch (err: any) {
@@ -98,13 +95,14 @@ export const AccountStatusModal: React.FC<AccountStatusModalProps> = ({
   if (!isOpen) return null;
 
   const handleDownloadData = async () => {
-    const token = getToken();
-    if (!token) return;
     setDownloading(true);
+    setError(null);
     try {
-      const res = await fetch('/api/account/export-data', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const headers = await getAuthHeaders();
+      if (!headers.Authorization) {
+        throw new Error('Please sign in again to download your data.');
+      }
+      const res = await fetch('/api/account/export-data', { headers });
       if (!res.ok) throw new Error('Export failed');
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -123,24 +121,30 @@ export const AccountStatusModal: React.FC<AccountStatusModalProps> = ({
   };
 
   const handleDeactivate = async () => {
-    const token = getToken();
-    if (!token) return;
     setDeactivating(true);
+    setError(null);
     try {
+      const headers = await getAuthHeaders();
+      if (!headers.Authorization) {
+        throw new Error('Please sign in again before deactivating your account.');
+      }
       const res = await fetch('/api/account/deactivate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          ...headers,
         },
         body: JSON.stringify({ reason: 'Voluntary temporary deactivation by user.' }),
       });
+      const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const j = await res.json().catch(() => ({}));
         throw new Error(j.error || 'Failed to deactivate account');
       }
       onClose();
       if (onSignOut) await onSignOut();
+      try {
+        localStorage.removeItem('liveconnect_session_token');
+      } catch {}
     } catch (err: any) {
       setError(err?.message || 'Failed to deactivate account.');
       setDeactivating(false);

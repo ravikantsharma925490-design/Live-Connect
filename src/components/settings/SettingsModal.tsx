@@ -272,7 +272,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  // Handle Account Deletion Confirmation
   const handleConfirmDeleteAccount = async () => {
     if (deleteConfirmText.trim() !== 'DELETE') {
       setDeleteError('Please type "DELETE" exactly to confirm.');
@@ -283,8 +282,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDeleteError(null);
 
     try {
-      // Delete backend SQLite record first while auth credentials/ID token are still active
       const authHeaders = await getAuthHeaders();
+      if (!authHeaders.Authorization) {
+        throw new Error('Your session expired. Please sign in again and retry.');
+      }
+
+      // Delete backend SQLite + server-side Firestore docs while auth token is active
       const res = await fetch('/api/account/delete', {
         method: 'POST',
         headers: {
@@ -303,11 +306,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         await deleteFirebaseAccountDataFs(currentUser.id);
       }
 
-      // Account deleted successfully - clear local storage and sign out
-      localStorage.clear();
       if (onSignOut) {
         await onSignOut();
       }
+      try {
+        localStorage.clear();
+      } catch {}
 
       window.location.href = '/';
     } catch (err: any) {

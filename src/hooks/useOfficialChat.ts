@@ -193,8 +193,9 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
     }
 
     const pollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void fetchFromServer();
-    }, 4500);
+    }, 6000);
 
     const onFocus = () => {
       void fetchFromServer();

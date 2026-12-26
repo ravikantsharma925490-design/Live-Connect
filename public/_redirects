@@ -1,0 +1,9 @@
+# Cloudflare Pages alias redirects for standalone legal pages.
+# Clean URLs (/privacy, /terms, /delete-account, /child-safety) are served
+# automatically via Cloudflare Pages Pretty URLs from public/*.html.
+# Do NOT add "/* /index.html 200" here: Cloudflare Pages enables SPA fallback
+# automatically when no 404.html exists, and a catch-all triggers a loop warning.
+/privacy-policy          /privacy         301
+/terms-of-use            /terms           301
+/app/help/delete-account /delete-account  301
+/safety-standards        /child-safety    301

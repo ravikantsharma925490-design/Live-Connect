@@ -29,6 +29,7 @@ import {
   KeyRound,
   Save,
   Download,
+  Power,
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { isCapacitor } from '@/src/lib/platform';
@@ -111,7 +112,7 @@ interface SettingsPrivacyPanelProps {
   isPwaInstalled?: boolean;
   canPromptInstall?: boolean;
   onInstallApp?: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
-  onSignOut: () => void;
+  onSignOut: () => void | Promise<void>;
 }
 
 export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
@@ -171,9 +172,10 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
     onSuccess: (token: string, verifiedMethod?: 'google' | 'email') => Promise<void> | void;
   } | null>(null);
 
-  // Delete account state
+  // Delete & deactivate account state
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isDeactivating, setIsDeactivating] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -322,6 +324,9 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
     setDeleteError(null);
     try {
       const authHeaders = await getAuthHeaders();
+      if (!authHeaders.Authorization) {
+        throw new Error('Your session expired. Please sign in again and retry.');
+      }
       const res = await fetch('/api/account/delete', {
         method: 'POST',
         headers: {
@@ -339,12 +344,45 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
         await deleteFirebaseAccountDataFs(currentUser.id);
       }
 
-      localStorage.clear();
-      onSignOut();
+      await onSignOut();
+      try {
+        localStorage.clear();
+      } catch {}
       window.location.href = '/';
     } catch (err: any) {
       setDeleteError(err?.message || 'Failed to delete account. Please try again.');
       setIsDeleting(false);
+    }
+  };
+
+  const handleDeactivateAccount = async () => {
+    setIsDeactivating(true);
+    setDeleteError(null);
+    try {
+      const authHeaders = await getAuthHeaders();
+      if (!authHeaders.Authorization) {
+        throw new Error('Your session expired. Please sign in again and retry.');
+      }
+      const res = await fetch('/api/account/deactivate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({ reason: 'Voluntary temporary deactivation by user.' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to deactivate account');
+      }
+      await onSignOut();
+      try {
+        localStorage.removeItem('liveconnect_session_token');
+      } catch {}
+      window.location.href = '/';
+    } catch (err: any) {
+      setDeleteError(err?.message || 'Failed to deactivate account. Please try again.');
+      setIsDeactivating(false);
     }
   };
 
@@ -1445,7 +1483,7 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setSubView('menu')}
-                  disabled={isDeleting}
+                  disabled={isDeleting || isDeactivating}
                   className="flex-1 py-2.5 rounded-2xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 font-bold text-xs cursor-pointer"
                 >
                   Cancel
@@ -1453,11 +1491,26 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleConfirmDeleteAccount}
-                  disabled={isDeleting || deleteConfirmText.trim() !== 'DELETE'}
+                  disabled={isDeleting || isDeactivating || deleteConfirmText.trim() !== 'DELETE'}
                   className="flex-1 py-2.5 rounded-2xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   {isDeleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>Delete Forever</span>
+                </button>
+              </div>
+
+              <div className="pt-4 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  Want a break instead? Temporarily deactivate your account — your profile stays hidden until you sign back in.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleDeactivateAccount}
+                  disabled={isDeleting || isDeactivating}
+                  className="w-full py-2.5 rounded-2xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 disabled:opacity-50 text-amber-700 dark:text-amber-300 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {isDeactivating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Power className="w-3.5 h-3.5" />}
+                  <span>{isDeactivating ? 'Deactivating...' : 'Temporarily Deactivate Account'}</span>
                 </button>
               </div>
             </div>

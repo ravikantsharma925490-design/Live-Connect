@@ -61,11 +61,13 @@ export function useFamilies(userProfile: Profile | null) {
 
   const fetchingRef = useRef(false);
   const pendingRefreshRef = useRef(false);
+  const rateLimitBackoffUntilRef = useRef(0);
   const snapshotDebounceRef = useRef<number | null>(null);
   const prevUserIdRef = useRef<string | null>(userId);
 
   const refreshFamilies = useCallback(async () => {
     if (!userId) return;
+    if (Date.now() < rateLimitBackoffUntilRef.current) return;
     if (fetchingRef.current) {
       pendingRefreshRef.current = true;
       return;
@@ -101,7 +103,11 @@ export function useFamilies(userProfile: Profile | null) {
       setMemberships(sanitizedMemberships);
       setInvites(nextInvites);
       saveCachedFamilies(userId, { memberships: sanitizedMemberships, invites: nextInvites });
-    } catch {
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (err?.status === 429 || msg.includes('429') || msg.includes('rate')) {
+        rateLimitBackoffUntilRef.current = Date.now() + 30_000;
+      }
       // Retain last known list on transient errors
     } finally {
       fetchingRef.current = false;
@@ -151,14 +157,16 @@ export function useFamilies(userProfile: Profile | null) {
     setLoading(!hasCached);
     refreshFamilies();
 
+    const firebaseActive = isFirebaseSessionActive(userId);
     const interval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       refreshFamilies();
-    }, 10_000);
+    }, firebaseActive ? 60_000 : 15_000);
 
     let unsubMems: (() => void) | null = null;
     let unsubInvs: (() => void) | null = null;
 
-    if (isFirebaseSessionActive(userId)) {
+    if (firebaseActive) {
       try {
         unsubMems = onSnapshot(
           query(collection(db, 'users', userId, 'family_memberships'), where('status', 'in', ['active', 'pending'])),

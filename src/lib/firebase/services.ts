@@ -2621,8 +2621,11 @@ export async function fetchMyUserReportsFs(reporterId: string): Promise<any[]> {
   }
 }
 
-export async function deleteFirebaseAccountDataFs(userId: string): Promise<void> {
-  const path = `public_profiles/${userId}`;
+export async function deleteFirebaseAccountDataFs(
+  userId: string
+): Promise<{ authDeleted: boolean; requiresRecentLogin: boolean }> {
+  let authDeleted = false;
+  let requiresRecentLogin = false;
   try {
     const [profSnap, privSnap] = await Promise.all([
       getDoc(doc(db, 'public_profiles', userId)).catch(() => null),
@@ -2631,45 +2634,72 @@ export async function deleteFirebaseAccountDataFs(userId: string): Promise<void>
     const username = profSnap?.data()?.username;
     const phoneHash = privSnap?.data()?.phoneHash;
 
-    const batch = writeBatch(db);
-    if (username) {
-      batch.delete(doc(db, 'usernames', username));
+    // Delete each document independently so one missing/stale claim doc never aborts the entire deletion
+    const coreDeletes: Array<Promise<unknown>> = [
+      deleteDoc(doc(db, 'public_profiles', userId)),
+      deleteDoc(doc(db, 'users', userId, 'private', 'info')),
+      deleteDoc(doc(db, 'users', userId, 'security', 'two_step')),
+      deleteDoc(doc(db, 'users', userId, 'security', 'credentials')),
+    ];
+    if (username && typeof username === 'string') {
+      coreDeletes.push(deleteDoc(doc(db, 'usernames', username.toLowerCase())));
     }
     if (phoneHash) {
-      batch.delete(doc(db, 'phone_claims', String(phoneHash)));
+      coreDeletes.push(deleteDoc(doc(db, 'phone_claims', String(phoneHash))));
     }
-    batch.delete(doc(db, 'public_profiles', userId));
-    batch.delete(doc(db, 'users', userId, 'private', 'info'));
-    batch.delete(doc(db, 'users', userId, 'security', 'two_step'));
-    await batch.commit();
+    await Promise.allSettled(coreDeletes);
 
     // Clean up user notifications
     const notifSnap = await getDocs(collection(db, 'users', userId, 'notifications')).catch(() => null);
     if (notifSnap && !notifSnap.empty) {
       const nBatch = writeBatch(db);
-      notifSnap.docs.forEach((d) => nBatch.delete(d.ref));
+      notifSnap.docs.slice(0, 450).forEach((d) => nBatch.delete(d.ref));
       await nBatch.commit().catch(() => {});
     }
 
-    // Clean up pending friend requests and friendships involving this user
-    const [reqOutSnap, reqInSnap, friendSnap] = await Promise.all([
-      getDocs(query(collection(db, 'friend_requests'), where('requesterId', '==', userId))).catch(() => null),
-      getDocs(query(collection(db, 'friend_requests'), where('targetId', '==', userId))).catch(() => null),
-      getDocs(query(collection(db, 'friends'), where('userIds', 'array-contains', userId))).catch(() => null),
-    ]);
-    const relDocs = [...(reqOutSnap?.docs || []), ...(reqInSnap?.docs || []), ...(friendSnap?.docs || [])];
-    if (relDocs.length > 0) {
+    // Clean up pending friend/follow requests, friendships, follows, and blocks involving this user
+    const [reqOutSnap, reqInSnap, friendSnap, followOutSnap, followInSnap, fReqOutSnap, fReqInSnap, blockOutSnap] =
+      await Promise.all([
+        getDocs(query(collection(db, 'friend_requests'), where('requesterId', '==', userId))).catch(() => null),
+        getDocs(query(collection(db, 'friend_requests'), where('targetId', '==', userId))).catch(() => null),
+        getDocs(query(collection(db, 'friends'), where('userIds', 'array-contains', userId))).catch(() => null),
+        getDocs(query(collection(db, 'follows'), where('followerId', '==', userId))).catch(() => null),
+        getDocs(query(collection(db, 'follows'), where('followingId', '==', userId))).catch(() => null),
+        getDocs(query(collection(db, 'follow_requests'), where('requesterId', '==', userId))).catch(() => null),
+        getDocs(query(collection(db, 'follow_requests'), where('targetId', '==', userId))).catch(() => null),
+        getDocs(query(collection(db, 'blocks'), where('blockerId', '==', userId))).catch(() => null),
+      ]);
+    const relDocs = [
+      ...(reqOutSnap?.docs || []),
+      ...(reqInSnap?.docs || []),
+      ...(friendSnap?.docs || []),
+      ...(followOutSnap?.docs || []),
+      ...(followInSnap?.docs || []),
+      ...(fReqOutSnap?.docs || []),
+      ...(fReqInSnap?.docs || []),
+      ...(blockOutSnap?.docs || []),
+    ];
+    for (let i = 0; i < relDocs.length; i += 400) {
       const relBatch = writeBatch(db);
-      relDocs.forEach((d) => relBatch.delete(d.ref));
+      relDocs.slice(i, i + 400).forEach((d) => relBatch.delete(d.ref));
       await relBatch.commit().catch(() => {});
     }
 
     if (auth.currentUser && auth.currentUser.uid === userId) {
-      await deleteUser(auth.currentUser).catch(() => {});
+      try {
+        await deleteUser(auth.currentUser);
+        authDeleted = true;
+      } catch (authErr: any) {
+        if (authErr?.code === 'auth/requires-recent-login') {
+          requiresRecentLogin = true;
+        }
+        console.warn('[deleteFirebaseAccountDataFs] deleteUser warning:', authErr?.code || authErr?.message);
+      }
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
+  } catch (err: any) {
+    console.warn('[deleteFirebaseAccountDataFs] cleanup warning:', err?.message || err);
   }
+  return { authDeleted, requiresRecentLogin };
 }
 
 export async function setDisappearingMessagesFs(params: {

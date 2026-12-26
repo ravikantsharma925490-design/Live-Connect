@@ -1153,13 +1153,23 @@ export function useAuth() {
     });
 
     // Live status check every 30s (immediate logout across devices + auto-restore detection)
+    let banCheckInFlight = false;
+    let banCheckBackoffUntil = 0;
     const banCheckInterval = setInterval(async () => {
+      if (banCheckInFlight || Date.now() < banCheckBackoffUntil) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      banCheckInFlight = true;
+      try {
       if (auth.currentUser) {
         try {
           const idToken = await auth.currentUser.getIdToken().catch(() => auth.currentUser?.uid || '');
           const rawBanRes = await fetch('/api/auth/check-ban-status', {
             headers: buildAuthHeaders(idToken),
           });
+          if (rawBanRes.status === 429) {
+            banCheckBackoffUntil = Date.now() + 60_000;
+            return;
+          }
           syncRefreshedSessionToken(rawBanRes);
           if (rawBanRes.status === 401) {
             const errBody = await rawBanRes.json().catch(() => null);
@@ -1215,6 +1225,10 @@ export function useAuth() {
           await refreshProfile();
           return;
         }
+        if (res.status === 429) {
+          banCheckBackoffUntil = Date.now() + 60_000;
+          return;
+        }
         const banStatus = await res.json();
 
         if (banStatus?.banned) {
@@ -1226,6 +1240,9 @@ export function useAuth() {
           setRestoredNoticePending(true);
         }
       } catch {}
+      } finally {
+        banCheckInFlight = false;
+      }
     }, 30000);
 
     return () => {

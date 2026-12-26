@@ -200,14 +200,16 @@ export function usePresence(currentUserId?: string) {
     } else {
       fetchOnlinePresence();
       pollInterval = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         fetchOnlinePresence();
-      }, 8000);
+      }, 10000);
     }
 
-    // 2. Heartbeat interval every 20 seconds
+    // 2. Heartbeat interval every 25 seconds (visibilitychange handles hidden/visible transitions)
     const heartbeatInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       sendOnlineHeartbeat(currentUserId);
-    }, 20000);
+    }, 25000);
 
     // 3. Tick timer every 10 seconds to auto-expire stale heartbeats
     const tickInterval = setInterval(() => {

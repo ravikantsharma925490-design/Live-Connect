@@ -561,8 +561,9 @@ export function useCallHistory(currentUserId?: string) {
     window.addEventListener('storage', handleStorage);
 
     const pollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchHistory();
-    }, 2500);
+    }, 4500);
 
     return () => {
       clearInterval(pollTimer);

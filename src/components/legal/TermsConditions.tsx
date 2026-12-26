@@ -32,7 +32,7 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
   onOpenContactSupport,
 }) => {
   const [activeSectionId, setActiveSectionId] = useState<string>('introduction');
-  const lastUpdatedDate = 'December 4, 2026';
+  const lastUpdatedDate = 'December 26, 2026';
 
   const tableOfContents = [
     { id: 'introduction', label: '1. Introduction', icon: FileText },
@@ -55,7 +55,8 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
     { id: 'account-deletion', label: '18. Account Deletion', icon: Trash2 },
     { id: 'changes-terms', label: '19. Changes to Terms', icon: FileText },
     { id: 'family-group-rules', label: '20. Family Group Rules', icon: Users },
-    { id: 'contact-us', label: '21. Contact Us', icon: Mail },
+    { id: 'store-distribution', label: '21. Store Distribution & Child Safety', icon: Shield },
+    { id: 'contact-us', label: '22. Contact Us', icon: Mail },
   ];
 
   const scrollToSection = (id: string) => {
@@ -489,7 +490,7 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  You may stop using the Application at any time. You can permanently delete your account from <strong>Settings &rarr; Delete Account</strong>, via our public account deletion page (<code>/app/help/delete-account</code>), or by submitting a request through <strong>Help Center &rarr; Contact Support</strong>. Upon account deletion, your right to access the service terminates immediately.
+                  You may stop using the Application at any time. You can permanently delete your account from <strong>Settings &rarr; Delete Account</strong>, via our public account deletion page (<a href="/delete-account" className="text-indigo-600 dark:text-indigo-400 underline font-semibold">/delete-account</a>), or by submitting a request through <strong>Help Center &rarr; Contact Support</strong>. Upon account deletion, your right to access the service terminates immediately.
                 </p>
               </div>
             </section>
@@ -530,12 +531,30 @@ export const TermsConditions: React.FC<TermsConditionsProps> = ({
               </div>
             </section>
 
-            {/* Section 21: Contact Us */}
+            {/* Section 21: Store Distribution, UGC Moderation & Child Safety */}
+            <section id="store-distribution" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
+              <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
+                <Shield className="w-5 h-5" />
+                <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
+                  21. Child Safety (CSAE), UGC Moderation &amp; Store Distribution
+                </h3>
+              </div>
+              <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
+                <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
+                  <li><strong>Zero-Tolerance Child Safety (CSAE / CSAM):</strong> Any content, solicitation, or behavior involving child sexual exploitation or abuse is strictly forbidden. Confirmed violations result in immediate permanent account termination and reporting to applicable legal authorities. See <a href="/child-safety" className="text-indigo-600 dark:text-indigo-400 underline font-semibold">/child-safety</a>.</li>
+                  <li><strong>User-Generated Content (UGC) Moderation:</strong> Users can block abusive contacts and submit reports directly inside chats, profiles, and Family Groups. Our moderation team reviews reported content promptly and removes offending content or bans violating accounts.</li>
+                  <li><strong>Official Distribution Channels:</strong> LiveConnect (<code>com.liveconnect.app</code>) is distributed officially via Google Play Store, Microsoft Store (Web/PWA), and Uptodown. Only download unmodified builds from these official sources. Store operators are not responsible for maintenance or support of LiveConnect unless expressly required by law.</li>
+                  <li><strong>Privacy Policy:</strong> Your use of LiveConnect is also governed by our <a href="/privacy" className="text-indigo-600 dark:text-indigo-400 underline font-semibold">Privacy Policy (/privacy)</a>.</li>
+                </ul>
+              </div>
+            </section>
+
+            {/* Section 22: Contact Us */}
             <section id="contact-us" className="p-6 md:p-8 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
               <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
                 <Mail className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  21. Contact Us &amp; Inquiries
+                  22. Contact Us &amp; Inquiries
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-3">

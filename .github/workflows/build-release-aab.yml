@@ -87,10 +87,10 @@ jobs:
       - name: Build web assets & sync Capacitor Android
         run: npm run build:android
 
-      - name: Setup Gradle 8.14.3
+      - name: Setup Gradle 8.14.9
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.14.3'
+          gradle-version: '8.14.9'
 
       - name: Ensure google-services.json exists
         env:

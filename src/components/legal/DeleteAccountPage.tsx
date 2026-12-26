@@ -40,7 +40,7 @@ export const DeleteAccountPage: React.FC<DeleteAccountPageProps> = ({ onBack }) 
           <div className="space-y-1">
             <h2 className="text-sm font-bold text-red-200">Permanent Account & Data Erasure</h2>
             <p className="text-xs text-red-300/80 leading-relaxed">
-              In accordance with Google Play and Apple App Store User Data Policies, LiveConnect provides full self-service in-app account deletion as well as web-based deletion requests. Deleting your account is permanent and cannot be reversed.
+              In accordance with Google Play Store, Microsoft Store, and Uptodown user data requirements, LiveConnect provides full self-service in-app account deletion as well as web and email deletion requests. Deleting your account is permanent and cannot be reversed.
             </p>
           </div>
         </div>
@@ -155,8 +155,13 @@ export const DeleteAccountPage: React.FC<DeleteAccountPageProps> = ({ onBack }) 
       </main>
 
       {/* Footer */}
-      <footer className="border-t border-neutral-800 py-6 text-center text-xs text-neutral-500">
-        LiveConnect Security & Privacy Team • All Rights Reserved
+      <footer className="border-t border-neutral-800 py-6 text-center text-xs text-neutral-500 space-y-2">
+        <div className="flex flex-wrap items-center justify-center gap-4">
+          <a href="/privacy" className="text-blue-400 hover:underline">Privacy Policy</a>
+          <a href="/terms" className="text-blue-400 hover:underline">Terms of Use</a>
+          <a href="/child-safety" className="text-blue-400 hover:underline">Child Safety Standards</a>
+        </div>
+        <p>LiveConnect (com.liveconnect.app) • Security &amp; Privacy Team • © 2026 LiveConnect</p>
       </footer>
     </div>
   );

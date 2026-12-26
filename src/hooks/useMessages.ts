@@ -942,7 +942,13 @@ export function useMessages(
       };
     }
 
+    let msgPollInFlight = false;
+    let msgBackoffUntil = 0;
+
     const pollInterval = setInterval(() => {
+      if (msgPollInFlight || Date.now() < msgBackoffUntil) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      msgPollInFlight = true;
       const currentCandidateIds = getCandidateConvIds();
       void (async () => {
         try {
@@ -957,6 +963,10 @@ export function useMessages(
               otherUserId: conversationObjRef.current?.other_member?.id,
             }),
           });
+          if (res.status === 429) {
+            msgBackoffUntil = Date.now() + 10_000;
+            return;
+          }
           const json = res.ok ? await res.json() : null;
           if (json?.typingUserIds) {
             applyServerTyping(json.typingUserIds);
@@ -1057,9 +1067,13 @@ export function useMessages(
               clearTyping();
             }
           }
-        } catch {}
+        } catch {
+          // ignore
+        } finally {
+          msgPollInFlight = false;
+        }
       })();
-    }, 1200);
+    }, 2500);
 
     return () => {
       clearInterval(pollInterval);

@@ -15,20 +15,62 @@ export function isRelativeServerPath(value: string): boolean {
 
 const DEFAULT_NATIVE_API_BASE_URL = 'https://live-connect-qh01.onrender.com';
 
-export function getNativeApiBaseUrl(): string {
+const LOCAL_PREVIEW_HOST_SUFFIXES = ['.run.app'] as const;
+
+function isLocalOrPreviewHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '[::1]' ||
+    lower.endsWith('.localhost')
+  ) {
+    return true;
+  }
+  return LOCAL_PREVIEW_HOST_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+function normalizeHttpOrigin(value: string): string | null {
+  const trimmed = value.trim().replace(/\/+$/, '');
+  if (!trimmed || (!trimmed.startsWith('https://') && !trimmed.startsWith('http://'))) {
+    return null;
+  }
   try {
-    if (!Capacitor.isNativePlatform()) {
-      return '';
+    const parsed = new URL(trimmed);
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function getNativeApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const validOrigin = normalizeHttpOrigin(raw);
+
+  try {
+    if (Capacitor.isNativePlatform()) {
+      return validOrigin ? raw : DEFAULT_NATIVE_API_BASE_URL;
     }
   } catch {
+    // Fall through to web check
+  }
+
+  // On web builds hosted separately from the Express API (e.g., Cloudflare Pages),
+  // route /api and /uploads requests to VITE_API_BASE_URL. Keep same-origin relative
+  // paths on local dev servers, AI Studio preview hosts, and when served from the API origin itself.
+  if (!validOrigin || typeof window === 'undefined' || !window.location) {
     return '';
   }
 
-  const raw = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (raw && (raw.startsWith('https://') || raw.startsWith('http://'))) {
-    return raw;
+  if (isLocalOrPreviewHost(window.location.hostname)) {
+    return '';
   }
-  return DEFAULT_NATIVE_API_BASE_URL;
+
+  if (validOrigin === window.location.origin) {
+    return '';
+  }
+
+  return raw;
 }
 
 export function resolveServerUrl<T extends string | null | undefined>(url: T): T {

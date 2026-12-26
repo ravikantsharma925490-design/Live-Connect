@@ -725,8 +725,15 @@ export function useCall(currentUser?: Profile | null) {
       window.addEventListener('storage', handleStorageEvent);
     }
 
+    let incomingPollInFlight = false;
+    let incomingBackoffUntil = 0;
+
     const incomingPollInterval = setInterval(async () => {
       if (activeCallStateRef.current) return;
+      if (incomingPollInFlight) return;
+      if (Date.now() < incomingBackoffUntil) return;
+      if (!incomingCallRef.current && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      incomingPollInFlight = true;
       try {
         let foundCall: Call | null = null;
 
@@ -739,6 +746,11 @@ export function useCall(currentUser?: Profile | null) {
             deviceId: getClientDeviceId(),
           }),
         });
+
+        if (res.status === 429) {
+          incomingBackoffUntil = Date.now() + 10_000;
+          return;
+        }
 
         if (res.ok) {
           const data = await res.json();
@@ -822,8 +834,10 @@ export function useCall(currentUser?: Profile | null) {
         }
       } catch {
         // network polling fallback
+      } finally {
+        incomingPollInFlight = false;
       }
-    }, 250);
+    }, 1500);
 
     return () => {
       clearInterval(incomingPollInterval);
@@ -989,13 +1003,23 @@ export function useCall(currentUser?: Profile | null) {
       };
     }
 
+    let statusPollInFlight = false;
+    let statusBackoffUntil = 0;
+
     const statusInterval = setInterval(async () => {
+      if (statusPollInFlight) return;
+      if (Date.now() < statusBackoffUntil) return;
+      statusPollInFlight = true;
       try {
         const res = await fetch('/api/calls/status', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ callId }),
         });
+        if (res.status === 429) {
+          statusBackoffUntil = Date.now() + 8_000;
+          return;
+        }
         if (!res.ok) return;
         const data = await res.json();
 
@@ -1089,8 +1113,10 @@ export function useCall(currentUser?: Profile | null) {
         }
       } catch {
         // ignore
+      } finally {
+        statusPollInFlight = false;
       }
-    }, 250);
+    }, 1200);
 
     return () => {
       clearInterval(statusInterval);

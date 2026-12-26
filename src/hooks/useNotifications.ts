@@ -218,8 +218,9 @@ export function useNotifications(
     }
 
     const pollInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchNotifications();
-    }, 2500);
+    }, 4000);
 
     return () => {
       clearInterval(pollInterval);

@@ -34,9 +34,13 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
   const lastMarkedIdsKeyRef = useRef<string>('');
   const isUnavailableRef = useRef(false);
   const hasInitializedHasMoreRef = useRef(false);
+  const detailInFlightRef = useRef(false);
+  const detailBackoffUntilRef = useRef(0);
 
   const loadDetailAndMessages = useCallback(async () => {
     if (!familyId || !userId) return;
+    if (detailInFlightRef.current || Date.now() < detailBackoffUntilRef.current) return;
+    detailInFlightRef.current = true;
     try {
       const detail = await getFamilyDetail(userId, familyId);
       isUnavailableRef.current = false;
@@ -63,6 +67,9 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
       }
     } catch (err: any) {
       const msgLower = String(err?.message || '').toLowerCase();
+      if (err?.status === 429 || msgLower.includes('429') || msgLower.includes('rate')) {
+        detailBackoffUntilRef.current = Date.now() + 20_000;
+      }
       if (err?.code === 'FAMILY_REMOVED' || msgLower.includes('removed')) {
         isUnavailableRef.current = true;
         setRemovedNotice(err?.message || 'You were removed from this Family.');
@@ -75,6 +82,7 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
         );
       }
     } finally {
+      detailInFlightRef.current = false;
       setLoading(false);
     }
   }, [familyId, userId]);
@@ -101,7 +109,8 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
     let unsubFamily: (() => void) | null = null;
     let pollTimer: number | null = null;
 
-    if (isFirebaseSessionActive(userId)) {
+    const firebaseActive = isFirebaseSessionActive(userId);
+    if (firebaseActive) {
       try {
         unsubFamily = onSnapshot(
           doc(db, 'families', familyId),
@@ -119,10 +128,11 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
     }
 
     pollTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (!isUnavailableRef.current) {
         loadDetailAndMessages();
       }
-    }, 4500);
+    }, firebaseActive ? 30_000 : 8000);
 
     return () => {
       if (unsubFamily) unsubFamily();
@@ -170,13 +180,23 @@ export function useFamilyChat(familyId: string | null, userProfile: Profile | nu
     }
 
     let cancelled = false;
+    let typingInFlight = false;
     const pollTyping = async () => {
-      const list = await fetchFamilyTypingUsers(userId, family);
-      if (!cancelled) setTypingUsers(list);
+      if (typingInFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      typingInFlight = true;
+      try {
+        const list = await fetchFamilyTypingUsers(userId, family);
+        if (!cancelled) setTypingUsers(list);
+      } catch {
+        // ignore transient errors
+      } finally {
+        typingInFlight = false;
+      }
     };
 
     pollTyping();
-    const timer = window.setInterval(pollTyping, 2500);
+    const timer = window.setInterval(pollTyping, 4000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);

@@ -32,27 +32,28 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
   onOpenContactSupport,
 }) => {
   const [activeSectionId, setActiveSectionId] = useState<string>('intro');
-  const lastUpdatedDate = 'December 15, 2026';
+  const lastUpdatedDate = 'December 26, 2026';
 
   const tableOfContents = [
     { id: 'introduction', label: '1. Introduction', icon: FileText },
     { id: 'information-collected', label: '2. Information We Collect', icon: Eye },
     { id: 'how-we-use', label: '3. How We Use Information', icon: Sparkles },
     { id: 'messages-calls', label: '4. Messages & Calls', icon: Video },
-    { id: 'camera-mic', label: '5. Camera & Microphone Permissions', icon: Mic },
+    { id: 'camera-mic', label: '5. App Permissions', icon: Mic },
     { id: 'data-storage', label: '6. Data Storage', icon: Database },
     { id: 'data-sharing', label: '7. Data Sharing', icon: Share2 },
     { id: 'data-security', label: '8. Data Security', icon: Lock },
     { id: 'data-retention', label: '9. Data Retention', icon: Calendar },
     { id: 'account-deletion', label: '10. Account & Data Deletion', icon: Trash2 },
     { id: 'user-rights', label: '11. User Rights', icon: UserCheck },
-    { id: 'children-privacy', label: '12. Children’s Privacy', icon: AlertTriangle },
+    { id: 'children-privacy', label: '12. Age & Child Safety', icon: AlertTriangle },
     { id: 'cookies-analytics', label: '13. Cookies & Local Storage', icon: Server },
     { id: 'third-party', label: '14. Third-Party Services', icon: ExternalLink },
     { id: 'advertising', label: '15. Advertising', icon: Sparkles },
     { id: 'changes-policy', label: '16. Changes to Privacy Policy', icon: FileText },
     { id: 'family-groups', label: '17. Family Groups Privacy', icon: Users },
-    { id: 'contact-us', label: '18. Contact Us', icon: Mail },
+    { id: 'store-compliance', label: '18. Store Compliance', icon: Shield },
+    { id: 'contact-us', label: '19. Contact Us', icon: Mail },
   ];
 
   const scrollToSection = (id: string) => {
@@ -158,10 +159,10 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  Welcome to LiveConnect (&quot;the Application&quot;, &quot;we&quot;, &quot;us&quot;, or &quot;our&quot;). We respect your privacy and are committed to protecting the information you share with us through our real-time messaging, audio calling, and video calling web application.
+                  Welcome to <strong>LiveConnect</strong> (Android package ID: <code>com.liveconnect.app</code>, &quot;the Application&quot;, &quot;we&quot;, &quot;us&quot;, or &quot;our&quot;). We respect your privacy and are committed to protecting the information you share with us through our real-time messaging, Family Groups, audio calling, and video calling application across Android, Web/PWA, and desktop platforms.
                 </p>
                 <p>
-                  This Privacy Policy applies to all registered users and visitors accessing our services through web browsers and connected devices. By creating an account or using the Application, you acknowledge and understand the collection and use of information in accordance with this policy.
+                  This Privacy Policy applies to all users accessing LiveConnect through Google Play Store, Microsoft Store (Web/PWA), Uptodown, direct web browsers, and connected devices. By creating an account or using the Application, you acknowledge the collection and use of information in accordance with this policy.
                 </p>
               </div>
             </section>
@@ -270,24 +271,30 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
             </section>
 
-            {/* Section 5: Camera & Microphone Permissions */}
+            {/* Section 5: Device & App Permissions */}
             <section id="camera-mic" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-blue-600 dark:text-blue-400">
                 <Mic className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  5. Camera & Microphone Permissions
+                  5. Device &amp; App Permissions (Android, Web &amp; Desktop)
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  To enable real-time voice and video conversations, the Application requests hardware permissions via standard browser APIs (<code>navigator.mediaDevices.getUserMedia</code>).
+                  LiveConnect requests only the permissions needed to deliver user-initiated features. Optional permissions can be denied or revoked at any time from <strong>Settings &rarr; App Permissions</strong> or your device system settings:
                 </p>
                 <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
-                  <li><strong>Microphone Permission:</strong> Required during audio and video calls to capture your voice stream. You can mute or unmute your microphone at any time using the on-screen toggle.</li>
-                  <li><strong>Camera Permission:</strong> Required during video calls to capture your video stream. You can enable/disable video or switch camera orientations (front/rear) at any time.</li>
+                  <li><strong>Microphone (<code>RECORD_AUDIO</code>, <code>MODIFY_AUDIO_SETTINGS</code>):</strong> Used only during active audio/video calls or hardware diagnostics to transmit your voice. You can mute/unmute anytime.</li>
+                  <li><strong>Camera (<code>CAMERA</code>):</strong> Used only during active video calls, avatar capture, or diagnostics. You can turn video off or switch cameras anytime.</li>
+                  <li><strong>Notifications &amp; Vibration (<code>POST_NOTIFICATIONS</code>, <code>VIBRATE</code>):</strong> Delivers incoming call ringtones, direct messages, Family invites, follow requests, and security alerts when enabled.</li>
+                  <li><strong>Contacts (<code>READ_CONTACTS</code> — Optional):</strong> Used solely for one-time in-memory HMAC-SHA256 phone hash matching to suggest mutual friends. Your full address book and unmatched numbers are never uploaded or stored.</li>
+                  <li><strong>Approximate Location (<code>ACCESS_COARSE_LOCATION</code> — Optional):</strong> Used solely to identify approximate city/region for friend discovery when you opt in. Precise GPS coordinates are never collected or stored.</li>
+                  <li><strong>Bluetooth (<code>BLUETOOTH</code>, <code>BLUETOOTH_CONNECT</code> — Optional):</strong> Used on Android to route call audio to connected wireless headsets/earbuds.</li>
+                  <li><strong>Network &amp; Keep-Awake (<code>INTERNET</code>, <code>ACCESS_NETWORK_STATE</code>, <code>ACCESS_WIFI_STATE</code>, <code>WAKE_LOCK</code>):</strong> Required for real-time chat, signaling, call connectivity, and preventing sleep during active calls.</li>
+                  <li><strong>Advertising ID (<code>com.google.android.gms.permission.AD_ID</code>):</strong> Used solely by Google AdMob on Android for post-call ad delivery, frequency capping, and fraud prevention. You can reset or opt out via device ad settings.</li>
                 </ul>
                 <p>
-                  <strong>User Control:</strong> Permission prompts are governed exclusively by your device operating system and web browser. You can modify, grant, or revoke microphone and camera permissions at any time through your browser settings or device security preferences. Media hardware is accessed <em>only</em> while you are actively connected to a call or running the hardware diagnostic test.
+                  <strong>User Control:</strong> Hardware sensors (camera, microphone) are never accessed in the background when you are not in an active call or diagnostic test.
                 </p>
               </div>
             </section>
@@ -302,7 +309,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
                 <p>
-                  Account metadata, user profiles, conversation memberships, message logs, call history records, and Family Groups are stored in <strong>Google Cloud Firestore</strong> and our <strong>LiveConnect SQLite database</strong>. Uploaded profile avatars and shared media attachments are stored securely via <strong>Cloudinary</strong>.
+                  Account metadata, user profiles, conversation memberships, message logs, call history records, and Family Groups are stored in <strong>Google Cloud Firestore</strong> and our <strong>LiveConnect SQLite database</strong>. Uploaded profile avatars and shared media attachments are stored securely via <strong>Cloudinary</strong> and/or <strong>Backblaze B2</strong> cloud object storage.
                 </p>
                 <p>
                   Short-lived 6-digit signup OTP hashes expire automatically after 10 minutes and are purged once your account is verified. We do not expose database secrets, SMTP credentials, or internal HMAC keys to client browsers.
@@ -396,11 +403,12 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                     To request complete account or conversation history deletion, you can:
                   </p>
                   <ol className="list-decimal list-inside space-y-1 text-neutral-700 dark:text-neutral-300">
-                    <li>Submit an account deletion inquiry via <strong>Help Center &rarr; 7. Contact Support</strong>.</li>
-                    <li>Email the support team directly at <a href="mailto:supportliveconnect@gmail.com" className="font-mono text-blue-600 dark:text-blue-400 underline font-semibold">supportliveconnect@gmail.com</a> with the subject line <em>&quot;Account Deletion Request&quot;</em>.</li>
+                    <li><strong>Instant In-App Deletion:</strong> Open <strong>Settings &rarr; Delete Account</strong> and type <code>DELETE</code> to permanently erase your account and associated personal data immediately.</li>
+                    <li><strong>Web Deletion Page:</strong> Visit <a href="/delete-account" className="text-blue-600 dark:text-blue-400 underline font-semibold">/delete-account</a> for step-by-step web and email deletion instructions.</li>
+                    <li><strong>Support Request:</strong> Submit via <strong>Help Center &rarr; Contact Support</strong> or email <a href="mailto:supportliveconnect@gmail.com" className="font-mono text-blue-600 dark:text-blue-400 underline font-semibold">supportliveconnect@gmail.com</a> with the subject line <em>&quot;Account Deletion Request&quot;</em> (processed within 24–48 hours).</li>
                   </ol>
                   <p className="text-neutral-500 pt-1 text-[11px]">
-                    Requests will be verified against the registered account email before deletion is executed.
+                    Requests are verified against the registered account email before deletion is executed.
                   </p>
                 </div>
               </div>
@@ -425,12 +433,12 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
             </section>
 
-            {/* Section 12: Age Restriction & Children's Privacy */}
+            {/* Section 12: Age Restriction, Children's Privacy & Child Safety Standards */}
             <section id="children-privacy" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
               <div className="flex items-center gap-2.5 text-amber-600 dark:text-amber-400">
                 <AlertTriangle className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  12. Age Requirement (18+ Only) &amp; Children’s Privacy
+                  12. Age Requirement (18+ Only) &amp; Child Safety Standards (CSAE)
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2">
@@ -439,6 +447,9 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                 </p>
                 <p>
                   We do not knowingly collect personal information from anyone under 18. If we learn that an account belongs to someone under 18, we will promptly suspend or remove the account and erase associated personal data.
+                </p>
+                <p>
+                  <strong>Zero Tolerance for CSAE / CSAM:</strong> LiveConnect strictly prohibits child sexual abuse material (CSAM) and child sexual exploitation and abuse (CSAE). Users can report offending accounts or messages directly in-app or contact our child safety point of contact at <a href="mailto:supportliveconnect@gmail.com?subject=Child%20Safety%20Report" className="text-blue-600 dark:text-blue-400 font-semibold hover:underline">supportliveconnect@gmail.com</a>. Confirmed violations result in immediate account termination and reporting to relevant authorities as required by law. View full standards at <a href="/child-safety" className="text-blue-600 dark:text-blue-400 font-semibold hover:underline">/child-safety</a>.
                 </p>
               </div>
             </section>
@@ -496,9 +507,9 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                   <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-start gap-3">
                     <Server className="w-4 h-4 text-sky-500 mt-0.5 shrink-0" />
                     <div>
-                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">Cloudinary &amp; SMTP Email Delivery</h4>
+                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">Cloudinary, Backblaze B2 &amp; SMTP Email Delivery</h4>
                       <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
-                        Cloudinary hosts user-uploaded avatars and shared chat media; SMTP email transport delivers single-use 6-digit signup OTP codes and account status notices.
+                        Cloudinary and Backblaze B2 securely store user-uploaded avatars and shared chat media/documents; SMTP email transport delivers single-use 6-digit signup OTP codes, password reset links, and account status notices.
                       </p>
                     </div>
                   </div>
@@ -506,9 +517,29 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                   <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-start gap-3">
                     <Video className="w-4 h-4 text-blue-500 mt-0.5 shrink-0" />
                     <div>
-                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">WebRTC P2P Direct Streaming</h4>
+                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">WebRTC P2P &amp; STUN/TURN Relay (ExpressTURN / OpenRelay)</h4>
                       <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
-                        Powers low-latency, 1-to-1 audio and video calling directly between peer browsers with STUN/TURN connection traversal.
+                        Powers low-latency, 1-to-1 audio and video calling directly between peers. When restrictive networks block direct connections, encrypted DTLS/SRTP streams may relay through STUN/TURN servers (such as ExpressTURN and OpenRelay) strictly for real-time delivery without recording or storing call media.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-start gap-3">
+                    <UserCheck className="w-4 h-4 text-indigo-500 mt-0.5 shrink-0" />
+                    <div>
+                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">Truecaller SDK (Optional Android Verification)</h4>
+                      <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
+                        Used on Android only when you voluntarily choose Truecaller to verify your phone number or sign in. Truecaller&apos;s own privacy policy applies to data processed during that verification step.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-start gap-3">
+                    <Sparkles className="w-4 h-4 text-purple-500 mt-0.5 shrink-0" />
+                    <div>
+                      <h4 className="text-xs font-bold text-neutral-900 dark:text-neutral-100">Google Gemini Translation (On-Demand)</h4>
+                      <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
+                        When you explicitly tap Translate on a chat message, that message text is sent via our backend server to Google&apos;s Gemini API solely to return the requested translation. Messages are not translated automatically without your action.
                       </p>
                     </div>
                   </div>
@@ -521,9 +552,9 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
                         We use Google AdMob to display advertisements within the Application.
                         AdMob may collect an advertising identifier (Android Advertising ID),
                         IP address, and device/app interaction data to serve and measure ads.
-                        This data is handled according to Google's own privacy policy, available
+                        This data is handled according to Google&apos;s own privacy policy, available
                         at https://policies.google.com/privacy. You can opt out of personalized
-                        ads through your device's ad settings.
+                        ads through your device&apos;s ad settings.
                       </p>
                     </div>
                   </div>
@@ -591,12 +622,32 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({
               </div>
             </section>
 
-            {/* Section 18: Contact Us */}
+            {/* Section 18: Store Distribution Compliance */}
+            <section id="store-compliance" className="p-6 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-3">
+              <div className="flex items-center gap-2.5 text-blue-600 dark:text-blue-400">
+                <Shield className="w-5 h-5" />
+                <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
+                  18. Store Distribution &amp; Platform Compliance
+                </h3>
+              </div>
+              <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-2.5">
+                <p>
+                  LiveConnect is prepared to meet privacy, safety, and transparency requirements across all official distribution platforms:
+                </p>
+                <ul className="space-y-1.5 list-disc list-inside pl-1 text-xs">
+                  <li><strong>Google Play Store:</strong> Complies with Google Play User Data Policy, Data Safety disclosures, Android Advertising ID (<code>AD_ID</code>) declarations, 18+ age gating, in-app &amp; web account deletion (<a href="/delete-account" className="text-blue-600 dark:text-blue-400 hover:underline">/delete-account</a>), and Child Safety Standards (<a href="/child-safety" className="text-blue-600 dark:text-blue-400 hover:underline">/child-safety</a>).</li>
+                  <li><strong>Microsoft Store (Windows / Web / PWA):</strong> Follows Microsoft Store Policies (including Personal Information &amp; Data Protection requirements): explicit user consent before accessing camera, microphone, contacts, or approximate location; transparent data collection disclosures; no undisclosed background tracking; and full right to uninstall and delete account data.</li>
+                  <li><strong>Uptodown:</strong> Published under official package ID <code>com.liveconnect.app</code> as an unmodified, malware-free binary whose requested permissions strictly match the functionality documented in this Privacy Policy.</li>
+                </ul>
+              </div>
+            </section>
+
+            {/* Section 19: Contact Us */}
             <section id="contact-us" className="p-6 md:p-8 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
               <div className="flex items-center gap-2.5 text-blue-600 dark:text-blue-400">
                 <Mail className="w-5 h-5" />
                 <h3 className="text-base md:text-lg font-bold text-neutral-900 dark:text-neutral-100">
-                  18. Contact Us &amp; Support
+                  19. Contact Us &amp; Support
                 </h3>
               </div>
               <div className="text-xs md:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed space-y-3">

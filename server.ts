@@ -542,6 +542,7 @@ function checkSlidingRateLimit(map: Map<string, number[]>, key: string, maxReque
 }
 
 const app = express();
+app.set('trust proxy', 1);
 function resolveServerPort(): number {
   const args = process.argv.slice(2);
   for (let i = 0; i < args.length; i++) {
@@ -584,6 +585,18 @@ function getConfiguredServerOrigins(): Set<string> {
       origins.add(new URL(raw).origin);
     } catch {
       // Ignore malformed env URL
+    }
+  }
+  const extraOrigins = readEnvSetting('ALLOWED_ORIGINS');
+  if (extraOrigins) {
+    for (const part of extraOrigins.split(',')) {
+      const candidate = part.trim();
+      if (!candidate) continue;
+      try {
+        origins.add(new URL(candidate).origin);
+      } catch {
+        // Ignore malformed origin entry
+      }
     }
   }
   return origins;
@@ -1254,6 +1267,8 @@ const APPEAL_ALLOWED_API_PATHS = new Set([
   '/account/export-data',
   '/account/status',
   '/account/templates',
+  '/account/delete',
+  '/account/deactivate',
   '/account/reactivate',
   '/account/acknowledge-restored',
   '/auth/session',
@@ -1650,7 +1665,7 @@ const BLOCK_RATE_LIMIT_MAX = 12;
 const BLOCK_RATE_LIMIT_WINDOW_MS = 60_000;
 
 function blockRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const key = String((req as any).authUserId || req.ip || 'anonymous');
+  const key = String((req as any).authUserId || getClientIp(req) || 'anonymous');
   const now = Date.now();
   const windowStart = now - BLOCK_RATE_LIMIT_WINDOW_MS;
   const timestamps = (blockRateLimitBuckets.get(key) || []).filter((ts) => ts > windowStart);
@@ -1676,7 +1691,7 @@ const APPEAL_RATE_LIMIT_MAX = 5;
 const APPEAL_RATE_LIMIT_WINDOW_MS = 10 * 60_000;
 
 function appealRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const key = String((req as any).authUserId || req.ip || 'anonymous');
+  const key = String((req as any).authUserId || getClientIp(req) || 'anonymous');
   const now = Date.now();
   const windowStart = now - APPEAL_RATE_LIMIT_WINDOW_MS;
   const timestamps = (appealRateLimitBuckets.get(key) || []).filter((ts) => ts > windowStart);
@@ -2513,31 +2528,63 @@ function formatMessageRow(row: any) {
 // ====================================================================
 app.post('/api/account/delete', async (req, res) => {
   try {
-    let body = req.body;
-    if (typeof body === 'string') {
-      try { body = JSON.parse(body); } catch {}
-    }
-    const { userId } = body || {};
     const token = extractBearerToken(req);
+    const headerFbToken = String(req.headers['x-firebase-token'] || '').trim();
+    const headerSessToken = String(req.headers['x-session-token'] || '').trim();
 
-    let targetId = userId;
-    if (token) {
-      const verifiedUid = await verifyAuthToken(token);
-      if (verifiedUid) {
-        targetId = verifiedUid;
-      }
+    let targetId: string | null = (req as any).authUserId || null;
+    if (!targetId && token) {
+      targetId = await verifyAuthToken(token);
+    }
+    if (!targetId && headerFbToken) {
+      targetId = await verifyAuthToken(headerFbToken);
+    }
+    if (!targetId && headerSessToken) {
+      targetId = await verifyAuthToken(headerSessToken);
     }
 
     if (!targetId) {
-      return res.status(400).json({ error: 'User ID or valid authentication token required' });
+      return res.status(401).json({ error: 'Authentication required to delete your account.' });
     }
+
+    const fbToken =
+      (req as any).firebaseAuthToken ||
+      headerFbToken ||
+      (token && token.split('.').length === 3 ? token : null);
+    const existingProfRow = db
+      .prepare('SELECT username, phone_hash FROM profiles WHERE id = ? LIMIT 1')
+      .get(targetId) as { username?: string | null; phone_hash?: string | null } | undefined;
 
     serverProfilesStore.delete(targetId);
     for (const [uname, uId] of registeredUsernames.entries()) {
       if (uId === targetId) registeredUsernames.delete(uname);
     }
 
-    deleteAccountCompletely(targetId);
+    db.exec('BEGIN');
+    try {
+      deleteAccountCompletely(targetId);
+      db.exec('COMMIT');
+    } catch (txErr) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw txErr;
+    }
+    invalidateTokenCachesForUser(targetId);
+
+    // Best-effort Firestore cleanup using the caller's Firebase ID token
+    if (fbToken) {
+      await Promise.allSettled([
+        fsRestDeleteDoc(fbToken, `public_profiles/${targetId}`),
+        fsRestDeleteDoc(fbToken, `users/${targetId}/private/info`),
+        fsRestDeleteDoc(fbToken, `users/${targetId}/security/two_step`),
+        fsRestDeleteDoc(fbToken, `users/${targetId}/security/credentials`),
+        existingProfRow?.username
+          ? fsRestDeleteDoc(fbToken, `usernames/${existingProfRow.username.toLowerCase()}`)
+          : Promise.resolve(false),
+        existingProfRow?.phone_hash
+          ? fsRestDeleteDoc(fbToken, `phone_claims/${String(existingProfRow.phone_hash)}`)
+          : Promise.resolve(false),
+      ]);
+    }
 
     return res.json({
       success: true,
@@ -5445,24 +5492,40 @@ app.post('/api/account/acknowledge-restored', requireAuth, (req, res) => {
 app.post('/api/account/deactivate', requireAuth, (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
+    const fbClaims = (req as any).fbClaims as FirebaseJwtClaims | null;
+    if (!findUserById(userId) && fbClaims) {
+      ensureFirebaseUserRowSynced(fbClaims);
+    }
     const nowIso = new Date().toISOString();
-    db.prepare("UPDATE users SET status = 'deactivated', updated_at = ? WHERE id = ?").run(nowIso, userId);
+    const result = db
+      .prepare("UPDATE users SET status = 'deactivated', force_logout_after = ?, updated_at = ? WHERE id = ?")
+      .run(nowIso, nowIso, userId);
+
+    if (!result.changes) {
+      return res.status(404).json({ error: 'Account record not found for deactivation.' });
+    }
+
     db.prepare('UPDATE profiles SET is_online = 0, last_seen = ?, updated_at = ? WHERE id = ?').run(
       nowIso,
       nowIso,
       userId
     );
     revokeAllSessionsForUser(userId);
-    writeAuditLog({
-      adminId: userId,
-      targetUserId: userId,
-      action: 'deactivate',
-      reason: String(req.body?.reason || 'User voluntarily deactivated their account.'),
-    });
+    try {
+      writeAuditLog({
+        adminId: userId,
+        targetUserId: userId,
+        action: 'deactivate',
+        reason: String(req.body?.reason || 'User voluntarily deactivated their account.'),
+      });
+    } catch (auditErr) {
+      console.warn('[Deactivate Audit Log Warning]:', auditErr);
+    }
     syncProfileCacheAfterModeration(userId, 'deactivated');
     return res.json({ success: true, status: 'deactivated' });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to deactivate account' });
+    console.error('[Account Deactivation Error]:', err);
+    return res.status(500).json({ error: err?.message || 'Failed to deactivate account' });
   }
 });
 
@@ -10715,7 +10778,7 @@ function isSafeHttpUrl(raw: string): boolean {
 }
 
 function verificationRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const key = String((req as any).authUserId || req.ip || 'anon');
+  const key = String((req as any).authUserId || getClientIp(req) || 'anon');
   const now = Date.now();
   const windowStart = now - 15 * 60 * 1000;
   const hits = (verificationRateLimitBuckets.get(key) || []).filter((ts) => ts > windowStart);
@@ -11029,6 +11092,21 @@ async function startServer() {
     res.setHeader('Service-Worker-Allowed', '/');
     return res.sendFile(filePath);
   });
+
+  // Public standalone legal HTML pages (readable without JS for Google Play, Microsoft Store & Uptodown crawlers)
+  const serveLegalPage = (filename: string) => (_req: express.Request, res: express.Response) => {
+    const filePath = resolvePwaPublicFile(filename, isProd, distPath);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).send('Policy page not found.');
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.sendFile(filePath);
+  };
+  app.get(['/privacy', '/privacy.html', '/privacy-policy'], serveLegalPage('privacy.html'));
+  app.get(['/terms', '/terms.html', '/terms-of-use'], serveLegalPage('terms.html'));
+  app.get(['/delete-account', '/delete-account.html', '/app/help/delete-account'], serveLegalPage('delete-account.html'));
+  app.get(['/child-safety', '/child-safety.html', '/safety-standards'], serveLegalPage('child-safety.html'));
 
   let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
   if (!isProd) {
