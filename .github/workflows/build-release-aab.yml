@@ -1,0 +1,212 @@
+name: Build Release AAB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-release-aab:
+    name: Build LiveConnect Signed Release AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      VITE_API_BASE_URL: https://live-connect-qh01.onrender.com
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install npm dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0 platform-tools'
+
+      - name: Restore and verify release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "::error::RELEASE_KEYSTORE_BASE64 secret is missing or empty!"
+            exit 1
+          fi
+          if [ -z "$RELEASE_STORE_PASSWORD" ]; then
+            echo "::error::RELEASE_STORE_PASSWORD secret is missing or empty!"
+            exit 1
+          fi
+
+          TARGET_KS="android/app/release.keystore"
+          CLEAN_B64="$(printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]')"
+          if ! printf '%s' "$CLEAN_B64" | base64 -d > "$TARGET_KS" 2>/dev/null; then
+            if ! printf '%s' "$CLEAN_B64" | base64 --decode --ignore-garbage > "$TARGET_KS" 2>/dev/null; then
+              echo "::error::RELEASE_KEYSTORE_BASE64 could not be decoded as valid Base64!"
+              exit 1
+            fi
+          fi
+
+          KS_SIZE=$(wc -c < "$TARGET_KS" | tr -d '[:space:]')
+          echo "Decoded release keystore size: ${KS_SIZE} bytes"
+          if [ "$KS_SIZE" -lt 100 ]; then
+            echo "::error::Decoded release.keystore is too small (${KS_SIZE} bytes). Check RELEASE_KEYSTORE_BASE64 secret value."
+            exit 1
+          fi
+
+          KEYTOOL_BIN="$(command -v keytool || true)"
+          if [ -z "$KEYTOOL_BIN" ] && [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/keytool" ]; then
+            KEYTOOL_BIN="$JAVA_HOME/bin/keytool"
+          fi
+          if [ -z "$KEYTOOL_BIN" ]; then
+            echo "::error::keytool not found!"
+            exit 1
+          fi
+
+          if ! LC_ALL=C "$KEYTOOL_BIN" -list -keystore "$TARGET_KS" -alias upload -storepass:env RELEASE_STORE_PASSWORD -keypass:env RELEASE_STORE_PASSWORD >/dev/null 2>&1; then
+            echo "::error::release.keystore could not be verified with alias 'upload' and RELEASE_STORE_PASSWORD!"
+            exit 1
+          fi
+          echo "Restored and verified android/app/release.keystore (alias: upload)."
+
+      - name: Build web assets & sync Capacitor Android
+        run: npm run build:android
+
+      - name: Setup Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Ensure google-services.json exists
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            echo "Wrote android/app/google-services.json from GOOGLE_SERVICES_JSON secret."
+          elif [ -f android/app/google-services.json ]; then
+            echo "Using committed android/app/google-services.json."
+          else
+            echo "android/app/google-services.json missing in repo; generating from firebase-applet-config.json..."
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("firebase-applet-config.json", "utf8"));
+              const projectNumber = String(cfg.messagingSenderId || "0");
+              const oauthClients = cfg.oAuthClientId
+                ? [{ client_id: cfg.oAuthClientId, client_type: 3 }]
+                : [];
+              const doc = {
+                project_info: {
+                  project_number: projectNumber,
+                  project_id: cfg.projectId,
+                  storage_bucket: cfg.storageBucket || ""
+                },
+                client: [
+                  {
+                    client_info: {
+                      mobilesdk_app_id: `1:${projectNumber}:android:c14c41e055cedfe17c7d1f`,
+                      android_client_info: { package_name: "com.liveconnect.app" }
+                    },
+                    oauth_client: oauthClients,
+                    api_key: [{ current_key: cfg.apiKey }],
+                    services: {
+                      appinvite_service: {
+                        other_platform_oauth_client: oauthClients
+                      }
+                    }
+                  }
+                ],
+                configuration_version: "1"
+              };
+              fs.writeFileSync("android/app/google-services.json", JSON.stringify(doc, null, 2));
+            '
+          fi
+
+      - name: Build Signed Release AAB
+        working-directory: android
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: gradle --no-daemon bundleRelease
+
+      - name: Print AAB SHA-1 & SHA-256 Fingerprints
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          set +e
+          AAB_PATH="android/app/build/outputs/bundle/release/app-release.aab"
+          KS_PATH="android/app/release.keystore"
+          echo "=== RELEASE AAB SIGNING FINGERPRINTS ==="
+
+          KEYTOOL_BIN="$(command -v keytool || true)"
+          if [ -z "$KEYTOOL_BIN" ] && [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/keytool" ]; then
+            KEYTOOL_BIN="$JAVA_HOME/bin/keytool"
+          fi
+
+          echo "KEYTOOL_BIN=${KEYTOOL_BIN:-MISSING}"
+          ls -la "$AAB_PATH" 2>/dev/null || true
+
+          SHA1=""
+          SHA256=""
+          RAW_CERT=""
+
+          if [ -f "$AAB_PATH" ] && [ -n "$KEYTOOL_BIN" ]; then
+            JP_OUT=$(LC_ALL=C "$KEYTOOL_BIN" -printcert -jarfile "$AAB_PATH" 2>&1 || true)
+            RAW_CERT="$JP_OUT"
+            SHA1=$(echo "$JP_OUT" | grep -i -m1 'SHA1:' | sed -E 's/.*SHA1:[[:space:]]*//' | tr -d '\r')
+            SHA256=$(echo "$JP_OUT" | grep -i -m1 'SHA256:' | sed -E 's/.*SHA256:[[:space:]]*//' | tr -d '\r')
+          fi
+
+          if { [ -z "$SHA1" ] || [ -z "$SHA256" ]; } && [ -n "$KEYTOOL_BIN" ] && [ -f "$KS_PATH" ]; then
+            KS_OUT=$(LC_ALL=C "$KEYTOOL_BIN" -list -v -keystore "$KS_PATH" -alias upload -storepass:env RELEASE_STORE_PASSWORD -keypass:env RELEASE_STORE_PASSWORD 2>&1 || true)
+            [ -z "$RAW_CERT" ] && RAW_CERT="$KS_OUT"
+            [ -z "$SHA1" ] && SHA1=$(echo "$KS_OUT" | grep -i -m1 'SHA1:' | sed -E 's/.*SHA1:[[:space:]]*//' | tr -d '\r')
+            [ -z "$SHA256" ] && SHA256=$(echo "$KS_OUT" | grep -i -m1 'SHA256:' | sed -E 's/.*SHA256:[[:space:]]*//' | tr -d '\r')
+          fi
+
+          echo "SHA1: ${SHA1:-NOT_FOUND}"
+          echo "SHA256: ${SHA256:-NOT_FOUND}"
+          {
+            echo "## LiveConnect Signed Release AAB Built"
+            echo "- Backend URL: \`${VITE_API_BASE_URL}\`"
+            echo "- Package: \`com.liveconnect.app\`"
+            echo "- Key Alias: \`upload\`"
+            echo ""
+            echo "### Upload Key Fingerprints (Firebase & Play Console check)"
+            echo '```'
+            echo "SHA1: ${SHA1:-NOT_FOUND}"
+            echo "SHA256: ${SHA256:-NOT_FOUND}"
+            echo '```'
+            if [ -z "$SHA1" ] || [ -z "$SHA256" ]; then
+              echo "### Raw Cert Output (Debug)"
+              echo '```'
+              echo "${RAW_CERT:-NO_OUTPUT}"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Release AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: liveconnect-release-aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up decoded release keystore
+        if: always()
+        run: rm -f android/app/release.keystore

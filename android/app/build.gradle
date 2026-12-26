@@ -26,6 +26,12 @@ android {
                 keyPassword System.getenv('DEBUG_KEY_PASSWORD') ?: 'android'
             }
         }
+        release {
+            storeFile file("release.keystore")
+            storePassword System.getenv("RELEASE_STORE_PASSWORD")
+            keyAlias "upload"
+            keyPassword System.getenv("RELEASE_STORE_PASSWORD")
+        }
     }
     buildTypes {
         debug {
@@ -36,6 +42,7 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
         }
     }
     compileOptions {
