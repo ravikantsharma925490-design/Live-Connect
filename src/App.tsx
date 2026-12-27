@@ -819,8 +819,26 @@ function LiveConnectApp() {
     { syncHistory: false }
   );
 
-  // Standalone public legal pages (/terms, /privacy, /delete-account)
-  const currentPathname = typeof window !== 'undefined' ? window.location.pathname : '';
+  // Standalone public legal pages (/terms, /privacy, /delete-account) with reload-free SPA navigation
+  const [currentPathname, setCurrentPathname] = useState(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+  const navigateToPath = useCallback((nextPath: string) => {
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState({}, '', nextPath);
+      }
+      setCurrentPathname(nextPath);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => setCurrentPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const isStandaloneLegalPath =
     currentPathname === '/terms' ||
     currentPathname === '/privacy' ||
@@ -832,10 +850,7 @@ function LiveConnectApp() {
   useBackHandler(
     isStandaloneLegalPath,
     () => {
-      if (typeof window !== 'undefined') {
-        window.history.pushState({}, '', '/app');
-        window.location.href = '/';
-      }
+      navigateToPath('/');
     },
     BACK_PRIORITY.PANEL,
     { syncHistory: false }
@@ -1042,40 +1057,24 @@ function LiveConnectApp() {
 
   // Public standalone view of Terms, Privacy & Delete Account Policy
   if (typeof window !== 'undefined') {
-    const pathname = window.location.pathname;
-    if (pathname === '/app/help/delete-account' || pathname === '/delete-account') {
+    if (currentPathname === '/app/help/delete-account' || currentPathname === '/delete-account') {
       return (
         <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-          <DeleteAccountPage
-            onBack={() => {
-              window.history.pushState({}, '', '/app');
-              window.location.href = '/';
-            }}
-          />
+          <DeleteAccountPage onBack={() => navigateToPath('/')} />
         </div>
       );
     }
-    if (pathname === '/terms') {
+    if (currentPathname === '/terms') {
       return (
         <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-          <TermsConditions
-            onBack={() => {
-              window.history.pushState({}, '', '/app');
-              window.location.href = '/';
-            }}
-          />
+          <TermsConditions onBack={() => navigateToPath('/')} />
         </div>
       );
     }
-    if (pathname === '/privacy') {
+    if (currentPathname === '/privacy') {
       return (
         <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-          <PrivacyPolicy
-            onBack={() => {
-              window.history.pushState({}, '', '/app');
-              window.location.href = '/';
-            }}
-          />
+          <PrivacyPolicy onBack={() => navigateToPath('/')} />
         </div>
       );
     }
@@ -1113,28 +1112,17 @@ function LiveConnectApp() {
   // Unauthenticated view (Support public standalone view of Terms & Privacy for App Store / Play Store Review)
   if (!user || (!profile && !needsOnboarding)) {
     if (typeof window !== 'undefined') {
-      const pathname = window.location.pathname;
-      if (pathname === '/app/help/terms' || pathname === '/terms') {
+      if (currentPathname === '/app/help/terms' || currentPathname === '/terms') {
         return (
           <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-            <TermsConditions
-              onBack={() => {
-                window.history.pushState({}, '', '/app');
-                window.location.href = '/';
-              }}
-            />
+            <TermsConditions onBack={() => navigateToPath('/')} />
           </div>
         );
       }
-      if (pathname === '/app/help/privacy' || pathname === '/privacy') {
+      if (currentPathname === '/app/help/privacy' || currentPathname === '/privacy') {
         return (
           <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-            <PrivacyPolicy
-              onBack={() => {
-                window.history.pushState({}, '', '/app');
-                window.location.href = '/';
-              }}
-            />
+            <PrivacyPolicy onBack={() => navigateToPath('/')} />
           </div>
         );
       }

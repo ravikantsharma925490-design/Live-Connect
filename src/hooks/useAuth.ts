@@ -759,6 +759,9 @@ export function useAuth() {
       try {
         void testConnection();
         const token = await fbUser.getIdToken().catch(() => fbUser.uid);
+        const tokenRes = await fbUser.getIdTokenResult().catch(() => null);
+        const isGoogleSignIn =
+          options?.provider === 'google' || tokenRes?.signInProvider === 'google.com';
 
         // Always verify SQLite live moderation status if backend knows this user
         try {
@@ -792,7 +795,7 @@ export function useAuth() {
             if (banData?.restoredNoticePending) {
               setRestoredNoticePending(true);
             }
-            if (banData?.requiresEmailVerification) {
+            if (banData?.requiresEmailVerification && !isGoogleSignIn) {
               await promiseWithTimeout(fbUser.reload(), 6000).catch(() => {});
               const activeFbUser = auth.currentUser || fbUser;
               if (activeFbUser.emailVerified) {
@@ -824,7 +827,6 @@ export function useAuth() {
 
         const privInfo = await fetchPrivateUserInfoFs(fbUser.uid).catch(() => null);
         if (privInfo?.forceLogoutAfter) {
-          const tokenRes = await fbUser.getIdTokenResult().catch(() => null);
           const authMs = tokenRes?.authTime ? new Date(tokenRes.authTime).getTime() : 0;
           const forceMs = new Date(privInfo.forceLogoutAfter).getTime();
           if (Number.isFinite(forceMs) && (!authMs || authMs < forceMs)) {
@@ -852,7 +854,7 @@ export function useAuth() {
             Boolean(options?.interactive),
             getStoredToken()
           );
-          if (fbSessRes?.two_step_required && options?.interactive) {
+          if (fbSessRes?.two_step_required && options?.interactive && !isGoogleSignIn) {
             await firebaseSignOut(auth).catch(() => {});
             clearAuthState(false);
             setTwoStepChallenge({

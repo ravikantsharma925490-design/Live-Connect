@@ -2961,21 +2961,17 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         }
       }
 
-      const secRow = db
-        .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
-        .get(userRow.id) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
-
-      const nowSec = Math.floor(Date.now() / 1000);
-      const authTimeSec = claims.authTime || claims.iat || 0;
-      const isFreshGoogleAuth =
-        claims.signInProvider === 'google.com' && authTimeSec > 0 && nowSec - authTimeSec <= 300;
-      const googleSatisfiesTwoStep = Boolean(
-        secRow?.two_step_enabled && secRow.two_step_method === 'google' && isFreshGoogleAuth
-      );
+      const isGoogleProvider = claims.signInProvider === 'google.com';
+      if (isGoogleProvider && !userRow.email_confirmed) {
+        try {
+          db.prepare('UPDATE users SET email_confirmed = 1 WHERE id = ?').run(userRow.id);
+          userRow = { ...userRow, email_confirmed: 1 };
+        } catch {}
+      }
 
       const issued = await deps.issueLoginSessionPayload(req, userRow, {
-        // Enforce 2-step on interactive logins; skip on passive reload, new signup, or fresh Google auth when Google is the configured 2-step method
-        skipTwoStep: !interactiveLogin || isBrandNewUser || googleSatisfiesTwoStep,
+        // 2-step applies only to email logins; Google sign-in/signup skips both email verification and 2-step
+        skipTwoStep: !interactiveLogin || isBrandNewUser || isGoogleProvider,
         isNewSignup: isBrandNewUser,
         suppressNewDeviceAlert: !interactiveLogin || upgradedLegacyToken,
       });

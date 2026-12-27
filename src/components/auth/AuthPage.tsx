@@ -2072,10 +2072,16 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </div>
           )}
 
-          {/* Direct public Privacy Policy & Terms links (accessible without logging in) */}
+          {/* Direct public Privacy Policy & Terms links (instant in-app view, real URLs for direct visits) */}
           <div className="pt-2 border-t border-neutral-800/80 flex items-center justify-center gap-4 text-[11px] text-neutral-400">
             <a
               href="/privacy"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                  e.preventDefault();
+                  setLegalDocModal({ isOpen: true, tab: 'privacy' });
+                }
+              }}
               className="hover:text-sky-400 transition-colors underline underline-offset-2"
             >
               Privacy Policy
@@ -2083,6 +2089,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             <span aria-hidden="true">•</span>
             <a
               href="/terms"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                  e.preventDefault();
+                  setLegalDocModal({ isOpen: true, tab: 'terms' });
+                }
+              }}
               className="hover:text-sky-400 transition-colors underline underline-offset-2"
             >
               Terms of Use

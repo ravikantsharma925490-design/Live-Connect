@@ -4250,15 +4250,16 @@ app.post('/api/auth/google', async (req, res) => {
       }
     }
 
-    const secRow = db
-      .prepare('SELECT two_step_enabled, two_step_method FROM user_security WHERE user_id = ? LIMIT 1')
-      .get(userRow.id) as { two_step_enabled?: number; two_step_method?: string | null } | undefined;
-    const googleSatisfiesTwoStep = Boolean(
-      secRow?.two_step_enabled && secRow.two_step_method === 'google'
-    );
+    if (!userRow.email_confirmed) {
+      try {
+        db.prepare('UPDATE users SET email_confirmed = 1 WHERE id = ?').run(userRow.id);
+        userRow = { ...userRow, email_confirmed: 1 };
+      } catch {}
+    }
 
     const issued = await issueLoginSessionPayload(req, userRow, {
-      skipTwoStep: isNewGoogleUser || googleSatisfiesTwoStep,
+      // Google sign-in/signup does not require email verification or 2-step verification
+      skipTwoStep: true,
       isNewSignup: isNewGoogleUser,
     });
     return res.status(issued.status).json(issued.body);
@@ -5485,8 +5486,20 @@ app.get('/api/auth/check-ban-status', async (req, res) => {
       .prepare('SELECT id, reason, rule_broken, created_at FROM user_warnings WHERE user_id = ? AND acknowledged = 0 ORDER BY created_at DESC LIMIT 20')
       .all(uid);
 
+    let isGoogleAuthToken = false;
+    if (fbToken) {
+      const fbClaims = await verifyFirebaseClaims(fbToken).catch(() => null);
+      isGoogleAuthToken = fbClaims?.signInProvider === 'google.com';
+    }
+    if (isGoogleAuthToken && !liveRow.email_confirmed) {
+      try {
+        db.prepare('UPDATE users SET email_confirmed = 1 WHERE id = ?').run(liveRow.id);
+        liveRow.email_confirmed = 1;
+      } catch {}
+    }
+
     const requiresEmailVerification = Boolean(
-      !liveRow.email_confirmed && getUserVerificationMethod(liveRow) === 'email_link'
+      !isGoogleAuthToken && !liveRow.email_confirmed && getUserVerificationMethod(liveRow) === 'email_link'
     );
 
     return res.json({
