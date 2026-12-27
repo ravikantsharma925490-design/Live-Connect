@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { SplashScreen } from '@/src/components/ui/SplashScreen';
 import { useAuth } from '@/src/hooks/useAuth';
 import { usePresence } from '@/src/hooks/usePresence';
@@ -283,6 +284,7 @@ function LiveConnectApp() {
   const {
     notifications,
     unreadCount: unreadNotificationsCount,
+    fetchNotifications,
     markAsRead: markNotificationAsRead,
     markAllAsRead: markAllNotificationsAsRead,
     deleteNotification,
@@ -407,6 +409,49 @@ function LiveConnectApp() {
     clearAllHistory,
     markHistoryAsViewed,
   } = useCallHistory(readyUserId);
+
+  const handleRefreshMessages = useCallback(async () => {
+    await Promise.allSettled([
+      fetchConversations(),
+      officialChat.refreshOfficialChat(),
+      fetchNotifications(),
+      refreshAppConfig(),
+    ]);
+  }, [fetchConversations, officialChat.refreshOfficialChat, fetchNotifications, refreshAppConfig]);
+
+  const handleRefreshProfile = useCallback(async () => {
+    await Promise.allSettled([
+      refreshProfile({ silent: true }),
+      refreshAppConfig(),
+      pollSecurityAlerts(),
+    ]);
+  }, [refreshProfile, refreshAppConfig, pollSecurityAlerts]);
+
+  useEffect(() => {
+    if (!readyUserId || typeof window === 'undefined') return;
+    const handleOnline = () => {
+      void Promise.allSettled([
+        fetchConversations(),
+        officialChat.refreshOfficialChat(),
+        refetchCallHistory(),
+        refreshFamilies(),
+        fetchNotifications(),
+        refreshProfile({ silent: true }),
+        refreshAppConfig(),
+      ]);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [
+    readyUserId,
+    fetchConversations,
+    officialChat.refreshOfficialChat,
+    refetchCallHistory,
+    refreshFamilies,
+    fetchNotifications,
+    refreshProfile,
+    refreshAppConfig,
+  ]);
 
   // Modals state
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -900,7 +945,7 @@ function LiveConnectApp() {
     }
   }, [readyProfile?.id, selfMeta?.profileCompleted, selfMeta?.useMyLocation, showPermissionsPrompt]);
 
-  // Splash screen state: 0-2600ms 5-phase sequence + 400ms fade-out (3000ms total), only on cold launch
+  // Splash screen state: Web 1650ms + 320ms exit, Android native 1050ms + 300ms exit (after native launch screen)
   const [minSplashDone, setMinSplashDone] = useState(() => launchSplashCompleted);
   const [splashExiting, setSplashExiting] = useState(false);
   const [splashMounted, setSplashMounted] = useState(() => !launchSplashCompleted);
@@ -933,9 +978,15 @@ function LiveConnectApp() {
     const prefersReduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    let isNative = false;
+    try {
+      isNative = Capacitor.isNativePlatform();
+    } catch {
+      isNative = false;
+    }
     const timer = setTimeout(() => {
       setMinSplashDone(true);
-    }, prefersReduced ? 600 : 2600);
+    }, prefersReduced ? 400 : isNative ? 1050 : 1650);
     return () => clearTimeout(timer);
   }, []);
 
@@ -948,10 +999,19 @@ function LiveConnectApp() {
 
   useEffect(() => {
     if (!splashExiting) return;
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    let isNative = false;
+    try {
+      isNative = Capacitor.isNativePlatform();
+    } catch {
+      isNative = false;
+    }
     const unmountTimer = setTimeout(() => {
       launchSplashCompleted = true;
       setSplashMounted(false);
-    }, 400);
+    }, prefersReduced ? 150 : isNative ? 300 : 320);
     return () => clearTimeout(unmountTimer);
   }, [splashExiting]);
 
@@ -1192,6 +1252,7 @@ function LiveConnectApp() {
             activeConversationId={activeConversationId}
             loading={convLoading}
             currentUser={profile}
+            onRefresh={handleRefreshMessages}
             officialChat={{
               messages: officialChat.messages,
               lastMessage: officialChat.lastMessage,
@@ -1357,6 +1418,7 @@ function LiveConnectApp() {
             isPwaInstalled={pwa.isInstalled}
             canPromptInstall={pwa.canPromptInstall}
             onInstallApp={pwa.promptInstall}
+            onRefreshProfile={handleRefreshProfile}
           />
         )}
       </main>

@@ -34,6 +34,7 @@ import { ConversationSkeleton } from '../ui/LoadingSkeleton';
 import { EmptyState } from '../ui/EmptyState';
 import { VerifiedBadge } from '../ui/VerifiedBadge';
 import { Toast } from '../ui/Toast';
+import { PullToRefresh } from '../ui/PullToRefresh';
 import { OFFICIAL_CHAT_ID } from '@/src/hooks/useOfficialChat';
 import { isConversationMuted } from '@/src/lib/conversationState';
 import { cn, formatDate } from '@/src/lib/utils';
@@ -99,6 +100,7 @@ interface MessagesTabProps extends FriendActionHandlers {
     reportedMessage?: ReportedMessageContext
   ) => void;
   onOpenBubblePicker?: () => void;
+  onRefresh?: () => Promise<void> | void;
 }
 
 type ActionMenuState =
@@ -153,6 +155,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   onCancelFriendRequest,
   onRespondFriendRequest,
   onRemoveFriend,
+  onRefresh,
 }) => {
   const { t } = useLanguage();
   const [searchQuery, setSearchQuery] = useState('');
@@ -943,7 +946,12 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
         </div>
 
         {/* Conversation Items List */}
-        <div className="flex-1 overflow-y-auto px-2 py-1 pb-24 md:pb-4 space-y-1">
+        <PullToRefresh
+          onRefresh={onRefresh}
+          disabled={multiSelectMode}
+          className="flex-1 overflow-y-auto px-2 py-1 pb-24 md:pb-4"
+        >
+          <div className="space-y-1">
           {/* Pending Incoming Friend Requests Banner */}
           {incomingRequestsCount > 0 && !multiSelectMode && (onOpenFriendRequests || onOpenAddFriends) && (
             <button
@@ -1168,7 +1176,8 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
               {t('desc.noUsersFound', 'No user found')} &quot;{searchQuery}&quot;
             </div>
           ) : null}
-        </div>
+          </div>
+        </PullToRefresh>
       </div>
 
       {/* Active Conversation or Official Chat Window */}

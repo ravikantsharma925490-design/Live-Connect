@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { useCachedMediaUrl } from '@/src/lib/localMediaCache';
 
 interface UserAvatarProps {
   src?: string | null;
@@ -32,7 +33,8 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   showStatus = false,
   size,
 }) => {
-  const resolvedSrc = resolveServerUrl(src);
+  const rawResolvedSrc = resolveServerUrl(src);
+  const resolvedSrc = useCachedMediaUrl(rawResolvedSrc);
   const [loadedSrc, setLoadedSrc] = useState<string | null>(resolvedSrc || null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);

@@ -2060,6 +2060,88 @@ function purgeExpiredMessages() {
   }
 }
 
+const DEFAULT_CLOUD_MEDIA_RETENTION_DAYS = 30;
+const cleanedCloudMessageIds = new Set<string>();
+
+function getCloudMediaRetentionDays(): number {
+  const raw = (readEnvSetting('CLOUD_MEDIA_RETENTION_DAYS') || '').trim();
+  if (!raw) return DEFAULT_CLOUD_MEDIA_RETENTION_DAYS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_CLOUD_MEDIA_RETENTION_DAYS;
+  return Math.floor(parsed);
+}
+
+/**
+ * Frees Cloudinary + server disk copies for chat media older than CLOUD_MEDIA_RETENTION_DAYS
+ * (default 30 days; 0 disables) while keeping the message records and local client caches intact.
+ * Never deletes profile pictures or family icons.
+ */
+function purgeExpiredCloudMedia() {
+  const retentionDays = getCloudMediaRetentionDays();
+  if (retentionDays <= 0) return;
+
+  try {
+    const cutoffIso = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
+    const rows = db
+      .prepare(
+        `SELECT id, media_type, content, cloudinary_public_id, b2_file_id
+         FROM messages
+         WHERE created_at <= ?
+           AND (
+             (cloudinary_public_id IS NOT NULL AND cloudinary_public_id != '')
+             OR (b2_file_id IS NOT NULL AND b2_file_id != '')
+             OR content LIKE '%res.cloudinary.com%'
+             OR content LIKE '%/api/media/file/%'
+             OR content LIKE '%/api/b2/file/%'
+           )
+         LIMIT 100`
+      )
+      .all(cutoffIso) as any[];
+
+    let cleanedCount = 0;
+    for (const row of rows) {
+      if (!row?.id || cleanedCloudMessageIds.has(row.id)) continue;
+      cleanedCloudMessageIds.add(row.id);
+
+      const { publicId, resourceType } = extractCloudinaryPublicIdFromRow(row);
+      if (publicId) {
+        deleteAssetFromCloudinary(publicId, resourceType).catch(() => {});
+      }
+
+      const localIds = extractLocalFileIdsFromMessageRow(row);
+      for (const fid of localIds) {
+        const candidates = [path.join(UPLOADS_DIR, fid), path.join(process.cwd(), 'uploads', fid)];
+        for (const fp of candidates) {
+          try {
+            if (fs.existsSync(fp)) fs.unlinkSync(fp);
+          } catch {}
+        }
+        try {
+          db.prepare('DELETE FROM media_files WHERE id = ?').run(fid);
+        } catch {}
+      }
+
+      if (row.cloudinary_public_id || row.b2_file_id) {
+        try {
+          db.prepare('UPDATE messages SET cloudinary_public_id = NULL, b2_file_id = NULL WHERE id = ?').run(row.id);
+        } catch {}
+      }
+      cleanedCount += 1;
+    }
+
+    // Bound memory growth of the dedup set
+    if (cleanedCloudMessageIds.size > 5000) {
+      cleanedCloudMessageIds.clear();
+    }
+
+    if (cleanedCount > 0) {
+      console.log(`[Cloud Media Retention] Cleaned cloud copies for ${cleanedCount} message(s) older than ${retentionDays} days.`);
+    }
+  } catch (err: any) {
+    console.warn('[Cloud Media Retention Notice]:', err?.message || err);
+  }
+}
+
 function stripMessageContentForSearch(content: string): string {
   const raw = String(content || '');
   if (!raw || raw.startsWith('[CALL_LOG:') || raw.startsWith('[STICKER:') || raw.startsWith('[VOICE:')) {
@@ -4518,6 +4600,22 @@ app.post('/api/auth/update-profile', async (req, res) => {
     });
 
     serverProfilesStore.set(targetUserId, profile);
+
+    // Server-side safety net: delete replaced/removed Cloudinary profile photo
+    if (
+      updates?.avatar_url !== undefined &&
+      (existing?.avatar_url !== profile.avatar_url || existing?.cloudinary_public_id !== profile.cloudinary_public_id)
+    ) {
+      const oldAvatarMeta = extractCloudinaryPublicIdFromRow({
+        media_type: 'image',
+        cloudinary_public_id: existing?.cloudinary_public_id || null,
+        content: existing?.avatar_url || '',
+      });
+      if (oldAvatarMeta.publicId && oldAvatarMeta.publicId !== profile.cloudinary_public_id) {
+        deleteAssetFromCloudinary(oldAvatarMeta.publicId, 'image').catch(() => {});
+      }
+    }
+
     const nextLower = profile.username.toLowerCase();
     if (existing?.username && existing.username.toLowerCase() !== nextLower) {
       registeredUsernames.delete(existing.username.toLowerCase());
@@ -6253,8 +6351,12 @@ app.post('/api/auth/truecaller/initiate', (req, res) => {
 
     const partnerKey = TRUECALLER_APP_KEY;
     const partnerName = encodeURIComponent('Live Connect APP');
-    const privacyUrl = encodeURIComponent('https://live-connect-o0u7.onrender.com');
-    const termsUrl = encodeURIComponent('https://live-connect-o0u7.onrender.com');
+    const publicSiteBase = (
+      readEnvSetting('APP_URL') ||
+      'https://live-connect.ravikantsharma925490.workers.dev'
+    ).replace(/\/+$/, '');
+    const privacyUrl = encodeURIComponent(`${publicSiteBase}/privacy`);
+    const termsUrl = encodeURIComponent(`${publicSiteBase}/terms`);
     const countryCode = (req.body?.countryCode || req.query?.countryCode || 'IN').toString().toUpperCase();
     const params = `type=btmsheet&requestNonce=${nonce}&partnerKey=${partnerKey}&partnerName=${partnerName}&countryCode=${countryCode}&lang=en&title=login&privacyUrl=${privacyUrl}&termsUrl=${termsUrl}&loginPrefix=continue&loginSuffix=login&ctaPrefix=proceed&ctaColor=%230087FF&ctaTextColor=%23ffffff&btnShape=round&skipOption=useanothermethod&ttl=120000`;
     const deepLink = `truecallersdk://truesdk/web_verify?${params}`;
@@ -10428,7 +10530,7 @@ app.get('/api/reports/my-reports', requireAuth, (req, res) => {
 app.post('/api/b2/upload', async (req, res) => {
   try {
     const { base64Data, category, userId, conversationId, messageId, mimeType, fileName } = req.body || {};
-    if (!base64Data) return res.status(400).json({ error: 'base64Data is required' });
+    if (!base64Data || typeof base64Data !== 'string') return res.status(400).json({ error: 'base64Data is required' });
 
     const cat: CloudinaryMediaCategory = (category as CloudinaryMediaCategory) || 'chat-photo';
     const buffer = Buffer.from(base64Data, 'base64');
@@ -10465,7 +10567,7 @@ app.post('/api/b2/delete', async (req, res) => {
 app.post('/api/cloudinary/upload', async (req, res) => {
   try {
     const { base64Data, category, userId, conversationId, messageId, mimeType, fileName } = req.body || {};
-    if (!base64Data) return res.status(400).json({ error: 'base64Data is required' });
+    if (!base64Data || typeof base64Data !== 'string') return res.status(400).json({ error: 'base64Data is required' });
 
     const cat: CloudinaryMediaCategory = (category as CloudinaryMediaCategory) || 'chat-photo';
     const buffer = Buffer.from(base64Data, 'base64');
@@ -10501,14 +10603,18 @@ app.post('/api/cloudinary/delete', async (req, res) => {
 app.get('/api/b2/file/*', (req, res) => {
   try {
     const b2Key = decodeURIComponent(req.params[0] || '');
-    if (!b2Key) return res.status(400).send('File key required');
+    if (!b2Key || b2Key.includes('\0') || b2Key.includes('\\') || b2Key.split('/').includes('..')) {
+      return res.status(400).send('Invalid file key');
+    }
 
-    const sanitizedLocalName = b2Key.replace(/\//g, '_');
-    const candidates = [
-      path.join(UPLOADS_DIR, sanitizedLocalName),
-      path.join(process.cwd(), 'uploads', sanitizedLocalName),
-    ];
-    const localPath = candidates.find((p) => fs.existsSync(p));
+    const sanitizedLocalName = b2Key.replace(/^\/+/, '').replace(/\//g, '_');
+    const baseDirs = [path.resolve(UPLOADS_DIR), path.resolve(process.cwd(), 'uploads')];
+    const localPath = baseDirs
+      .map((dir) => {
+        const resolved = path.resolve(dir, sanitizedLocalName);
+        return resolved.startsWith(dir + path.sep) ? resolved : null;
+      })
+      .find((p): p is string => Boolean(p && fs.existsSync(p)));
     if (!localPath) return res.status(404).send('File not found');
 
     const stat = fs.statSync(localPath);
@@ -10561,11 +10667,18 @@ app.get('/api/b2/file/*', (req, res) => {
 app.post('/api/media/upload', async (req, res) => {
   try {
     const { base64Data, mimeType, fileName, mediaType } = req.body || {};
-    if (!base64Data) return res.status(400).json({ error: 'base64Data is required' });
+    if (!base64Data || typeof base64Data !== 'string') return res.status(400).json({ error: 'base64Data is required' });
 
     const rawType = mimeType || (mediaType === 'audio' ? 'audio/webm' : 'image/jpeg');
     let type = rawType.split(';')[0].trim().toLowerCase();
     let buffer = Buffer.from(base64Data, 'base64');
+    let cCat: CloudinaryMediaCategory = 'chat-photo';
+    if (type.startsWith('video/')) cCat = 'chat-video';
+    else if (type.startsWith('audio/')) cCat = 'chat-voice-note';
+    else if (mediaType === 'profile') cCat = 'profile';
+    const sizeCheck = validateCloudinaryFileSize(buffer.length, cCat);
+    if (!sizeCheck.valid) return res.status(400).json({ error: sizeCheck.error });
+
     let ext = 'bin';
 
     const isAudio =
@@ -10599,29 +10712,10 @@ app.post('/api/media/upload', async (req, res) => {
 
     const fileId = `${mediaType || 'file'}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}.${ext}`;
     const filePath = path.join(UPLOADS_DIR, fileId);
-    fs.writeFileSync(filePath, buffer);
-
-    mediaFilesStore.set(fileId, {
-      id: fileId,
-      buffer,
-      mimeType: type,
-      fileName: fileName || fileId,
-      size: buffer.length,
-      createdAt: new Date().toISOString(),
-      mp3Buffer: ext === 'mp3' ? buffer : undefined,
-    });
-
-    db.prepare(
-      'INSERT OR REPLACE INTO media_files (id, mime_type, file_name, size, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(fileId, type, fileName || fileId, buffer.length, filePath, new Date().toISOString());
-
     let mediaUrl = `/api/media/file/${fileId}`;
-    try {
-      let cCat: CloudinaryMediaCategory = 'chat-photo';
-      if (type.startsWith('video/')) cCat = 'chat-video';
-      else if (type.startsWith('audio/')) cCat = 'chat-voice-note';
-      else if (mediaType === 'profile') cCat = 'profile';
+    let storedInCloud = false;
 
+    try {
       const cRes = await uploadBufferToCloudinary({
         buffer,
         category: cCat,
@@ -10629,8 +10723,27 @@ app.post('/api/media/upload', async (req, res) => {
         mimeType: type,
         fileName: fileId,
       });
-      if (cRes?.url) mediaUrl = cRes.url;
+      if (cRes?.url && !cRes.url.startsWith('/api/media/file/')) {
+        mediaUrl = cRes.url;
+        storedInCloud = true;
+      }
     } catch {}
+
+    if (!storedInCloud) {
+      fs.writeFileSync(filePath, buffer);
+      mediaFilesStore.set(fileId, {
+        id: fileId,
+        buffer,
+        mimeType: type,
+        fileName: fileName || fileId,
+        size: buffer.length,
+        createdAt: new Date().toISOString(),
+        mp3Buffer: ext === 'mp3' ? buffer : undefined,
+      });
+      db.prepare(
+        'INSERT OR REPLACE INTO media_files (id, mime_type, file_name, size, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(fileId, type, fileName || fileId, buffer.length, filePath, new Date().toISOString());
+    }
 
     return res.json({ success: true, url: mediaUrl, fileId, mimeType: type, size: buffer.length });
   } catch {
@@ -10689,12 +10802,19 @@ app.post('/api/media/transcode', async (req, res) => {
 app.get('/api/media/file/:fileId', async (req, res) => {
   try {
     const { fileId } = req.params;
-    if (!fileId) return res.status(400).send('File ID required');
+    if (!fileId || fileId.includes('\0') || fileId.includes('/') || fileId.includes('\\') || fileId.includes('..')) {
+      return res.status(400).send('Invalid file ID');
+    }
 
     let record = mediaFilesStore.get(fileId);
     if (!record) {
-      const candidates = [path.join(UPLOADS_DIR, fileId), path.join(process.cwd(), 'uploads', fileId)];
-      const diskPath = candidates.find((p) => fs.existsSync(p));
+      const baseDirs = [path.resolve(UPLOADS_DIR), path.resolve(process.cwd(), 'uploads')];
+      const diskPath = baseDirs
+        .map((dir) => {
+          const resolved = path.resolve(dir, fileId);
+          return resolved.startsWith(dir + path.sep) ? resolved : null;
+        })
+        .find((p): p is string => Boolean(p && fs.existsSync(p)));
       if (diskPath) {
         const diskBuf = fs.readFileSync(diskPath);
         let fallbackMime = 'application/octet-stream';
@@ -10738,9 +10858,12 @@ app.get('/api/media/file/:fileId', async (req, res) => {
       const parts = range.replace(/bytes=/, '').split('-');
       let start = parseInt(parts[0], 10);
       let end = parts[1] ? parseInt(parts[1], 10) : totalSize - 1;
-      if (isNaN(start)) start = 0;
+      if (isNaN(start) || start < 0) start = 0;
       if (isNaN(end) || end >= totalSize) end = totalSize - 1;
-      if (start > end) start = 0;
+      if (start > end || start >= totalSize) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        return res.status(416).send('Requested Range Not Satisfiable');
+      }
       const chunkSize = end - start + 1;
 
       res.writeHead(206, {
@@ -11145,6 +11268,16 @@ async function startServer() {
     purgeExpiredMessages();
   }, 60_000);
   cleanupTimer.unref?.();
+
+  // Hourly cleanup for old chat media copies on Cloudinary/disk (default 30 days; text & local cache stay intact)
+  const initialCloudCleanupTimer = setTimeout(() => {
+    purgeExpiredCloudMedia();
+  }, 10_000);
+  initialCloudCleanupTimer.unref?.();
+  const cloudMediaCleanupTimer = setInterval(() => {
+    purgeExpiredCloudMedia();
+  }, 60 * 60 * 1000);
+  cloudMediaCleanupTimer.unref?.();
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     const startupLimit = getDailySmtpOtpLimit();

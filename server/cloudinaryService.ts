@@ -155,6 +155,12 @@ export async function uploadBufferToCloudinary(options: {
       const res = await uploadPromise;
       console.log(`[Cloudinary Upload Success] Public ID: ${res.public_id} (${buffer.length} bytes)`);
 
+      // Remove temporary local fallback copy once Cloudinary stores the asset safely
+      try {
+        const tempDiskPath = path.join(process.cwd(), 'uploads', fileId);
+        if (fs.existsSync(tempDiskPath)) fs.unlinkSync(tempDiskPath);
+      } catch {}
+
       return {
         success: true,
         cloudinary_public_id: res.public_id,

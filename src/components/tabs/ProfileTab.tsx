@@ -43,6 +43,7 @@ import {
   THEME_CHANGE_EVENT,
 } from '@/src/lib/theme';
 import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
+import { PullToRefresh } from '../ui/PullToRefresh';
 
 interface ProfileTabProps {
   currentUser: Profile | null;
@@ -66,6 +67,7 @@ interface ProfileTabProps {
   isPwaInstalled?: boolean;
   canPromptInstall?: boolean;
   onInstallApp?: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
+  onRefreshProfile?: () => Promise<void> | void;
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({
@@ -90,6 +92,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   isPwaInstalled = false,
   canPromptInstall = false,
   onInstallApp,
+  onRefreshProfile,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
@@ -342,7 +345,10 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           </header>
 
       {/* Main Content Area */}
-      <div className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6">
+      <PullToRefresh
+        onRefresh={onRefreshProfile}
+        className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6"
+      >
         <div className="max-w-2xl mx-auto space-y-5">
           {/* User Card */}
           <div className="p-6 md:p-8 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-sm relative overflow-hidden">
@@ -743,7 +749,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
             )}
           </div>
         </div>
-      </div>
+      </PullToRefresh>
     </div>
       )}
 

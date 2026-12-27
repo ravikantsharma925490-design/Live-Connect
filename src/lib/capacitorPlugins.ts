@@ -3,8 +3,10 @@ import { Contacts } from '@capacitor-community/contacts';
 import { Geolocation } from '@capacitor/geolocation';
 import { Share } from '@capacitor/share';
 
-export const LIVECONNECT_INVITE_URL =
-  'https://ais-pre-h3vwiet5wqetdprbxzglfu-452046164672.asia-southeast1.run.app';
+export const LIVECONNECT_INVITE_URL = (
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_APP_URL) ||
+  'https://live-connect.ravikantsharma925490.workers.dev'
+).replace(/\/+$/, '');
 
 export interface DeviceContactEntry {
   id: string;

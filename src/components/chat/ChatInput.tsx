@@ -350,7 +350,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
     const maxBytes = 5 * 1024 * 1024;
     if (file.size > maxBytes) {
-      alert('Photo size must be 5 MB or less.');
+      setDraftTranslateError('Photo size must be 5 MB or less.');
       return;
     }
 
@@ -430,7 +430,10 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         void onSendMessage(imagePayload);
       } catch (err: any) {
         console.error('Failed to send image attachment:', err);
-        alert(err.message || 'Failed to upload photo.');
+        setStagedImage(currentStaged);
+        setImageFileName(currentFileName);
+        if (caption) setInputText(caption);
+        setDraftTranslateError(err?.message || 'Failed to upload photo. Please try again.');
       } finally {
         setIsUploadingMedia(false);
         isSubmittingRef.current = false;
@@ -568,7 +571,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
       }, 1000);
     } catch (err) {
       console.warn('Microphone permission or support notice:', err);
-      alert('Microphone access is needed to record voice messages.');
+      setDraftTranslateError('Microphone access is needed to record voice messages.');
     }
   };
 

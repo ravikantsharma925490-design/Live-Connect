@@ -20,6 +20,7 @@ import { cn, formatTimestamp, getAvatarColor, getInitials } from '@/src/lib/util
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
+import { PullToRefresh } from '../ui/PullToRefresh';
 
 export interface CallsTabProps {
   currentUser: Profile | null;
@@ -32,7 +33,7 @@ export interface CallsTabProps {
   isBlocked?: (targetUserId: string) => boolean;
   history?: CallHistoryItem[];
   historyLoading?: boolean;
-  onRefreshHistory?: () => void;
+  onRefreshHistory?: () => Promise<void> | void;
   onDeleteCall?: (callId: string) => void;
   onClearAllHistory?: () => void;
   onMarkHistoryAsViewed?: () => void;
@@ -269,7 +270,10 @@ export const CallsTab: React.FC<CallsTabProps> = ({
       </header>
 
       {/* Main Call List */}
-      <div className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6">
+      <PullToRefresh
+        onRefresh={onRefreshHistory}
+        className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6"
+      >
         <div className="max-w-4xl mx-auto space-y-2.5">
           {historyLoading && history.length === 0 ? (
             <div className="space-y-3">
@@ -463,7 +467,7 @@ export const CallsTab: React.FC<CallsTabProps> = ({
             </div>
           )}
         </div>
-      </div>
+      </PullToRefresh>
     </div>
   );
 };

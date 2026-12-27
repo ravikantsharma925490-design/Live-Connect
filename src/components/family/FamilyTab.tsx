@@ -14,6 +14,7 @@ import {
 import { Conversation, FamilyInvite, FamilyMembership, Profile } from '@/src/types';
 import { getFriendlyFamilyError, isFamilyMembershipMuted } from '@/src/lib/family/constants';
 import { UserAvatar } from '../ui/UserAvatar';
+import { PullToRefresh } from '../ui/PullToRefresh';
 import { CreateFamilyModal } from './CreateFamilyModal';
 import { JoinFamilyModal } from './JoinFamilyModal';
 import { FamilyChatWindow } from './FamilyChatWindow';
@@ -38,7 +39,7 @@ interface FamilyTabProps {
   onJoinByCode: (code: string) => Promise<{ status: 'active' | 'pending'; familyId: string; familyName?: string }>;
   onSearchUsers: (queryText: string) => Promise<Profile[]>;
   onShareInviteToDm?: (conversationId: string, inviteText: string) => Promise<void>;
-  onRefreshFamilies: () => void;
+  onRefreshFamilies: () => Promise<void> | void;
   externalJoinOpen?: boolean;
   onCloseExternalJoin?: () => void;
   onOpenBubblePicker?: () => void;
@@ -152,7 +153,11 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
         )}
 
         {/* List Scroll */}
-        <div className="flex-1 overflow-y-auto px-3 pb-24 md:pb-4 space-y-2">
+        <PullToRefresh
+          onRefresh={onRefreshFamilies}
+          className="flex-1 overflow-y-auto px-3 pb-24 md:pb-4"
+        >
+          <div className="space-y-2">
           {inviteError && (
             <div className="mt-2 p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
               <span>{inviteError}</span>
@@ -355,7 +360,8 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
               );
             })
           )}
-        </div>
+          </div>
+        </PullToRefresh>
       </div>
 
       {/* Right Family Chat Pane */}

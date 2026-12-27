@@ -29,11 +29,37 @@ export function validateClientCloudinaryFileSize(
   }
 }
 
+import { deleteCachedMediaUrl, saveMediaBlobToLocalCache } from './localMediaCache';
+
+export function extractCloudinaryPublicIdFromUrl(url: string | null | undefined): string | null {
+  if (!url || typeof url !== 'string' || !url.includes('cloudinary.com')) return null;
+  const parts = url.split('/upload/');
+  if (!parts[1]) return null;
+  const fileWithExt = parts[1].replace(/^v\d+\//, '').split(/[?:\]]/)[0];
+  if (!fileWithExt) return null;
+  const dotIdx = fileWithExt.lastIndexOf('.');
+  return dotIdx > 0 ? fileWithExt.substring(0, dotIdx) : fileWithExt;
+}
+
+function detectCanvasWebpSupport(canvas: HTMLCanvasElement): boolean {
+  try {
+    return canvas.toDataURL('image/webp').startsWith('data:image/webp');
+  } catch {
+    return false;
+  }
+}
+
 export async function compressProfileImageIfNeeded(
   file: File,
-  maxBytes: number = CLOUDINARY_CLIENT_SIZE_LIMITS.profile
+  maxBytes: number = 140 * 1024
 ): Promise<File> {
-  if (file.size <= maxBytes || file.type === 'image/gif' || typeof document === 'undefined') {
+  // Preserve animated GIFs and already-tiny files (< 80 KB)
+  if (
+    file.type === 'image/gif' ||
+    file.type === 'image/svg+xml' ||
+    file.size <= 80 * 1024 ||
+    typeof document === 'undefined'
+  ) {
     return file;
   }
 
@@ -44,7 +70,7 @@ export async function compressProfileImageIfNeeded(
     img.onload = () => {
       URL.revokeObjectURL(objectUrl);
       try {
-        const maxDim = 720;
+        const maxDim = 512;
         let width = img.naturalWidth || maxDim;
         let height = img.naturalHeight || maxDim;
         if (width > maxDim || height > maxDim) {
@@ -63,6 +89,10 @@ export async function compressProfileImageIfNeeded(
         }
         ctx.drawImage(img, 0, 0, width, height);
 
+        const useWebp = detectCanvasWebpSupport(canvas);
+        const targetMime = useWebp ? 'image/webp' : 'image/jpeg';
+        const targetExt = useWebp ? '.webp' : '.jpg';
+
         const tryEncode = (quality: number) => {
           canvas.toBlob(
             (blob) => {
@@ -71,17 +101,21 @@ export async function compressProfileImageIfNeeded(
                 return;
               }
               if (blob.size <= maxBytes || quality <= 0.5) {
-                const compressedName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
-                resolve(new File([blob], compressedName, { type: 'image/jpeg' }));
+                if (blob.size >= file.size && file.size <= CLOUDINARY_CLIENT_SIZE_LIMITS.profile) {
+                  resolve(file);
+                  return;
+                }
+                const compressedName = file.name.replace(/\.[^.]+$/, '') + targetExt;
+                resolve(new File([blob], compressedName, { type: targetMime }));
               } else {
-                tryEncode(Math.max(0.5, quality - 0.15));
+                tryEncode(Math.max(0.5, quality - 0.12));
               }
             },
-            'image/jpeg',
+            targetMime,
             quality
           );
         };
-        tryEncode(0.86);
+        tryEncode(0.8);
       } catch {
         resolve(file);
       }
@@ -162,6 +196,11 @@ export async function uploadMediaToCloudinary(options: {
     throw new Error(errMsg);
   }
 
+  // Write-through local cache so the uploader never re-downloads their own asset
+  if (data.url) {
+    void saveMediaBlobToLocalCache(data.url, fileOrBlob);
+  }
+
   return data as CloudinaryUploadResponse;
 }
 
@@ -193,15 +232,16 @@ export async function deleteCloudinaryAsset(
 
 /**
  * Replace User Profile Picture in Cloudinary
- * Uploads new picture -> updates user profile -> deletes old Cloudinary asset from cloud
+ * Compresses -> uploads new picture -> updates user profile -> deletes old Cloudinary asset & evicts local cache
  */
 export async function replaceProfilePictureInCloudinary(options: {
   file: File;
   userId: string;
   oldCloudinaryPublicId?: string | null;
+  oldAvatarUrl?: string | null;
   onUpdateProfile: (updates: { avatar_url: string; cloudinary_public_id?: string; b2_file_id?: string; b2_file_name?: string }) => Promise<boolean>;
 }): Promise<string> {
-  const { file, userId, oldCloudinaryPublicId, onUpdateProfile } = options;
+  const { file, userId, oldCloudinaryPublicId, oldAvatarUrl, onUpdateProfile } = options;
 
   // 1. Validate file size (1 MB max)
   validateClientCloudinaryFileSize(file.size, 'profile');
@@ -212,7 +252,7 @@ export async function replaceProfilePictureInCloudinary(options: {
     category: 'profile',
     userId,
     fileName: file.name,
-    mimeType: file.type || 'image/jpeg',
+    mimeType: file.type || 'image/webp',
   });
 
   if (!uploadRes.url) {
@@ -229,34 +269,44 @@ export async function replaceProfilePictureInCloudinary(options: {
     // Attempt cleanup of newly uploaded image if DB update failed
     try {
       await deleteCloudinaryAsset(uploadRes.cloudinary_public_id, 'image');
+      await deleteCachedMediaUrl(uploadRes.url);
     } catch {}
     throw new Error('Failed to update profile record in database.');
   }
 
-  // 4. Delete OLD Profile Picture from Cloudinary
-  if (oldCloudinaryPublicId && oldCloudinaryPublicId !== uploadRes.cloudinary_public_id) {
+  // 4. Delete OLD Profile Picture from Cloudinary + local cache
+  const resolvedOldPublicId = oldCloudinaryPublicId || extractCloudinaryPublicIdFromUrl(oldAvatarUrl);
+  if (resolvedOldPublicId && resolvedOldPublicId !== uploadRes.cloudinary_public_id) {
     try {
-      await deleteCloudinaryAsset(oldCloudinaryPublicId, 'image');
+      await deleteCloudinaryAsset(resolvedOldPublicId, 'image');
     } catch (oldDelErr) {
       console.warn('Notice deleting old profile picture from Cloudinary:', oldDelErr);
     }
+  }
+  if (oldAvatarUrl && oldAvatarUrl !== uploadRes.url) {
+    void deleteCachedMediaUrl(oldAvatarUrl);
   }
 
   return uploadRes.url;
 }
 
 /**
- * Remove User Profile Picture from Cloudinary
+ * Remove User Profile Picture from Cloudinary + local cache
  */
 export async function removeProfilePictureFromCloudinary(options: {
   userId: string;
   cloudinaryPublicId?: string | null;
+  oldAvatarUrl?: string | null;
   onUpdateProfile: (updates: { avatar_url: null; cloudinary_public_id: null }) => Promise<boolean>;
 }): Promise<void> {
-  const { cloudinaryPublicId, onUpdateProfile } = options;
+  const { cloudinaryPublicId, oldAvatarUrl, onUpdateProfile } = options;
 
-  if (cloudinaryPublicId) {
-    await deleteCloudinaryAsset(cloudinaryPublicId, 'image');
+  const resolvedPublicId = cloudinaryPublicId || extractCloudinaryPublicIdFromUrl(oldAvatarUrl);
+  if (resolvedPublicId) {
+    await deleteCloudinaryAsset(resolvedPublicId, 'image');
+  }
+  if (oldAvatarUrl) {
+    void deleteCachedMediaUrl(oldAvatarUrl);
   }
 
   const updated = await onUpdateProfile({

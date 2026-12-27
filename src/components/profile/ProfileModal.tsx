@@ -207,6 +207,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         file,
         userId: currentUser.id,
         oldCloudinaryPublicId: (currentUser as any).cloudinary_public_id || null,
+        oldAvatarUrl: previousAvatarUrl || currentUser.avatar_url || null,
         onUpdateProfile: async (updates) => {
           try {
             await onUpdateProfile(updates);
@@ -250,6 +251,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       await removeProfilePictureFromCloudinary({
         userId: currentUser.id,
         cloudinaryPublicId: (currentUser as any).cloudinary_public_id || null,
+        oldAvatarUrl: avatarUrl || currentUser.avatar_url || null,
         onUpdateProfile: async (updates) => {
           try {
             await onUpdateProfile(updates);

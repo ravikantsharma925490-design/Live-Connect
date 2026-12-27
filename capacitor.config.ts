@@ -7,7 +7,7 @@ const config: CapacitorConfig = {
   backgroundColor: '#03050c',
   server: {
     androidScheme: 'https',
-    cleartext: true,
+    cleartext: false,
   },
   plugins: {
     CapacitorHttp: {
@@ -16,7 +16,7 @@ const config: CapacitorConfig = {
   },
   android: {
     backgroundColor: '#03050c',
-    allowMixedContent: true,
+    allowMixedContent: false,
     captureInput: true,
     webContentsDebuggingEnabled: false,
   },

@@ -14,7 +14,6 @@ import {
   AtSign,
   Megaphone,
   LifeBuoy,
-  BadgeCheck,
   XCircle,
   UserPlus,
   UserCheck,
@@ -89,7 +88,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
       case 'announcement':
         return <Megaphone className="w-4 h-4 text-blue-600" />;
       case 'official_chat':
-        return <BadgeCheck className="w-4 h-4 text-sky-500" />;
+        return <VerifiedBadge size="xs" />;
       case 'support_reply':
         return <LifeBuoy className="w-4 h-4 text-emerald-500" />;
       case 'verification_approved':

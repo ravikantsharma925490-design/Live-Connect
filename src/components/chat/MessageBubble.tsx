@@ -38,6 +38,7 @@ import { getBubbleStyle, isValidBubbleId } from '@/src/lib/chatBubbles';
 import { isPlainTextMessageForBubble } from '@/src/lib/bubbleStyleApi';
 import { StyledBubble, isBubbleTextDark } from './StyledBubble';
 import { getNativeApiBaseUrl, resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { loadAndCacheMediaUrl, useCachedMediaUrl } from '@/src/lib/localMediaCache';
 
 // WhatsApp-style accurate SVG call icons
 const WhatsAppMissedVoiceIcon = ({ className }: { className?: string }) => (
@@ -1371,6 +1372,12 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     }
   }
 
+  // Persistent WhatsApp-style local cache (IndexedDB + memory objectURL) so repeated views cost 0 Cloudinary bandwidth.
+  // Videos use cacheOnly on mount so scrolling past them does not burn Cloudinary video bandwidth before play.
+  const cachedImageUrl = useCachedMediaUrl(imageUrl, { enabled: Boolean(isImage && imageUrl) });
+  const cachedVideoUrl = useCachedMediaUrl(videoUrl, { enabled: Boolean(isVideo && videoUrl), cacheOnly: true });
+  const cachedVoiceAudioSrc = useCachedMediaUrl(voiceAudioSrc, { enabled: Boolean(isVoice && voiceAudioSrc) });
+
   // 6. Standard text & reply parsing
   let replyId = message.reply_to_message_id || null;
   let textBody = message.content || '';
@@ -1989,11 +1996,11 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               )}
             >
               <div
-                onClick={() => onViewImage?.(imageUrl, imageCaption)}
+                onClick={() => onViewImage?.(cachedImageUrl || imageUrl, imageCaption)}
                 className="relative cursor-pointer group/img overflow-hidden w-full min-h-[180px] bg-neutral-900/10 dark:bg-neutral-800/50 flex items-center justify-center"
               >
                 <img
-                  src={imageUrl}
+                  src={cachedImageUrl || imageUrl}
                   alt={imageCaption || 'Attached photo'}
                   draggable={false}
                   className="w-full max-h-72 object-cover transition-transform duration-300 group-hover/img:scale-102 pointer-events-none"
@@ -2066,10 +2073,15 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
             >
               <div className="relative overflow-hidden bg-black/95 aspect-video min-h-[190px] w-full flex items-center justify-center">
                 <video
-                  src={videoUrl}
+                  src={cachedVideoUrl || videoUrl}
                   controls
-                  preload="auto"
+                  preload="metadata"
                   playsInline
+                  onPlay={() => {
+                    if (videoUrl && !cachedVideoUrl.startsWith('blob:')) {
+                      void loadAndCacheMediaUrl(videoUrl);
+                    }
+                  }}
                   className="w-full h-full object-contain rounded-t-2xl"
                 />
               </div>
@@ -2134,7 +2146,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               )}
             >
               <VoiceNotePlayer
-                audioSrc={voiceAudioSrc}
+                audioSrc={cachedVoiceAudioSrc || voiceAudioSrc}
                 durationSec={voiceDuration}
                 isMine={isMine}
                 chatThemePalette={activeSentPalette}

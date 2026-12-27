@@ -9,6 +9,7 @@ import {
   CloudinaryMediaCategory,
   CLOUDINARY_CLIENT_ERROR_MESSAGES,
 } from './cloudinaryClient';
+import { saveMediaBlobToLocalCache } from './localMediaCache';
 
 export interface UploadMediaResult {
   url: string;
@@ -21,54 +22,110 @@ export interface UploadMediaResult {
 }
 
 /**
- * Compress an image data URL or blob to a balanced size (max 1280px dimension, jpeg 0.82 quality)
+ * Compress a chat photo to compact WebP (JPEG fallback), max 1280px, ~150-250 KB.
+ * Skips animated GIFs and revokes temporary object URLs cleanly.
  */
 async function compressImageIfNeeded(dataUrlOrBlob: string | Blob): Promise<string> {
+  if (
+    (typeof dataUrlOrBlob === 'string' && dataUrlOrBlob.startsWith('data:image/gif')) ||
+    (dataUrlOrBlob instanceof Blob && dataUrlOrBlob.type === 'image/gif')
+  ) {
+    return typeof dataUrlOrBlob === 'string' ? dataUrlOrBlob : '';
+  }
+
   return new Promise((resolve) => {
+    let tempObjectUrl: string | null = null;
+    const cleanup = () => {
+      if (tempObjectUrl) {
+        URL.revokeObjectURL(tempObjectUrl);
+        tempObjectUrl = null;
+      }
+    };
+
     try {
       const img = new Image();
       img.onload = () => {
-        const MAX_DIM = 1280;
-        let width = img.width;
-        let height = img.height;
+        try {
+          const MAX_DIM = 1280;
+          let width = img.naturalWidth || img.width;
+          let height = img.naturalHeight || img.height;
 
-        if (width > MAX_DIM || height > MAX_DIM) {
-          if (width > height) {
-            height = Math.round((height * MAX_DIM) / width);
-            width = MAX_DIM;
-          } else {
-            width = Math.round((width * MAX_DIM) / height);
-            height = MAX_DIM;
+          if (width > MAX_DIM || height > MAX_DIM) {
+            if (width > height) {
+              height = Math.max(1, Math.round((height * MAX_DIM) / width));
+              width = MAX_DIM;
+            } else {
+              width = Math.max(1, Math.round((width * MAX_DIM) / height));
+              height = MAX_DIM;
+            }
           }
-        }
 
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            cleanup();
+            resolve(typeof dataUrlOrBlob === 'string' ? dataUrlOrBlob : '');
+            return;
+          }
+
+          ctx.drawImage(img, 0, 0, width, height);
+          let encoded = '';
+          try {
+            const webpUrl = canvas.toDataURL('image/webp', 0.76);
+            if (webpUrl.startsWith('data:image/webp')) {
+              encoded = webpUrl;
+            }
+          } catch {}
+          if (!encoded) {
+            encoded = canvas.toDataURL('image/jpeg', 0.78);
+          }
+
+          // Keep original data URL if it was already smaller
+          if (typeof dataUrlOrBlob === 'string' && dataUrlOrBlob.startsWith('data:image/') && dataUrlOrBlob.length < encoded.length) {
+            cleanup();
+            resolve(dataUrlOrBlob);
+            return;
+          }
+
+          cleanup();
+          resolve(encoded);
+        } catch {
+          cleanup();
           resolve(typeof dataUrlOrBlob === 'string' ? dataUrlOrBlob : '');
-          return;
         }
-
-        ctx.drawImage(img, 0, 0, width, height);
-        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.82);
-        resolve(compressedDataUrl);
       };
 
       img.onerror = () => {
+        cleanup();
         resolve(typeof dataUrlOrBlob === 'string' ? dataUrlOrBlob : '');
       };
 
       if (typeof dataUrlOrBlob === 'string') {
         img.src = dataUrlOrBlob;
       } else {
-        img.src = URL.createObjectURL(dataUrlOrBlob);
+        tempObjectUrl = URL.createObjectURL(dataUrlOrBlob);
+        img.src = tempObjectUrl;
       }
     } catch {
+      cleanup();
       resolve(typeof dataUrlOrBlob === 'string' ? dataUrlOrBlob : '');
     }
   });
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob | null {
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -173,6 +230,12 @@ export async function uploadMediaToServer(
     if (response.ok) {
       const result = await response.json().catch(() => null);
       if (result && result.url) {
+        // Save the sent media locally so the sender never re-downloads it from Cloudinary
+        const cacheBlob =
+          targetData instanceof Blob ? targetData : base64Data ? base64ToBlob(base64Data, finalMimeType) : null;
+        if (cacheBlob) {
+          void saveMediaBlobToLocalCache(result.url, cacheBlob);
+        }
         return result.url;
       }
     } else {

@@ -83,40 +83,7 @@
   min-height: 100dvh;
 }
 
-/* Cinematic App Launch Animation (0 - 3000ms, GPU compositor-only transform & opacity) */
-@keyframes lcSeedLight {
-  0% {
-    opacity: 0;
-    transform: scale(0.08);
-  }
-  42% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  78% {
-    opacity: 0.65;
-    transform: scale(1.7);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(2.25);
-  }
-}
-
-@keyframes lcSeedFlare {
-  0% {
-    opacity: 0;
-    transform: scale(0.2) rotate(0deg);
-  }
-  40% {
-    opacity: 0.95;
-    transform: scale(1.05) rotate(22deg);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(0.4) rotate(65deg);
-  }
-}
+/* App Launch Animation (fast GPU compositor-only transform & opacity) */
 
 @keyframes lcRingExpand {
   0% {
@@ -184,16 +151,16 @@
 
 @keyframes lcLogoReveal3D {
   0% {
-    opacity: 0;
-    transform: perspective(950px) scale(0.54) rotateX(18deg) rotateY(-8deg) translateY(10px);
+    opacity: 0.94;
+    transform: perspective(950px) scale(0.88) rotateX(6deg) translateY(4px);
   }
-  68% {
+  65% {
     opacity: 1;
-    transform: perspective(950px) scale(1.04) rotateX(-1.5deg) rotateY(1deg) translateY(0);
+    transform: perspective(950px) scale(1.03) rotateX(-1deg) translateY(0);
   }
   100% {
     opacity: 1;
-    transform: perspective(950px) scale(1) rotateX(0deg) rotateY(0deg) translateY(0);
+    transform: perspective(950px) scale(1) rotateX(0deg) translateY(0);
   }
 }
 
@@ -262,35 +229,35 @@
   }
 }
 
-/* Phase 1: Initial light (0 - 500ms, fades out by 1150ms) */
-.lc-launch-seed {
-  animation: lcSeedLight 1.15s cubic-bezier(0.22, 1, 0.36, 1) 0ms both;
+/* Instant crisp logo reveal (0 - 550ms) */
+.lc-launch-logo {
+  animation: lcLogoReveal3D 0.55s cubic-bezier(0.16, 1, 0.3, 1) 0s both;
   will-change: transform, opacity;
 }
 
-.lc-launch-flare {
-  animation: lcSeedFlare 0.95s cubic-bezier(0.22, 1, 0.36, 1) 60ms both;
+.lc-launch-logo-glow {
+  animation: lcLogoGlow 0.55s ease-out 0s both;
   will-change: transform, opacity;
 }
 
-/* Phase 2: Circular neon energy ring & rotating particles (500 - 1200ms) */
+/* Circular neon energy ring & rotating particles (starts right with logo) */
 .lc-launch-ring-wrap {
-  animation: lcRingExpand 0.7s cubic-bezier(0.16, 1, 0.3, 1) 0.5s both;
+  animation: lcRingExpand 0.55s cubic-bezier(0.16, 1, 0.3, 1) 0.06s both;
   will-change: transform, opacity;
 }
 
 .lc-launch-ring-spin {
-  animation: lcRingSpin 3.4s linear 0.5s infinite;
+  animation: lcRingSpin 3.2s linear 0.06s infinite;
   will-change: transform;
 }
 
 .lc-launch-shockwave {
-  animation: lcRingShockwave 0.85s cubic-bezier(0.16, 1, 0.3, 1) 0.54s both;
+  animation: lcRingShockwave 0.72s cubic-bezier(0.16, 1, 0.3, 1) 0.08s both;
   will-change: transform, opacity;
 }
 
 .lc-launch-orbit-in {
-  animation: lcOrbitFadeIn 0.6s ease-out 0.52s both;
+  animation: lcOrbitFadeIn 0.45s ease-out 0.1s both;
   will-change: transform, opacity;
 }
 
@@ -304,42 +271,30 @@
   will-change: transform;
 }
 
-/* Phase 3: LC logo 3D reveal + light sweep (1200 - 2000ms) */
-.lc-launch-logo {
-  animation: lcLogoReveal3D 0.8s cubic-bezier(0.16, 1, 0.3, 1) 1.2s both;
-  will-change: transform, opacity;
-}
-
-.lc-launch-logo-glow {
-  animation: lcLogoGlow 0.8s ease-out 1.2s both;
-  will-change: transform, opacity;
-}
-
+/* Subtle light sweep across logo */
 .lc-launch-sheen {
-  animation: lcLogoSweep 0.68s cubic-bezier(0.25, 1, 0.5, 1) 1.55s both;
+  animation: lcLogoSweep 0.62s cubic-bezier(0.25, 1, 0.5, 1) 0.42s both;
   will-change: transform, opacity;
 }
 
-/* Phase 4: LiveConnect wordmark reveal (2000 - 2400ms) */
+/* LiveConnect wordmark & horizon line */
 .lc-launch-wordmark {
-  animation: lcWordmarkIn 0.42s cubic-bezier(0.16, 1, 0.3, 1) 2s both;
+  animation: lcWordmarkIn 0.42s cubic-bezier(0.16, 1, 0.3, 1) 0.38s both;
   will-change: transform, opacity;
 }
 
 .lc-launch-horizon {
-  animation: lcHorizonSweep 0.36s cubic-bezier(0.16, 1, 0.3, 1) 2.1s both;
+  animation: lcHorizonSweep 0.36s cubic-bezier(0.16, 1, 0.3, 1) 0.48s both;
   will-change: transform, opacity;
 }
 
-/* Phase 5: Final neon bloom (2400 - 3000ms) */
+/* Ambient neon bloom */
 .lc-launch-final-bloom {
-  animation: lcFinalBloom 0.55s cubic-bezier(0.16, 1, 0.3, 1) 2.4s both;
+  animation: lcFinalBloom 0.5s cubic-bezier(0.16, 1, 0.3, 1) 0.55s both;
   will-change: transform, opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .lc-launch-seed,
-  .lc-launch-flare,
   .lc-launch-shockwave {
     display: none !important;
   }
