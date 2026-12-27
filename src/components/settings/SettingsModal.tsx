@@ -365,29 +365,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Privacy & Discovery Switches (Top Section) */}
           {onUpdatePrivacySettings && (
             <div className="space-y-3 pb-2 border-b border-neutral-200 dark:border-neutral-800">
-              {/* Private Account (Permanent) */}
-              <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
-                    <Lock className="w-5 h-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                        Private Account
-                      </h4>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300">
-                        Always Private
-                      </span>
-                    </div>
-                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                      Every account is private automatically and cannot be changed to public.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Use my location */}
+              {/* Use my location (accounts remain private automatically) */}
               <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-700/60 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3.5 min-w-0">
                   <div

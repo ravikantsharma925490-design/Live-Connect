@@ -481,34 +481,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               </button>
             </div>
 
-            {/* 2b. Account Privacy: Always Private */}
+            {/* 2b. Use my location (accounts remain private automatically) */}
             {onUpdatePrivacySettings && (
               <>
-                <div className="p-4 md:px-6 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
-                      <Lock className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                          Private Account
-                        </h5>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300">
-                          Always Private
-                        </span>
-                      </div>
-                      <p className="text-xs text-neutral-500">
-                        Every account is created private automatically and cannot be turned off.
-                      </p>
-                      {privacyError && (
-                        <p className="text-xs text-red-500 mt-1 font-medium">{privacyError}</p>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* 2c. Use my location */}
                 <div className="p-4 md:px-6 flex items-center justify-between gap-3 hover:bg-neutral-50/50 dark:hover:bg-neutral-800/40 transition-colors">
                   <div className="flex items-center gap-3.5 min-w-0">
                     <div
@@ -528,6 +503,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                       <p className="text-xs text-neutral-500">
                         Suggest people near your approximate city/region
                       </p>
+                      {privacyError && (
+                        <p className="text-xs text-red-500 mt-1 font-medium">{privacyError}</p>
+                      )}
                     </div>
                   </div>
 

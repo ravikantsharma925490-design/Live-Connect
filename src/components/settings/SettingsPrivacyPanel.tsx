@@ -511,7 +511,7 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                   </h4>
                 </div>
 
-                {/* Tab: Account Privacy (Always Private) */}
+                {/* Tab: Account Privacy (Location discovery; accounts remain private automatically) */}
                 <button
                   type="button"
                   onClick={() => setSubView('account_privacy')}
@@ -519,19 +519,14 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
                     <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
-                      <Lock className="w-5 h-5" />
+                      <MapPin className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
-                          Account Privacy
-                        </h5>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300">
-                          Private
-                        </span>
-                      </div>
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
+                        Account Privacy
+                      </h5>
                       <p className="text-xs text-neutral-500">
-                        Always private · Manage location discovery
+                        Manage location discovery
                       </p>
                     </div>
                   </div>
@@ -1227,37 +1222,6 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                   {privacyError}
                 </div>
               )}
-
-              <div className="p-5 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs space-y-4">
-                <div>
-                  <h3 className="text-base font-extrabold text-neutral-900 dark:text-neutral-100">
-                    Account Privacy
-                  </h3>
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-                    Every account is created private automatically and cannot be switched to public.
-                  </p>
-                </div>
-
-                {/* Locked Private Account Status Card */}
-                <div className="w-full p-4 rounded-2xl border flex items-center justify-between gap-3 bg-blue-50/70 dark:bg-blue-950/30 border-blue-500/60 ring-1 ring-blue-500/30">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="p-2.5 rounded-2xl shrink-0 bg-blue-600 text-white">
-                      <Lock className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h4 className="text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                        Private Account
-                      </h4>
-                      <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                        Always enabled for your privacy and cannot be turned off.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 border bg-blue-600 border-blue-600 text-white">
-                    <Check className="w-3.5 h-3.5" />
-                  </div>
-                </div>
-              </div>
 
               {/* Location Discovery Toggle Card */}
               <div className="p-5 rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-xs flex items-center justify-between gap-3">
