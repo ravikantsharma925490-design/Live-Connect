@@ -1535,6 +1535,9 @@ function LiveConnectApp() {
           }
         }}
         onRespondFamilyInvite={respondFamilyInvite}
+        onRespondFriendRequest={socialRelations.respondFriendRequest}
+        getRelationStatus={socialRelations.getRelationStatus}
+        relationsLoading={socialRelations.loading}
         onOpenFriendRequests={() => {
           setIsNotificationOpen(false);
           setAddFriendsInitialRequests(true);

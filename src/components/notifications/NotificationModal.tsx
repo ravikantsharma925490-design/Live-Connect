@@ -20,7 +20,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
-import { AppNotification, Profile } from '@/src/types';
+import { AppNotification, Profile, UserRelationStatus } from '@/src/types';
 import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
@@ -39,6 +39,13 @@ interface NotificationModalProps {
   onOpenOfficialChat?: () => void;
   onOpenFamily?: (familyId?: string) => void;
   onRespondFamilyInvite?: (inviteId: string, action: 'accept' | 'decline') => Promise<any>;
+  onRespondFriendRequest?: (
+    requesterId: string,
+    action: 'accept' | 'reject',
+    requesterProfile?: Profile | null
+  ) => Promise<{ success: boolean; isFriend?: boolean; conversationId?: string | null; error?: string }>;
+  getRelationStatus?: (userId: string) => UserRelationStatus;
+  relationsLoading?: boolean;
   onOpenFriendRequests?: () => void;
 }
 
@@ -55,11 +62,18 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   onOpenOfficialChat,
   onOpenFamily,
   onRespondFamilyInvite,
+  onRespondFriendRequest,
+  getRelationStatus,
+  relationsLoading = false,
   onOpenFriendRequests,
 }) => {
   const { t } = useLanguage();
   const [handledInvites, setHandledInvites] = useState<Record<string, 'accepted' | 'declined' | 'busy'>>({});
   const [inviteErrors, setInviteErrors] = useState<Record<string, string>>({});
+  const [handledFriendRequests, setHandledFriendRequests] = useState<
+    Record<string, 'accepted' | 'rejected' | 'busy'>
+  >({});
+  const [friendReqErrors, setFriendReqErrors] = useState<Record<string, string>>({});
   if (!isOpen) return null;
 
   const getNotificationIcon = (type: AppNotification['type']) => {
@@ -181,6 +195,40 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
           ) : (
             notifications.map((notif) => {
               const actor = notif.actor;
+              const isFriendRequest = notif.type === 'friend_request';
+              const requesterId = isFriendRequest
+                ? notif.actor_id && notif.actor_id !== 'system' && notif.actor_id !== 'official_liveconnect'
+                  ? notif.actor_id
+                  : notif.reference_id || ''
+                : '';
+              const canOpenActorProfile = Boolean(
+                onSelectUser &&
+                  actor &&
+                  notif.actor_id !== 'system' &&
+                  notif.actor_id !== 'official_liveconnect' &&
+                  notif.type !== 'official_chat' &&
+                  !notif.type.startsWith('family_')
+              );
+              const handleOpenActorProfile = (e: React.MouseEvent) => {
+                if (!canOpenActorProfile || !actor || !onSelectUser) return;
+                e.stopPropagation();
+                onSelectUser(actor);
+                if (!notif.is_read) onMarkAsRead(notif.id);
+                onClose();
+              };
+              const relationStatus =
+                isFriendRequest && requesterId && getRelationStatus ? getRelationStatus(requesterId) : undefined;
+              const frState = requesterId ? handledFriendRequests[requesterId] : undefined;
+              const frResolvedStatus: 'accepted' | 'rejected' | 'not_pending' | 'busy' | 'pending' =
+                frState === 'busy'
+                  ? 'busy'
+                  : frState === 'accepted' || relationStatus?.isFriend
+                    ? 'accepted'
+                    : frState === 'rejected'
+                      ? 'rejected'
+                      : !relationsLoading && relationStatus && !relationStatus.hasReceivedFriendRequest
+                        ? 'not_pending'
+                        : 'pending';
 
               return (
                 <div
@@ -196,7 +244,26 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                   )}
                 >
                   {/* Actor Avatar or Icon */}
-                  <div className="relative shrink-0">
+                  <div
+                    onClick={canOpenActorProfile ? handleOpenActorProfile : undefined}
+                    role={canOpenActorProfile ? 'button' : undefined}
+                    tabIndex={canOpenActorProfile ? 0 : undefined}
+                    onKeyDown={
+                      canOpenActorProfile
+                        ? (e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleOpenActorProfile(e as unknown as React.MouseEvent);
+                            }
+                          }
+                        : undefined
+                    }
+                    title={canOpenActorProfile ? t('action.viewProfile') : undefined}
+                    className={cn(
+                      'relative shrink-0',
+                      canOpenActorProfile && 'cursor-pointer transition-transform active:scale-95'
+                    )}
+                  >
                     {notif.type === 'official_chat' ||
                     notif.type === 'verification_approved' ||
                     notif.type === 'verification_rejected' ? (
@@ -208,8 +275,11 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                     ) : actor?.avatar_url ? (
                       <img
                         src={resolveServerUrl(actor.avatar_url)}
-                        alt="Actor"
-                        className="w-10 h-10 rounded-2xl object-cover border border-neutral-200 dark:border-neutral-700"
+                        alt={actor.display_name || 'Actor'}
+                        className={cn(
+                          'w-10 h-10 rounded-2xl object-cover border border-neutral-200 dark:border-neutral-700',
+                          canOpenActorProfile && 'group-hover:border-blue-400/60'
+                        )}
                       />
                     ) : (
                       <div
@@ -228,19 +298,29 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
 
                   {/* Body */}
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between gap-2">
-                      <h5 className="text-xs font-bold text-neutral-900 dark:text-neutral-100 truncate">
-                        {notif.title}
-                      </h5>
-                      <span className="text-[10px] text-neutral-400 shrink-0 flex items-center gap-1 font-medium">
-                        <Clock className="w-2.5 h-2.5" />
-                        {formatTime(notif.created_at)}
-                      </span>
-                    </div>
+                    <div
+                      onClick={canOpenActorProfile ? handleOpenActorProfile : undefined}
+                      className={cn(canOpenActorProfile && 'cursor-pointer group/profile')}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h5
+                          className={cn(
+                            'text-xs font-bold text-neutral-900 dark:text-neutral-100 truncate',
+                            canOpenActorProfile && 'group-hover/profile:text-blue-600 dark:group-hover/profile:text-blue-400 transition-colors'
+                          )}
+                        >
+                          {notif.title}
+                        </h5>
+                        <span className="text-[10px] text-neutral-400 shrink-0 flex items-center gap-1 font-medium">
+                          <Clock className="w-2.5 h-2.5" />
+                          {formatTime(notif.created_at)}
+                        </span>
+                      </div>
 
-                    <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-0.5 leading-snug">
-                      {notif.message}
-                    </p>
+                      <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-0.5 leading-snug">
+                        {notif.message}
+                      </p>
+                    </div>
 
                     {/* Interactive Action Buttons */}
                     <div className="flex flex-wrap items-center gap-2 mt-2">
@@ -345,19 +425,129 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                           </button>
                         )}
 
-                      {notif.type === 'friend_request' && onOpenFriendRequests && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenFriendRequests();
-                            onMarkAsRead(notif.id);
-                            onClose();
-                          }}
-                          className="px-2.5 py-1 text-[11px] font-bold rounded-xl bg-blue-600 hover:bg-blue-700 text-white transition-colors cursor-pointer"
-                        >
-                          View Requests
-                        </button>
+                      {isFriendRequest && requesterId && onRespondFriendRequest ? (
+                        frResolvedStatus === 'accepted' ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                            <CheckCircle className="w-3.5 h-3.5" />
+                            Accepted
+                          </span>
+                        ) : frResolvedStatus === 'rejected' ? (
+                          <span className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                            Rejected
+                          </span>
+                        ) : frResolvedStatus === 'not_pending' ? (
+                          <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                            Request no longer pending
+                          </span>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={frResolvedStatus === 'busy'}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setHandledFriendRequests((prev) => ({ ...prev, [requesterId]: 'busy' }));
+                                setFriendReqErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next[requesterId];
+                                  return next;
+                                });
+                                try {
+                                  const res = await onRespondFriendRequest(requesterId, 'accept', actor);
+                                  if (!res?.success) {
+                                    throw new Error(res?.error || 'Could not accept friend request.');
+                                  }
+                                  setHandledFriendRequests((prev) => ({ ...prev, [requesterId]: 'accepted' }));
+                                  notifications.forEach((n) => {
+                                    if (
+                                      n.type === 'friend_request' &&
+                                      !n.is_read &&
+                                      (n.actor_id === requesterId || n.reference_id === requesterId)
+                                    ) {
+                                      onMarkAsRead(n.id);
+                                    }
+                                  });
+                                } catch (err: any) {
+                                  setFriendReqErrors((prev) => ({
+                                    ...prev,
+                                    [requesterId]: err?.message || 'Could not accept friend request.',
+                                  }));
+                                  setHandledFriendRequests((prev) => {
+                                    const copy = { ...prev };
+                                    delete copy[requesterId];
+                                    return copy;
+                                  });
+                                }
+                              }}
+                              className="px-3 py-1.5 text-[11px] font-bold rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white transition-colors cursor-pointer"
+                            >
+                              Accept
+                            </button>
+                            <button
+                              type="button"
+                              disabled={frResolvedStatus === 'busy'}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setHandledFriendRequests((prev) => ({ ...prev, [requesterId]: 'busy' }));
+                                setFriendReqErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next[requesterId];
+                                  return next;
+                                });
+                                try {
+                                  const res = await onRespondFriendRequest(requesterId, 'reject', actor);
+                                  if (!res?.success) {
+                                    throw new Error(res?.error || 'Could not reject friend request.');
+                                  }
+                                  setHandledFriendRequests((prev) => ({ ...prev, [requesterId]: 'rejected' }));
+                                  notifications.forEach((n) => {
+                                    if (
+                                      n.type === 'friend_request' &&
+                                      !n.is_read &&
+                                      (n.actor_id === requesterId || n.reference_id === requesterId)
+                                    ) {
+                                      onMarkAsRead(n.id);
+                                    }
+                                  });
+                                } catch (err: any) {
+                                  setFriendReqErrors((prev) => ({
+                                    ...prev,
+                                    [requesterId]: err?.message || 'Could not reject friend request.',
+                                  }));
+                                  setHandledFriendRequests((prev) => {
+                                    const copy = { ...prev };
+                                    delete copy[requesterId];
+                                    return copy;
+                                  });
+                                }
+                              }}
+                              className="px-3 py-1.5 text-[11px] font-semibold rounded-xl bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700 disabled:opacity-60 transition-colors cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                            {friendReqErrors[requesterId] && (
+                              <p className="w-full text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+                                {friendReqErrors[requesterId]}
+                              </p>
+                            )}
+                          </>
+                        )
+                      ) : (
+                        isFriendRequest &&
+                        onOpenFriendRequests && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenFriendRequests();
+                              onMarkAsRead(notif.id);
+                              onClose();
+                            }}
+                            className="px-2.5 py-1 text-[11px] font-bold rounded-xl bg-blue-600 hover:bg-blue-700 text-white transition-colors cursor-pointer"
+                          >
+                            View Requests
+                          </button>
+                        )
                       )}
 
                       {notif.type === 'official_chat' && onOpenOfficialChat && (
@@ -379,6 +569,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                         notif.actor_id !== 'system' &&
                         notif.actor_id !== 'official_liveconnect' &&
                         notif.type !== 'official_chat' &&
+                        notif.type !== 'friend_request' &&
                         onSelectUser &&
                         !notif.type.startsWith('family_') && (
                         <button
