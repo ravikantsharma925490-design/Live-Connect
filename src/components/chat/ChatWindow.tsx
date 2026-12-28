@@ -637,7 +637,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     void checkLiveRelation();
   }, [conversation?.id, otherUser?.id, checkLiveRelation]);
 
-  // Keep liveRelation synced with upstream relationStatus updates without cancelling in-flight Firestore checks on identical re-renders
+  // Keep liveRelation synced with upstream relationStatus updates without re-running on identical object references
+  const hasRelationStatus = Boolean(relationStatus);
   const relBlocked = Boolean(relationStatus?.isBlocked);
   const relBlockedByMe = Boolean(relationStatus?.isBlockedByMe);
   const relBlockedByThem = Boolean(relationStatus?.isBlockedByThem);
@@ -646,7 +647,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const relRecv = Boolean(relationStatus?.hasReceivedFriendRequest);
 
   useEffect(() => {
-    if (!relationStatus) return;
+    if (!hasRelationStatus) return;
     updateLiveRelationIfChanged({
       isBlocked: relBlocked,
       isBlockedByMe: relBlockedByMe,
@@ -656,7 +657,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       hasReceivedFriendRequest: relRecv,
     });
   }, [
-    relationStatus,
+    hasRelationStatus,
     relBlocked,
     relBlockedByMe,
     relBlockedByThem,
@@ -666,17 +667,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     updateLiveRelationIfChanged,
   ]);
 
-  // Immediately refresh relation if the peer accepts our friend request
+  // Immediately refresh relation if the peer accepts our friend request or a send/call hits a relation mismatch
   useEffect(() => {
     if (!otherUser?.id || isSelf || typeof window === 'undefined') return;
-    const handleAccepted = (ev: Event) => {
-      const peerId = (ev as CustomEvent<{ userId?: string }>)?.detail?.userId;
+    const handleRefresh = (ev: Event) => {
+      const peerId = (ev as CustomEvent<{ userId?: string; targetUserId?: string }>)?.detail?.userId ||
+        (ev as CustomEvent<{ targetUserId?: string }>)?.detail?.targetUserId;
       if (!peerId || peerId === otherUser.id) {
         void checkLiveRelation();
       }
     };
-    window.addEventListener('liveconnect:friend-accepted', handleAccepted);
-    return () => window.removeEventListener('liveconnect:friend-accepted', handleAccepted);
+    window.addEventListener('liveconnect:friend-accepted', handleRefresh);
+    window.addEventListener('liveconnect:relation-desync', handleRefresh);
+    return () => {
+      window.removeEventListener('liveconnect:friend-accepted', handleRefresh);
+      window.removeEventListener('liveconnect:relation-desync', handleRefresh);
+    };
   }, [otherUser?.id, isSelf, checkLiveRelation]);
 
   // Polling fallback when not using live Firebase listeners, or while actively viewing a pending Requested chat

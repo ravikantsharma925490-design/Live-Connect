@@ -1252,7 +1252,11 @@ export function useMessages(
           return true;
         } catch (err: any) {
           updateMessagesState((prev) => prev.filter((m) => m.id !== tempId && m.client_id !== tempId));
-          setError(err?.message || 'Failed to send message.');
+          const msg = err?.message || 'Failed to send message.';
+          setError(msg);
+          if (typeof window !== 'undefined' && receiverId && (msg.toLowerCase().includes('friend') || msg.toLowerCase().includes('blocked'))) {
+            window.dispatchEvent(new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: receiverId } }));
+          }
           return false;
         }
       }
@@ -1276,7 +1280,11 @@ export function useMessages(
         if (relayRes.status === 403) {
           const errorData = await relayRes.json().catch(() => ({}));
           updateMessagesState((prev) => prev.filter((m) => m.id !== tempId && m.client_id !== tempId));
-          setError(errorData.error || 'Unable to send message to this user.');
+          const msg = errorData.error || 'Unable to send message to this user.';
+          setError(msg);
+          if (typeof window !== 'undefined' && receiverId) {
+            window.dispatchEvent(new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: receiverId } }));
+          }
           return false;
         }
 

@@ -6997,6 +6997,12 @@ async function hydrateFriendsFromFirestoreIfNeeded(
           const tId = String(d.targetId || '');
           if (!rId || !tId || rId === tId) continue;
           if (friendsRes.ok && liveFriendPeers.has(rId)) continue;
+          // If SQLite already accepted this pair while Firestore still has the incoming request, heal Firestore now
+          if (friendsRes.ok && isFriend(viewerId, rId)) {
+            await syncAcceptedFriendToFirestore(fbToken, viewerId, rId).catch(() => {});
+            liveFriendPeers.add(rId);
+            continue;
+          }
           liveIncomingIds.add(rId);
           insertReq.run(rId, tId, String(d.createdAt || nowIso));
         }
@@ -7008,6 +7014,19 @@ async function hydrateFriendsFromFirestoreIfNeeded(
           if (friendsRes.ok && liveFriendPeers.has(tId)) continue;
           liveOutgoingIds.add(tId);
           insertReq.run(rId, tId, String(d.createdAt || nowIso));
+        }
+        // Prune stale SQLite friendships that no longer exist in Firestore when Firestore returns the authoritative list
+        if (friendsRes.ok && friendsRes.docs.length < 500 && reqInRes.ok && reqOutRes.ok) {
+          const existingFriendRows = db
+            .prepare('SELECT user_a, user_b FROM friendships WHERE user_a = ? OR user_b = ?')
+            .all(viewerId, viewerId) as { user_a: string; user_b: string }[];
+          const delFriend = db.prepare('DELETE FROM friendships WHERE user_a = ? AND user_b = ?');
+          for (const row of existingFriendRows) {
+            const peer = row.user_a === viewerId ? row.user_b : row.user_a;
+            if (peer && !peer.startsWith('u_') && !liveFriendPeers.has(peer)) {
+              delFriend.run(row.user_a, row.user_b);
+            }
+          }
         }
         // Prune stale SQLite friend_requests when Firestore confirms the live pending set
         if (friendsRes.ok && reqInRes.ok && reqInRes.docs.length < 200) {

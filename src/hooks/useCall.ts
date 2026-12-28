@@ -1156,10 +1156,16 @@ export function useCall(currentUser?: Profile | null) {
         const rel = await confirmOrRepairFriendshipFs(currentUser.id, calleeId, currentUser, peerProfile);
         if (rel.isBlocked) {
           setCallError('Calling is unavailable because one of you has blocked the other.');
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: calleeId } }));
+          }
           return;
         }
         if (!rel.isFriend) {
           setCallError('Add each other as friends to start calling.');
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: calleeId } }));
+          }
           return;
         }
       }

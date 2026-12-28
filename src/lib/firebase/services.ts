@@ -1897,7 +1897,12 @@ export async function createOrGetDirectConversationFs(
   const isSelf = userId === targetUserId;
 
   if (!isSelf && !options?.skipRelationCheck) {
-    const rel = await fetchRelationStatusFs(userId, targetUserId);
+    const rel = await confirmOrRepairFriendshipFs(
+      userId,
+      targetUserId,
+      currentUserProfile,
+      targetProfile
+    );
     if (rel.isBlocked) {
       throw new Error('Cannot start conversation with a blocked user.');
     }
