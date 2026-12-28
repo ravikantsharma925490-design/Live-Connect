@@ -7045,6 +7045,64 @@ async function hydrateFriendsFromFirestoreIfNeeded(
   return true;
 }
 
+async function ensureFriendConfirmedFromFirestore(
+  fbToken: string | null | undefined,
+  userA: string,
+  userB: string
+): Promise<boolean> {
+  if (!userA || !userB || userA === userB) return false;
+  if (isFriend(userA, userB)) return true;
+  if (!fbToken || fbToken.split('.').length !== 3) return false;
+
+  const pairId = getFriendDocId(userA, userB);
+  const res = await fsRestGetDocWithStatus(fbToken, `friends/${pairId}`);
+  if (res.ok && !res.notFound && res.data) {
+    const [a, b] = getFriendPair(userA, userB);
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at) VALUES (?, ?, ?, ?)'
+    ).run(a, b, String(res.data.createdBy || a), String(res.data.createdAt || nowIso));
+    db.prepare(
+      'DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
+    ).run(a, b, b, a);
+    userFriendsHydrateAt.delete(userA);
+    userFriendsHydrateAt.delete(userB);
+    return true;
+  }
+  return false;
+}
+
+async function syncAcceptedFriendToFirestore(
+  fbToken: string | null | undefined,
+  authUserId: string,
+  peerUserId: string
+): Promise<void> {
+  if (!fbToken || fbToken.split('.').length !== 3) return;
+  const [a, b] = getFriendPair(authUserId, peerUserId);
+  const pairId = `${a}_${b}`;
+
+  // Check if client already created the friendship doc (avoids bogus update-denied error)
+  const existing = await fsRestGetDocWithStatus(fbToken, `friends/${pairId}`);
+  let friendReady = Boolean(existing.ok && !existing.notFound && existing.data);
+
+  if (!friendReady) {
+    // MUST create friends/{pairId} BEFORE deleting friend_requests so Firestore rules pass
+    friendReady = await fsRestSetOrPatchDoc(
+      fbToken,
+      `friends/${pairId}`,
+      { id: pairId, userA: a, userB: b, userIds: [a, b], createdBy: authUserId },
+      { serverTimestampKeys: ['createdAt'] }
+    );
+  }
+
+  if (friendReady) {
+    await Promise.all([
+      fsRestDeleteDoc(fbToken, `friend_requests/${peerUserId}_${authUserId}`).catch(() => {}),
+      fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${peerUserId}`).catch(() => {}),
+    ]);
+  }
+}
+
 function ensureDirectFriendConversationInSqlite(userA: string, userB: string, actorId: string) {
   const convId = getDeterministicDirectConvId(userA, userB);
   const nowIso = new Date().toISOString();
@@ -7340,14 +7398,7 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
         actorProf
       );
       if (fbToken) {
-        const pairId = getFriendDocId(authUserId, targetUserId);
-        void fsRestSetOrPatchDoc(
-          fbToken,
-          `friends/${pairId}`,
-          { id: pairId, userA: a, userB: b, userIds: [a, b], createdBy: authUserId },
-          { serverTimestampKeys: ['createdAt'] }
-        ).catch(() => {});
-        void fsRestDeleteDoc(fbToken, `friend_requests/${targetUserId}_${authUserId}`).catch(() => {});
+        await syncAcceptedFriendToFirestore(fbToken, authUserId, targetUserId).catch(() => {});
       }
       return res.json({ success: true, isFriend: true, requested: false, accepted: true, conversationId: convId });
     }
@@ -7462,15 +7513,7 @@ app.post('/api/friends/requests/:requesterId/respond', requireAuth, async (req, 
     );
 
     if (fbToken) {
-      const pairId = getFriendDocId(authUserId, requesterId);
-      void fsRestSetOrPatchDoc(
-        fbToken,
-        `friends/${pairId}`,
-        { id: pairId, userA: a, userB: b, userIds: [a, b], createdBy: authUserId },
-        { serverTimestampKeys: ['createdAt'] }
-      ).catch(() => {});
-      void fsRestDeleteDoc(fbToken, `friend_requests/${requesterId}_${authUserId}`).catch(() => {});
-      void fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${requesterId}`).catch(() => {});
+      await syncAcceptedFriendToFirestore(fbToken, authUserId, requesterId).catch(() => {});
     }
 
     return res.json({ success: true, isFriend: true, conversationId: convId });
@@ -7748,7 +7791,7 @@ function formatCallRow(row: any) {
   };
 }
 
-app.post('/api/calls/create', (req, res) => {
+app.post('/api/calls/create', async (req, res) => {
   try {
     const { call, callerMeta } = req.body || {};
     if (!call || !call.id || !call.caller_id || !call.callee_id) {
@@ -7759,11 +7802,24 @@ app.post('/api/calls/create', (req, res) => {
       return res.status(403).json({ error: 'Account unavailable for calls' });
     }
 
+    const verifiedUid = await getOptionalAuthUserId(req);
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    if (fbToken && verifiedUid) {
+      await Promise.all([
+        hydrateBlocksFromFirestoreIfNeeded(fbToken, verifiedUid),
+        hydrateFriendsFromFirestoreIfNeeded(fbToken, verifiedUid),
+      ]);
+    }
+
     if (isBlocked(call.caller_id, call.callee_id)) {
       return res.status(403).json({ error: 'Cannot call blocked user' });
     }
 
-    if (!isFriend(call.caller_id, call.callee_id)) {
+    let friended = isFriend(call.caller_id, call.callee_id);
+    if (!friended && fbToken) {
+      friended = await ensureFriendConfirmedFromFirestore(fbToken, call.caller_id, call.callee_id);
+    }
+    if (!friended) {
       return res.status(403).json({ error: 'Add each other as friends to start calling.' });
     }
 
@@ -8689,9 +8745,10 @@ app.post('/api/messages/react', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/messages/send', requireAuth, (req, res) => {
+app.post('/api/messages/send', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
     const { message, recipientId, receiverId, senderProfile, recipientProfile, receiverProfile } = req.body || {};
     if (!message || !message.conversation_id || !message.content) {
       return res.status(400).json({ error: 'Valid message object required' });
@@ -8756,10 +8813,20 @@ app.post('/api/messages/send', requireAuth, (req, res) => {
       if (isTargetUserHidden(targetRecipient)) {
         return res.status(403).json({ error: 'Direct messages to this account are paused' });
       }
+      if (fbToken) {
+        await Promise.all([
+          hydrateBlocksFromFirestoreIfNeeded(fbToken, senderId),
+          hydrateFriendsFromFirestoreIfNeeded(fbToken, senderId),
+        ]);
+      }
       if (isBlocked(senderId, targetRecipient)) {
         return res.status(403).json({ error: 'Cannot message blocked user' });
       }
-      if (!isFriend(senderId, targetRecipient)) {
+      let friended = isFriend(senderId, targetRecipient);
+      if (!friended && fbToken) {
+        friended = await ensureFriendConfirmedFromFirestore(fbToken, senderId, targetRecipient);
+      }
+      if (!friended) {
         return res.status(403).json({ error: 'Add each other as friends to start messaging.' });
       }
     }

@@ -1290,6 +1290,38 @@ export function getFriendDocIdFs(userA: string, userB: string): string {
   return userA < userB ? `${userA}_${userB}` : `${userB}_${userA}`;
 }
 
+async function readRelationDocWithFallback(
+  docPath: string,
+  ...pathSegments: [string, ...string[]]
+): Promise<{ exists: boolean; data?: Record<string, any>; failed?: boolean }> {
+  // 1. Authoritative server read via Firebase SDK
+  try {
+    const snap = await withFirestoreTimeout(getDocFromServer(doc(db, ...pathSegments)), 4500);
+    return snap.exists() ? { exists: true, data: snap.data() } : { exists: false };
+  } catch {
+    // Fall through to REST and local cache on ANY transient/offline/timeout/SDK error
+  }
+
+  // 2. Direct HTTPS Firestore REST fallback
+  try {
+    const restRes = await restGetDocument(docPath);
+    return { exists: Boolean(restRes?.exists), data: restRes?.data };
+  } catch {
+    // Fall through to local SDK cache (populated by live onSnapshot listeners)
+  }
+
+  // 3. Local Firestore cache fallback
+  try {
+    const cacheSnap = await getDoc(doc(db, ...pathSegments));
+    if (cacheSnap.exists()) {
+      return { exists: true, data: cacheSnap.data() };
+    }
+    return { exists: false, failed: true };
+  } catch {
+    return { exists: false, failed: true };
+  }
+}
+
 export async function fetchRelationStatusFs(userId: string, targetUserId: string): Promise<UserRelationStatus> {
   if (!userId || !targetUserId || userId === targetUserId) {
     return {
@@ -1308,17 +1340,22 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
 
   try {
     const [b1, b2, fr, reqOut, reqIn] = await Promise.all([
-      getDocDataFromServerWithRestFallback(`blocks/${forwardId}`, 'blocks', forwardId).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`blocks/${reverseId}`, 'blocks', reverseId).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`friends/${friendId}`, 'friends', friendId).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`friend_requests/${forwardId}`, 'friend_requests', forwardId).catch(() => ({ exists: false })),
-      getDocDataFromServerWithRestFallback(`friend_requests/${reverseId}`, 'friend_requests', reverseId).catch(() => ({ exists: false })),
+      readRelationDocWithFallback(`blocks/${forwardId}`, 'blocks', forwardId),
+      readRelationDocWithFallback(`blocks/${reverseId}`, 'blocks', reverseId),
+      readRelationDocWithFallback(`friends/${friendId}`, 'friends', friendId),
+      readRelationDocWithFallback(`friend_requests/${forwardId}`, 'friend_requests', forwardId),
+      readRelationDocWithFallback(`friend_requests/${reverseId}`, 'friend_requests', reverseId),
     ]);
 
     const isBlockedByMe = Boolean(b1?.exists);
     const isBlockedByThem = Boolean(b2?.exists);
     const isBlocked = isBlockedByMe || isBlockedByThem;
     const isFriend = !isBlocked && Boolean(fr?.exists);
+
+    // Do not falsely claim two friends are not friends when every lookup path failed
+    if (!isBlocked && !isFriend && fr?.failed) {
+      throw new Error('Unable to verify friendship status right now. Please check your connection and try again.');
+    }
 
     return {
       isBlockedByMe,
@@ -1329,6 +1366,9 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
       hasReceivedFriendRequest: !isBlocked && !isFriend && Boolean(reqIn?.exists),
     };
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Unable to verify friendship')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.GET, `friends/${friendId}`);
   }
 }
@@ -2088,7 +2128,17 @@ export async function sendMessageToFirestoreFs(params: {
       throw new Error('Messaging is unavailable because one of you has blocked the other.');
     }
     if (!rel.isFriend) {
-      throw new Error('Add each other as friends to start messaging.');
+      // Double-check live cache & REST directly in case of a brief post-accept propagation delay
+      const pairId = getFriendDocIdFs(senderId, receiverId!);
+      const cachedFriend = await getDoc(doc(db, 'friends', pairId)).catch(() => null);
+      let confirmedFriend = Boolean(cachedFriend?.exists());
+      if (!confirmedFriend) {
+        const restFriend = await restGetDocument(`friends/${pairId}`).catch(() => null);
+        confirmedFriend = Boolean(restFriend?.exists);
+      }
+      if (!confirmedFriend) {
+        throw new Error('Add each other as friends to start messaging.');
+      }
     }
   }
 
