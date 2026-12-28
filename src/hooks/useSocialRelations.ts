@@ -6,6 +6,7 @@ import { auth, db, isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import {
   blockUserFs,
   cancelFriendRequestFs,
+  confirmOrRepairFriendshipFs,
   fetchPublicProfileFs,
   fetchRelationStatusFs,
   removeFriendFs,
@@ -192,12 +193,35 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         () => {}
       );
 
+      let fsFriendsServerSynced = false;
+      const fsFriendsIdsRef = new Set<string>();
+      const attemptedHealRef = new Set<string>();
+
       const fallbackSyncRequests = (replaceRequests = false) => {
         void fetchFriendRequestsApi()
           .then((reqData) => {
             if (!reqData) return;
             const confirmedFriends = new Set(reqData.friendIds);
-            if (confirmedFriends.size > 0) {
+
+            // Auto-heal any SQLite friend that isn't in Firestore yet (e.g. if an incoming request is pending in Firestore)
+            if (confirmedFriends.size > 0 && fsFriendsServerSynced) {
+              confirmedFriends.forEach((fid) => {
+                if (!fsFriendsIdsRef.has(fid) && !attemptedHealRef.has(fid)) {
+                  attemptedHealRef.add(fid);
+                  void confirmOrRepairFriendshipFs(currentUserId, fid, currentProfileRef.current, null)
+                    .then((healed) => {
+                      if (healed.isFriend) {
+                        fsFriendsIdsRef.add(fid);
+                        setFriendsSet((prev) => new Set([...prev, fid]));
+                      }
+                    })
+                    .catch(() => {});
+                }
+              });
+            }
+
+            // Only merge SQLite friendIds if live Firestore friends snapshot hasn't synced from server or errored
+            if (confirmedFriends.size > 0 && !fsFriendsServerSynced) {
               setFriendsSet((prev) => {
                 let changed = false;
                 const next = new Set(prev);
@@ -214,11 +238,12 @@ export function useSocialRelations(currentProfile?: Profile | null) {
               setSentRequestsSet(new Set(reqData.outgoingIds));
               setIncomingRequests(reqData.incoming);
               setReceivedRequestsSet(new Set(reqData.incoming.map((r) => r.requesterId)));
-            } else if (confirmedFriends.size > 0) {
+            } else if (fsFriendsIdsRef.size > 0 || (!fsFriendsServerSynced && confirmedFriends.size > 0)) {
+              const verifiedSet = fsFriendsServerSynced ? fsFriendsIdsRef : confirmedFriends;
               setSentRequestsSet((prev) => {
                 let changed = false;
                 const next = new Set(prev);
-                confirmedFriends.forEach((fid) => {
+                verifiedSet.forEach((fid) => {
                   if (next.delete(fid)) changed = true;
                 });
                 return changed ? next : prev;
@@ -226,13 +251,13 @@ export function useSocialRelations(currentProfile?: Profile | null) {
               setReceivedRequestsSet((prev) => {
                 let changed = false;
                 const next = new Set(prev);
-                confirmedFriends.forEach((fid) => {
+                verifiedSet.forEach((fid) => {
                   if (next.delete(fid)) changed = true;
                 });
                 return changed ? next : prev;
               });
               setIncomingRequests((prev) => {
-                const filtered = prev.filter((item) => !confirmedFriends.has(item.requesterId));
+                const filtered = prev.filter((item) => !verifiedSet.has(item.requesterId));
                 return filtered.length === prev.length ? prev : filtered;
               });
             }
@@ -244,13 +269,18 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         qFriends,
         (snap) => {
           const ids = new Set<string>();
+          fsFriendsIdsRef.clear();
           snap.forEach((d) => {
             const data = d.data();
             const other = data?.userA === currentUserId ? data?.userB : data?.userA;
             if (typeof other === 'string' && other && other !== currentUserId) {
               ids.add(other);
+              fsFriendsIdsRef.add(other);
             }
           });
+          if (!snap.metadata.fromCache) {
+            fsFriendsServerSynced = true;
+          }
           setFriendsSet(ids);
           if (ids.size > 0) {
             setSentRequestsSet((prev) => {
@@ -277,6 +307,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         },
         (err) => {
           console.warn('[SocialRelations] friends listener failed, syncing fallback:', err?.message || err);
+          fsFriendsServerSynced = false;
           fallbackSyncRequests(true);
         }
       );

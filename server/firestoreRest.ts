@@ -159,7 +159,7 @@ export async function fsRestSetOrPatchDoc(
   idToken: string | null | undefined,
   docPath: string,
   fieldsObj: Record<string, any>,
-  options?: { updateMask?: string[]; timestampKeys?: string[]; serverTimestampKeys?: string[] }
+  options?: { updateMask?: string[]; timestampKeys?: string[]; serverTimestampKeys?: string[]; createOnly?: boolean }
 ): Promise<boolean> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
@@ -175,7 +175,7 @@ export async function fsRestSetOrPatchDoc(
       }
     }
 
-    if (serverTsSet.size > 0) {
+    if (serverTsSet.size > 0 || options?.createOnly) {
       const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:commit`;
       const docPrefix = `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents`;
       const maskFields = (options?.updateMask || []).filter((f) => !serverTsSet.has(f));
@@ -184,11 +184,16 @@ export async function fsRestSetOrPatchDoc(
           name: `${docPrefix}/${cleanPath}`,
           fields,
         },
-        updateTransforms: Array.from(serverTsSet).map((fieldPath) => ({
+      };
+      if (serverTsSet.size > 0) {
+        writeOp.updateTransforms = Array.from(serverTsSet).map((fieldPath) => ({
           fieldPath,
           setToServerValue: 'REQUEST_TIME',
-        })),
-      };
+        }));
+      }
+      if (options?.createOnly) {
+        writeOp.currentDocument = { exists: false };
+      }
       if (options?.updateMask?.length) {
         writeOp.updateMask = { fieldPaths: maskFields };
       }
@@ -203,6 +208,9 @@ export async function fsRestSetOrPatchDoc(
       });
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
+        if (options?.createOnly && (resp.status === 409 || errBody.includes('ALREADY_EXISTS') || errBody.includes('FAILED_PRECONDITION'))) {
+          return true;
+        }
         console.warn(`[FirestoreRest] COMMIT failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
       }
       return resp.ok;

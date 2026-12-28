@@ -31,7 +31,9 @@ import {
   sanitizeStr,
   sanitizeOptionalStr,
 } from '@/src/lib/firebase/client';
-import { fetchPublicProfileFs, fetchRelationStatusFs } from '@/src/lib/firebase/services';
+import { confirmOrRepairFriendshipFs, fetchPublicProfileFs } from '@/src/lib/firebase/services';
+import { isOfflineOrUnavailableError, restCommitWrites } from '@/src/lib/firebase/restFallback';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 import { reportTelemetry } from '@/src/lib/bannedWordsCheck';
 
 function createFallbackProfile(id: string, name = 'Caller'): Profile {
@@ -1151,7 +1153,7 @@ export function useCall(currentUser?: Profile | null) {
 
     try {
       if (isFirebaseSessionActive(currentUser.id)) {
-        const rel = await fetchRelationStatusFs(currentUser.id, calleeId);
+        const rel = await confirmOrRepairFriendshipFs(currentUser.id, calleeId, currentUser, peerProfile);
         if (rel.isBlocked) {
           setCallError('Calling is unavailable because one of you has blocked the other.');
           return;
@@ -1201,7 +1203,7 @@ export function useCall(currentUser?: Profile | null) {
       });
 
       if (isFirebaseSessionActive(currentUser.id)) {
-        await setDoc(doc(db, 'calls', callId), {
+        const callDocData = {
           id: callId,
           callerId: currentUser.id,
           calleeId,
@@ -1215,9 +1217,27 @@ export function useCall(currentUser?: Profile | null) {
           callType,
           status: 'calling',
           roomName,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        };
+        try {
+          await setDoc(doc(db, 'calls', callId), {
+            ...callDocData,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (callWriteErr) {
+          if (isOfflineOrUnavailableError(callWriteErr)) {
+            await restCommitWrites([
+              {
+                type: 'set',
+                path: `calls/${callId}`,
+                data: callDocData,
+                serverTimestampFields: ['createdAt', 'updatedAt'],
+              },
+            ]);
+          } else {
+            throw callWriteErr;
+          }
+        }
 
         void reportTelemetry('call_created', callId);
 
@@ -1261,9 +1281,10 @@ export function useCall(currentUser?: Profile | null) {
           }
         }
 
+        const authHeaders = await getAuthHeaders();
         fetch('/api/calls/create', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             call: newCall,
             callerMeta: currentUser,

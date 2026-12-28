@@ -7072,6 +7072,14 @@ async function ensureFriendConfirmedFromFirestore(
   return false;
 }
 
+function sanitizeFsOptionalStr(val: any, maxLen: number, rejectOverMax = false): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > maxLen) return rejectOverMax ? null : trimmed.slice(0, maxLen);
+  return trimmed;
+}
+
 async function syncAcceptedFriendToFirestore(
   fbToken: string | null | undefined,
   authUserId: string,
@@ -7086,13 +7094,17 @@ async function syncAcceptedFriendToFirestore(
   let friendReady = Boolean(existing.ok && !existing.notFound && existing.data);
 
   if (!friendReady) {
-    // MUST create friends/{pairId} BEFORE deleting friend_requests so Firestore rules pass
-    friendReady = await fsRestSetOrPatchDoc(
-      fbToken,
-      `friends/${pairId}`,
-      { id: pairId, userA: a, userB: b, userIds: [a, b], createdBy: authUserId },
-      { serverTimestampKeys: ['createdAt'] }
-    );
+    // Firestore rules require the incoming friend_requests/{peer}_{auth} doc to exist before creating friends/{pairId}
+    const incomingReq = await fsRestGetDocWithStatus(fbToken, `friend_requests/${peerUserId}_${authUserId}`);
+    if (incomingReq.ok && !incomingReq.notFound && incomingReq.data) {
+      // MUST create friends/{pairId} BEFORE deleting friend_requests so Firestore rules pass
+      friendReady = await fsRestSetOrPatchDoc(
+        fbToken,
+        `friends/${pairId}`,
+        { id: pairId, userA: a, userB: b, userIds: [a, b], createdBy: authUserId },
+        { serverTimestampKeys: ['createdAt'], createOnly: true }
+      );
+    }
   }
 
   if (friendReady) {
@@ -7435,14 +7447,19 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
     if (isBlocked(authUserId, targetUserId)) {
       return res.status(403).json({ error: 'Cannot send friend request to this user' });
     }
-    if (isFriend(authUserId, targetUserId)) {
+    if (isFriend(authUserId, targetUserId) || (fbToken && (await ensureFriendConfirmedFromFirestore(fbToken, authUserId, targetUserId)))) {
       const convId = ensureDirectFriendConversationInSqlite(authUserId, targetUserId, authUserId);
       return res.json({ success: true, isFriend: true, requested: false, conversationId: convId });
     }
 
     const nowIso = new Date().toISOString();
+    const reverseFsReq = fbToken && !hasPendingFriendRequest(targetUserId, authUserId)
+      ? await fsRestGetDocWithStatus(fbToken, `friend_requests/${targetUserId}_${authUserId}`)
+      : null;
+    const hasReverseReq = hasPendingFriendRequest(targetUserId, authUserId) || Boolean(reverseFsReq?.ok && !reverseFsReq.notFound && reverseFsReq.data);
+
     // If they already sent us a request, accept immediately to become friends + auto-create chat!
-    if (hasPendingFriendRequest(targetUserId, authUserId)) {
+    if (hasReverseReq) {
       const [a, b] = getFriendPair(authUserId, targetUserId);
       db.prepare(
         'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at) VALUES (?, ?, ?, ?)'
@@ -7485,20 +7502,30 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
 
     if (fbToken) {
       const reqId = `${authUserId}_${targetUserId}`;
-      void fsRestSetOrPatchDoc(
-        fbToken,
-        `friend_requests/${reqId}`,
-        {
-          id: reqId,
-          requesterId: authUserId,
-          targetId: targetUserId,
-          status: 'pending',
-          requesterDisplayName: actorProf?.display_name || null,
-          requesterUsername: actorProf?.username || null,
-          requesterAvatarUrl: actorProf?.avatar_url || null,
-        },
-        { serverTimestampKeys: ['createdAt', 'updatedAt'] }
-      ).catch(() => {});
+      void (async () => {
+        const [existingReq, targetPub] = await Promise.all([
+          fsRestGetDocWithStatus(fbToken, `friend_requests/${reqId}`),
+          fsRestGetDocWithStatus(fbToken, `public_profiles/${targetUserId}`),
+        ]);
+        // Skip if client already created it (allow update: if false) or target public_profile doesn't exist
+        if ((existingReq.ok && !existingReq.notFound) || targetPub.notFound) {
+          return;
+        }
+        await fsRestSetOrPatchDoc(
+          fbToken,
+          `friend_requests/${reqId}`,
+          {
+            id: reqId,
+            requesterId: authUserId,
+            targetId: targetUserId,
+            status: 'pending',
+            requesterDisplayName: sanitizeFsOptionalStr(actorProf?.display_name, 80),
+            requesterUsername: sanitizeFsOptionalStr(actorProf?.username, 32),
+            requesterAvatarUrl: sanitizeFsOptionalStr(actorProf?.avatar_url, 1024, true),
+          },
+          { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
+        );
+      })().catch(() => {});
     }
 
     return res.json({ success: true, isFriend: false, requested: true });
@@ -7640,12 +7667,20 @@ function handleBlockUser(req: express.Request, res: express.Response) {
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
     if (fbToken) {
       const blockDocId = `${authUserId}_${targetUserId}`;
-      void fsRestSetOrPatchDoc(
-        fbToken,
-        `blocks/${blockDocId}`,
-        { id: blockDocId, blockerId: authUserId, blockedId: targetUserId },
-        { serverTimestampKeys: ['createdAt'] }
-      ).catch(() => {});
+      void (async () => {
+        const [existingBlock, targetPub] = await Promise.all([
+          fsRestGetDocWithStatus(fbToken, `blocks/${blockDocId}`),
+          fsRestGetDocWithStatus(fbToken, `public_profiles/${targetUserId}`),
+        ]);
+        if (!(existingBlock.ok && !existingBlock.notFound) && !targetPub.notFound) {
+          await fsRestSetOrPatchDoc(
+            fbToken,
+            `blocks/${blockDocId}`,
+            { id: blockDocId, blockerId: authUserId, blockedId: targetUserId },
+            { serverTimestampKeys: ['createdAt'], createOnly: true }
+          );
+        }
+      })().catch(() => {});
       void fsRestDeleteDoc(fbToken, `friends/${fa}_${fb}`).catch(() => {});
       void fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${targetUserId}`).catch(() => {});
       void fsRestDeleteDoc(fbToken, `friend_requests/${targetUserId}_${authUserId}`).catch(() => {});

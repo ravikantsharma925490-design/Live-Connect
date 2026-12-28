@@ -14,9 +14,13 @@ interface B2Config {
 }
 
 interface B2AuthState {
+  accountId: string;
   authorizationToken: string;
   apiUrl: string;
   downloadUrl: string;
+  allowedBucketId: string | null;
+  allowedBucketName: string | null;
+  allowedCapabilities: string[];
   expiresAt: number;
 }
 
@@ -29,13 +33,57 @@ interface B2UploadTarget {
 let cachedAuth: B2AuthState | null = null;
 let cachedUploadTarget: B2UploadTarget | null = null;
 
-function getB2Config(): B2Config | null {
-  const keyId = String(process.env.B2_KEY_ID || '').trim();
-  const applicationKey = String(process.env.B2_APPLICATION_KEY || '').trim();
-  const bucketName = String(process.env.B2_BUCKET_NAME || '').trim();
-  const bucketId = String(process.env.B2_BUCKET_ID || '').trim();
+function cleanEnvVal(raw?: string): string {
+  let v = String(raw || '').trim();
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
 
-  if (!keyId || !applicationKey || !bucketName || !bucketId) {
+async function readB2ErrorReason(resp: Response): Promise<string> {
+  try {
+    const text = await resp.text();
+    if (!text) return '';
+    try {
+      const json = JSON.parse(text) as { code?: string; message?: string };
+      const parts = [json?.code, json?.message]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean);
+      return parts.join(': ').slice(0, 140);
+    } catch {
+      return text.replace(/\s+/g, ' ').trim().slice(0, 140);
+    }
+  } catch {
+    return '';
+  }
+}
+
+function resolveEffectiveBucketId(cfg: B2Config, auth: B2AuthState): string {
+  const configured = cfg.bucketId;
+  if (auth.allowedBucketId) {
+    // If key is scoped to a single bucket and env var is mismatched or invalid format, use B2's authorized bucketId
+    if (!configured || configured !== auth.allowedBucketId) {
+      return auth.allowedBucketId;
+    }
+  }
+  return configured;
+}
+
+function resolveEffectiveBucketName(cfg: B2Config, auth: B2AuthState): string {
+  if (auth.allowedBucketName && (!cfg.bucketName || cfg.bucketName !== auth.allowedBucketName)) {
+    return auth.allowedBucketName;
+  }
+  return cfg.bucketName;
+}
+
+function getB2Config(): B2Config | null {
+  const keyId = cleanEnvVal(process.env.B2_KEY_ID);
+  const applicationKey = cleanEnvVal(process.env.B2_APPLICATION_KEY);
+  const bucketName = cleanEnvVal(process.env.B2_BUCKET_NAME);
+  const bucketId = cleanEnvVal(process.env.B2_BUCKET_ID);
+
+  if (!keyId || !applicationKey || (!bucketName && !bucketId)) {
     return null;
   }
   return { keyId, applicationKey, bucketName, bucketId };
@@ -120,13 +168,20 @@ async function authorizeB2(forceRefresh = false): Promise<B2AuthState> {
   });
 
   if (!resp.ok) {
-    throw new Error(`Backblaze B2 auth failed (${resp.status}).`);
+    const reason = await readB2ErrorReason(resp);
+    throw new Error(`Backblaze B2 auth failed (${resp.status})${reason ? `: ${reason}` : '.'}`);
   }
 
   const data = (await resp.json()) as {
+    accountId?: string;
     authorizationToken?: string;
     apiUrl?: string;
     downloadUrl?: string;
+    allowed?: {
+      bucketId?: string | null;
+      bucketName?: string | null;
+      capabilities?: string[];
+    };
   };
 
   if (!data?.authorizationToken || !data?.apiUrl || !data?.downloadUrl) {
@@ -137,9 +192,15 @@ async function authorizeB2(forceRefresh = false): Promise<B2AuthState> {
   }
 
   cachedAuth = {
+    accountId: data.accountId ? String(data.accountId).trim() : '',
     authorizationToken: data.authorizationToken,
     apiUrl: data.apiUrl.replace(/\/+$/, ''),
     downloadUrl: data.downloadUrl.replace(/\/+$/, ''),
+    allowedBucketId: data.allowed?.bucketId ? String(data.allowed.bucketId).trim() : null,
+    allowedBucketName: data.allowed?.bucketName ? String(data.allowed.bucketName).trim() : null,
+    allowedCapabilities: Array.isArray(data.allowed?.capabilities)
+      ? data.allowed!.capabilities.map((c) => String(c))
+      : [],
     expiresAt: Date.now() + B2_AUTH_CACHE_TTL_MS,
   };
   cachedUploadTarget = null;
@@ -157,13 +218,17 @@ async function getUploadTarget(forceRefresh = false): Promise<B2UploadTarget> {
   }
 
   let auth = await authorizeB2(forceRefresh);
+  const bucketId = resolveEffectiveBucketId(cfg, auth);
+  if (!bucketId) {
+    throw new Error('Backblaze B2 bucket ID is missing.');
+  }
   let resp = await fetch(`${auth.apiUrl}/b2api/v2/b2_get_upload_url`, {
     method: 'POST',
     headers: {
       Authorization: auth.authorizationToken,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ bucketId: cfg.bucketId }),
+    body: JSON.stringify({ bucketId }),
   });
 
   if (resp.status === 401) {
@@ -174,12 +239,13 @@ async function getUploadTarget(forceRefresh = false): Promise<B2UploadTarget> {
         Authorization: auth.authorizationToken,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ bucketId: cfg.bucketId }),
+      body: JSON.stringify({ bucketId: resolveEffectiveBucketId(cfg, auth) }),
     });
   }
 
   if (!resp.ok) {
-    throw new Error(`Backblaze B2 get_upload_url failed (${resp.status}).`);
+    const reason = await readB2ErrorReason(resp);
+    throw new Error(`Backblaze B2 get_upload_url failed (${resp.status})${reason ? `: ${reason}` : '.'}`);
   }
 
   const data = (await resp.json()) as {
@@ -286,10 +352,10 @@ export async function streamB2FileToResponse(
   if (!safeKey) return 'not_found';
 
   const encodedKey = encodeB2PathSegments(safeKey);
-  const encodedBucket = encodeURIComponent(cfg.bucketName);
 
   try {
     let auth = await authorizeB2(false);
+    let encodedBucket = encodeURIComponent(resolveEffectiveBucketName(cfg, auth));
     const buildHeaders = (token: string): Record<string, string> => {
       const h: Record<string, string> = { Authorization: token };
       if (reqRange && /^bytes=\d*-\d*$/i.test(reqRange.trim())) {
@@ -305,6 +371,7 @@ export async function streamB2FileToResponse(
 
     if (resp.status === 401) {
       auth = await authorizeB2(true);
+      encodedBucket = encodeURIComponent(resolveEffectiveBucketName(cfg, auth));
       resp = await fetch(`${auth.downloadUrl}/file/${encodedBucket}/${encodedKey}`, {
         method: 'GET',
         headers: buildHeaders(auth.authorizationToken),
@@ -363,6 +430,8 @@ export async function deleteAssetFromB2(rawRef: string): Promise<boolean> {
 
   try {
     let auth = await authorizeB2(false);
+    const bucketId = resolveEffectiveBucketId(cfg, auth);
+    if (!bucketId) return false;
     let listResp = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_file_versions`, {
       method: 'POST',
       headers: {
@@ -370,7 +439,7 @@ export async function deleteAssetFromB2(rawRef: string): Promise<boolean> {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        bucketId: cfg.bucketId,
+        bucketId,
         startFileName: safeKey,
         prefix: safeKey,
         maxFileCount: 10,
@@ -386,7 +455,7 @@ export async function deleteAssetFromB2(rawRef: string): Promise<boolean> {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          bucketId: cfg.bucketId,
+          bucketId: resolveEffectiveBucketId(cfg, auth),
           startFileName: safeKey,
           prefix: safeKey,
           maxFileCount: 10,
@@ -494,6 +563,30 @@ export async function getB2StorageUsage(): Promise<B2StorageUsage> {
 
   try {
     let auth = await authorizeB2(false);
+    let effectiveBucketId = resolveEffectiveBucketId(cfg, auth);
+    let effectiveBucketName = resolveEffectiveBucketName(cfg, auth);
+
+    // If bucketId wasn't provided and key isn't scoped to one bucket, look it up by bucketName
+    if (!effectiveBucketId && effectiveBucketName && auth.accountId) {
+      const bucketsResp = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_buckets`, {
+        method: 'POST',
+        headers: {
+          Authorization: auth.authorizationToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ accountId: auth.accountId, bucketName: effectiveBucketName }),
+      });
+      if (bucketsResp.ok) {
+        const bData = (await bucketsResp.json()) as { buckets?: Array<{ bucketId?: string; bucketName?: string }> };
+        const matched = (bData?.buckets || []).find((b) => b?.bucketName === effectiveBucketName && b?.bucketId);
+        if (matched?.bucketId) effectiveBucketId = String(matched.bucketId).trim();
+      }
+    }
+
+    if (!effectiveBucketId) {
+      throw new Error('Backblaze B2 bucket ID is missing or invalid.');
+    }
+
     let nextFileName: string | null = null;
     let totalBytes = 0;
     let fileCount = 0;
@@ -503,7 +596,7 @@ export async function getB2StorageUsage(): Promise<B2StorageUsage> {
 
     for (let page = 0; page < maxPages; page++) {
       const payload: Record<string, any> = {
-        bucketId: cfg.bucketId,
+        bucketId: effectiveBucketId,
         maxFileCount: 1000,
       };
       if (nextFileName) {
@@ -521,6 +614,9 @@ export async function getB2StorageUsage(): Promise<B2StorageUsage> {
 
       if (resp.status === 401) {
         auth = await authorizeB2(true);
+        effectiveBucketId = resolveEffectiveBucketId(cfg, auth) || effectiveBucketId;
+        effectiveBucketName = resolveEffectiveBucketName(cfg, auth);
+        payload.bucketId = effectiveBucketId;
         resp = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_file_names`, {
           method: 'POST',
           headers: {
@@ -532,7 +628,8 @@ export async function getB2StorageUsage(): Promise<B2StorageUsage> {
       }
 
       if (!resp.ok) {
-        throw new Error(`Backblaze B2 usage check failed (${resp.status}).`);
+        const reason = await readB2ErrorReason(resp);
+        throw new Error(`Backblaze B2 usage check failed (${resp.status})${reason ? `: ${reason}` : '.'}`);
       }
 
       const data = (await resp.json()) as {
@@ -580,7 +677,7 @@ export async function getB2StorageUsage(): Promise<B2StorageUsage> {
     return {
       configured: true,
       status: 'connected',
-      bucketName: cfg.bucketName,
+      bucketName: effectiveBucketName || cfg.bucketName,
       totalBytes,
       freeLimitBytes: B2_FREE_TIER_BYTES,
       usedPercent,

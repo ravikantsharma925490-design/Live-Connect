@@ -1373,6 +1373,56 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
   }
 }
 
+/**
+ * Verifies mutual friendship in Firestore (server -> REST -> cache) and, if a peer's
+ * incoming friend_request doc is still pending in Firestore (e.g. after SQLite-side accept),
+ * automatically completes the Firestore friendship doc so messaging & calling work seamlessly.
+ */
+export async function confirmOrRepairFriendshipFs(
+  userId: string,
+  targetUserId: string,
+  userProfile?: Profile | null,
+  targetProfile?: Profile | null
+): Promise<{ isBlocked: boolean; isFriend: boolean }> {
+  const rel = await fetchRelationStatusFs(userId, targetUserId);
+  if (rel.isBlocked) {
+    return { isBlocked: true, isFriend: false };
+  }
+  if (rel.isFriend) {
+    return { isBlocked: false, isFriend: true };
+  }
+
+  const pairId = getFriendDocIdFs(userId, targetUserId);
+  const cachedFriend = await getDoc(doc(db, 'friends', pairId)).catch(() => null);
+  if (cachedFriend?.exists()) {
+    return { isBlocked: false, isFriend: true };
+  }
+
+  const restFriend = await restGetDocument(`friends/${pairId}`).catch(() => null);
+  if (restFriend?.exists) {
+    return { isBlocked: false, isFriend: true };
+  }
+
+  // If the peer already has a pending request in Firestore, auto-accept it to heal missing friends doc
+  let hasIncomingReq = rel.hasReceivedFriendRequest;
+  if (!hasIncomingReq) {
+    const reqIn = await restGetDocument(`friend_requests/${targetUserId}_${userId}`).catch(() => null);
+    hasIncomingReq = Boolean(reqIn?.exists);
+  }
+  if (hasIncomingReq) {
+    try {
+      const healed = await respondFriendRequestFs(userId, targetUserId, 'accept', userProfile, targetProfile);
+      if (healed.isFriend) {
+        return { isBlocked: false, isFriend: true };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  return { isBlocked: false, isFriend: false };
+}
+
 export async function sendFriendRequestFs(
   userId: string,
   targetUserId: string,
@@ -2111,7 +2161,9 @@ export async function sendMessageToFirestoreFs(params: {
 
   // Parallelize relation verification, conversation metadata lookup, and peer profile lookup
   const [rel, convLookup, resolvedPeerProf] = await Promise.all([
-    isPeerChat && receiverId && !isSystemMsg ? fetchRelationStatusFs(senderId, receiverId) : Promise.resolve(null),
+    isPeerChat && receiverId && !isSystemMsg
+      ? confirmOrRepairFriendshipFs(senderId, receiverId, senderProfile, receiverProfile)
+      : Promise.resolve(null),
     getDocDataWithRestFallback(`conversations/${conversationId}`, 'conversations', conversationId).catch(() => ({
       exists: false,
       data: undefined,
@@ -2128,17 +2180,7 @@ export async function sendMessageToFirestoreFs(params: {
       throw new Error('Messaging is unavailable because one of you has blocked the other.');
     }
     if (!rel.isFriend) {
-      // Double-check live cache & REST directly in case of a brief post-accept propagation delay
-      const pairId = getFriendDocIdFs(senderId, receiverId!);
-      const cachedFriend = await getDoc(doc(db, 'friends', pairId)).catch(() => null);
-      let confirmedFriend = Boolean(cachedFriend?.exists());
-      if (!confirmedFriend) {
-        const restFriend = await restGetDocument(`friends/${pairId}`).catch(() => null);
-        confirmedFriend = Boolean(restFriend?.exists);
-      }
-      if (!confirmedFriend) {
-        throw new Error('Add each other as friends to start messaging.');
-      }
+      throw new Error('Add each other as friends to start messaging.');
     }
   }
 

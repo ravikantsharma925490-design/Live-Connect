@@ -637,13 +637,34 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     void checkLiveRelation();
   }, [conversation?.id, otherUser?.id, checkLiveRelation]);
 
-  // Keep liveRelation synced with upstream relationStatus updates too
+  // Keep liveRelation synced with upstream relationStatus updates without cancelling in-flight Firestore checks on identical re-renders
+  const relBlocked = Boolean(relationStatus?.isBlocked);
+  const relBlockedByMe = Boolean(relationStatus?.isBlockedByMe);
+  const relBlockedByThem = Boolean(relationStatus?.isBlockedByThem);
+  const relIsFriend = Boolean(relationStatus?.isFriend);
+  const relSent = Boolean(relationStatus?.hasSentFriendRequest);
+  const relRecv = Boolean(relationStatus?.hasReceivedFriendRequest);
+
   useEffect(() => {
-    if (relationStatus) {
-      relationCheckSeqRef.current += 1;
-      updateLiveRelationIfChanged(relationStatus);
-    }
-  }, [relationStatus, updateLiveRelationIfChanged]);
+    if (!relationStatus) return;
+    updateLiveRelationIfChanged({
+      isBlocked: relBlocked,
+      isBlockedByMe: relBlockedByMe,
+      isBlockedByThem: relBlockedByThem,
+      isFriend: relIsFriend,
+      hasSentFriendRequest: relSent,
+      hasReceivedFriendRequest: relRecv,
+    });
+  }, [
+    relationStatus,
+    relBlocked,
+    relBlockedByMe,
+    relBlockedByThem,
+    relIsFriend,
+    relSent,
+    relRecv,
+    updateLiveRelationIfChanged,
+  ]);
 
   // Immediately refresh relation if the peer accepts our friend request
   useEffect(() => {
