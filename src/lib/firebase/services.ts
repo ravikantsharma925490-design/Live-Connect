@@ -314,7 +314,7 @@ async function ensureSelfPublicProfileDocFs(userId: string, userMeta?: Profile |
       ? rawName
       : `user_${generateUUID().replace(/-/g, '').slice(0, 8)}`;
     const cleanDisplayName = sanitizeStr(userMeta?.display_name, FIREBASE_CONSTRAINTS.MAX_DISPLAY_NAME) || cleanUsername;
-    await setDoc(doc(db, 'public_profiles', userId), {
+    const publicProfileData = {
       id: userId,
       username: cleanUsername,
       displayName: cleanDisplayName,
@@ -325,10 +325,29 @@ async function ensureSelfPublicProfileDocFs(userId: string, userMeta?: Profile |
       isPrivate: true,
       isOnline: true,
       isPublic: true,
-      lastSeen: serverTimestamp(),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    };
+    try {
+      await withFirestoreTimeout(
+        setDoc(doc(db, 'public_profiles', userId), {
+          ...publicProfileData,
+          lastSeen: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        4500
+      );
+    } catch (writeErr) {
+      if (isOfflineOrUnavailableError(writeErr)) {
+        await restCommitWrites([
+          {
+            type: 'set',
+            path: `public_profiles/${userId}`,
+            data: publicProfileData,
+            serverTimestampFields: ['lastSeen', 'createdAt', 'updatedAt'],
+          },
+        ]).catch(() => {});
+      }
+    }
   } catch {
     // Non-fatal best-effort profile sync
   }
@@ -1589,9 +1608,14 @@ export async function respondFriendRequestFs(
   const [userA, userB] = targetId < requesterId ? [targetId, requesterId] : [requesterId, targetId];
 
   if (action === 'reject') {
-    await withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 6000).catch(() =>
-      restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {})
-    );
+    await Promise.all([
+      withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 4500).catch(() =>
+        restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {})
+      ),
+      withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reverseReqId)), 4500).catch(() =>
+        restCommitWrites([{ type: 'delete', path: `friend_requests/${reverseReqId}` }]).catch(() => {})
+      ),
+    ]);
     return { isFriend: false, conversationId: null, conversation: null };
   }
 
@@ -1627,22 +1651,42 @@ export async function respondFriendRequestFs(
           },
         ]);
       } else {
-        handleFirestoreError(err, OperationType.CREATE, friendPath);
+        const recheckFriend = await getDocDataFromServerWithRestFallback(friendPath, 'friends', friendId).catch(() => ({
+          exists: false,
+        }));
+        if (!recheckFriend.exists) {
+          if (isPermissionDeniedError(err)) {
+            const incomingFsReq = await getDocDataFromServerWithRestFallback(reqPath, 'friend_requests', reqId).catch(
+              () => ({ exists: false })
+            );
+            if (!incomingFsReq.exists) {
+              const missingReqErr = new Error(
+                'Incoming friend request is only present on backend SQLite.'
+              ) as Error & { code?: string };
+              missingReqErr.code = 'friend-request-missing-firestore';
+              throw missingReqErr;
+            }
+          }
+          handleFirestoreError(err, OperationType.CREATE, friendPath);
+        }
       }
     }
   }
 
   // Delete incoming request (and any reverse request if both sent simultaneously)
   await Promise.all([
-    deleteDoc(doc(db, 'friend_requests', reqId)).catch(() =>
+    withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 4500).catch(() =>
       restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {})
     ),
-    deleteDoc(doc(db, 'friend_requests', reverseReqId)).catch(() => {}),
+    withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reverseReqId)), 4500).catch(() =>
+      restCommitWrites([{ type: 'delete', path: `friend_requests/${reverseReqId}` }]).catch(() => {})
+    ),
   ]);
 
   const actorName = targetProfile?.display_name || targetProfile?.username || 'Someone';
   const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
-  await setDoc(doc(db, 'users', requesterId, 'notifications', notifId), {
+  const notifPath = `users/${requesterId}/notifications/${notifId}`;
+  const notifPayload = {
     id: notifId,
     userId: requesterId,
     actorId: targetId,
@@ -1654,8 +1698,23 @@ export async function respondFriendRequestFs(
     message: `${actorName} accepted your friend request! You can now chat and call.`,
     referenceId: targetId,
     isRead: false,
-    createdAt: serverTimestamp(),
-  }).catch(() => {});
+  };
+  await withFirestoreTimeout(
+    setDoc(doc(db, 'users', requesterId, 'notifications', notifId), {
+      ...notifPayload,
+      createdAt: serverTimestamp(),
+    }),
+    4000
+  ).catch(() =>
+    restCommitWrites([
+      {
+        type: 'set',
+        path: notifPath,
+        data: notifPayload,
+        serverTimestampFields: ['createdAt'],
+      },
+    ]).catch(() => {})
+  );
 
   // Auto-create direct conversation & send subtle welcome system message so chat appears immediately for BOTH users
   const convId = getDeterministicDirectConvId(targetId, requesterId);
@@ -1719,12 +1778,18 @@ export async function removeFriendFs(userId: string, targetUserId: string): Prom
   if (!userId || !targetUserId || userId === targetUserId) return;
   const friendId = getFriendDocIdFs(userId, targetUserId);
   const friendPath = `friends/${friendId}`;
+  const fwdReqId = `${userId}_${targetUserId}`;
+  const revReqId = `${targetUserId}_${userId}`;
   await Promise.all([
-    deleteDoc(doc(db, 'friends', friendId)).catch(() =>
+    withFirestoreTimeout(deleteDoc(doc(db, 'friends', friendId)), 4500).catch(() =>
       restCommitWrites([{ type: 'delete', path: friendPath }]).catch(() => {})
     ),
-    deleteDoc(doc(db, 'friend_requests', `${userId}_${targetUserId}`)).catch(() => {}),
-    deleteDoc(doc(db, 'friend_requests', `${targetUserId}_${userId}`)).catch(() => {}),
+    withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', fwdReqId)), 4500).catch(() =>
+      restCommitWrites([{ type: 'delete', path: `friend_requests/${fwdReqId}` }]).catch(() => {})
+    ),
+    withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', revReqId)), 4500).catch(() =>
+      restCommitWrites([{ type: 'delete', path: `friend_requests/${revReqId}` }]).catch(() => {})
+    ),
   ]);
 }
 
@@ -1818,18 +1883,21 @@ async function upsertPeerInboxOnMessage(
     if (!skipUnread) {
       updatePayload.unreadCount = peerId === senderId ? 0 : increment(1);
     }
-    await updateDoc(inboxRef, updatePayload);
+    await withFirestoreTimeout(updateDoc(inboxRef, updatePayload), 4500);
   } catch (err: any) {
     const code = err?.code || '';
     const msg = String(err?.message || '');
     if (code === 'not-found' || msg.includes('No document to update')) {
       try {
-        await setDoc(inboxRef, {
-          ...createPayload,
-          lastMessageAt: serverTimestamp(),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        await withFirestoreTimeout(
+          setDoc(inboxRef, {
+            ...createPayload,
+            lastMessageAt: serverTimestamp(),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          4500
+        );
       } catch (setErr) {
         if (isOfflineOrUnavailableError(setErr)) {
           await restCommitWrites([
@@ -2036,7 +2104,7 @@ export async function createOrGetDirectConversationFs(
     }
 
     try {
-      await batch.commit();
+      await withFirestoreTimeout(batch.commit(), 5000);
     } catch (err) {
       if (isOfflineOrUnavailableError(err)) {
         await restCommitWrites(restOps);
@@ -2052,7 +2120,7 @@ export async function createOrGetDirectConversationFs(
     ) => {
       const inboxPath = `users/${inboxOwnerId}/inbox/${convId}`;
       const inboxRef = doc(db, 'users', inboxOwnerId, 'inbox', convId);
-      const snap = await getDoc(inboxRef).catch(() => null);
+      const snap = await withFirestoreTimeout(getDoc(inboxRef), 4500).catch(() => null);
       let exists = Boolean(snap && snap.exists());
       if (!exists) {
         const restInbox = await restGetDocument(inboxPath).catch(() => ({ exists: false }));
@@ -2072,11 +2140,14 @@ export async function createOrGetDirectConversationFs(
           isRemoved: false,
         };
         try {
-          await setDoc(inboxRef, {
-            ...restoreData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          await withFirestoreTimeout(
+            setDoc(inboxRef, {
+              ...restoreData,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }),
+            4500
+          );
         } catch (err) {
           if (isOfflineOrUnavailableError(err)) {
             await restCommitWrites([
@@ -2295,7 +2366,7 @@ export async function sendMessageToFirestoreFs(params: {
   });
 
   try {
-    await msgBatch.commit();
+    await withFirestoreTimeout(msgBatch.commit(), 5000);
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
       await restCommitWrites(msgRestOps);

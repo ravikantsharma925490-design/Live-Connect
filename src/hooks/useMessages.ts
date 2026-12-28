@@ -1210,6 +1210,7 @@ export function useMessages(
       }
 
       if (isFirebaseSessionActive(currentUserId)) {
+        let shouldFallbackToBackend = false;
         try {
           const senderProf: Profile = senderProfile || {
             id: currentUserId,
@@ -1251,13 +1252,44 @@ export function useMessages(
           void reportTelemetry('dm_sent', conversationId);
           return true;
         } catch (err: any) {
-          updateMessagesState((prev) => prev.filter((m) => m.id !== tempId && m.client_id !== tempId));
           const msg = err?.message || 'Failed to send message.';
-          setError(msg);
-          if (typeof window !== 'undefined' && receiverId && (msg.toLowerCase().includes('friend') || msg.toLowerCase().includes('blocked'))) {
-            window.dispatchEvent(new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: receiverId } }));
+          if (receiverId && msg.toLowerCase().includes('friend')) {
+            try {
+              const authHeaders = await getAuthHeaders();
+              const statusRes = await fetch('/api/relations/status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...authHeaders },
+                body: JSON.stringify({ userId: currentUserId, targetUserId: receiverId }),
+              });
+              if (statusRes.ok) {
+                const statusData = await statusRes.json().catch(() => null);
+                if (statusData?.isFriend && !statusData?.isBlocked) {
+                  shouldFallbackToBackend = true;
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(
+                      new CustomEvent('liveconnect:friend-accepted', { detail: { userId: receiverId } })
+                    );
+                  }
+                }
+              }
+            } catch {
+              // ignore status check failure
+            }
           }
-          return false;
+          if (!shouldFallbackToBackend) {
+            updateMessagesState((prev) => prev.filter((m) => m.id !== tempId && m.client_id !== tempId));
+            setError(msg);
+            if (
+              typeof window !== 'undefined' &&
+              receiverId &&
+              (msg.toLowerCase().includes('friend') || msg.toLowerCase().includes('blocked'))
+            ) {
+              window.dispatchEvent(
+                new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: receiverId } })
+              );
+            }
+            return false;
+          }
         }
       }
 

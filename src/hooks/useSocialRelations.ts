@@ -48,6 +48,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
   currentProfileRef.current = currentProfile;
 
   const socialBusRef = useRef<BroadcastChannel | null>(null);
+  const sqliteFriendsRef = useRef<Set<string>>(new Set());
+  const sqliteIncomingRef = useRef<FriendRequestItem[]>([]);
   const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid || null);
 
   useEffect(() => {
@@ -106,6 +108,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
 
   useEffect(() => {
     if (!currentUserId) {
+      sqliteFriendsRef.current = new Set();
+      sqliteIncomingRef.current = [];
       setBlockedByMeSet(new Set());
       setBlockedByThemSet(new Set());
       setFriendsSet(new Set());
@@ -115,6 +119,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       setLoading(false);
       return;
     }
+    sqliteFriendsRef.current = new Set();
+    sqliteIncomingRef.current = [];
 
     if (typeof BroadcastChannel !== 'undefined') {
       const bus = new BroadcastChannel('liveconnect_social_bus');
@@ -204,6 +210,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           .then((reqData) => {
             if (!reqData) return;
             const confirmedFriends = new Set(reqData.friendIds);
+            sqliteFriendsRef.current = confirmedFriends;
+            sqliteIncomingRef.current = reqData.incoming;
 
             // Auto-heal any SQLite friend that isn't in Firestore yet (e.g. if an incoming request is pending in Firestore)
             if (confirmedFriends.size > 0 && fsFriendsServerSynced) {
@@ -222,8 +230,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
               });
             }
 
-            // Only merge SQLite friendIds into friendsSet when the Firestore friends listener itself errored
-            if (confirmedFriends.size > 0 && fsFriendsErrored) {
+            // Always merge SQLite-confirmed friends (e.g. accepted by peer in Passkey/2-Step SQLite mode)
+            if (confirmedFriends.size > 0) {
               setFriendsSet((prev) => {
                 let changed = false;
                 const next = new Set(prev);
@@ -236,32 +244,67 @@ export function useSocialRelations(currentProfile?: Profile | null) {
                 return changed ? next : prev;
               });
             }
+
+            const combinedConfirmed = new Set<string>([...fsFriendsIdsRef, ...confirmedFriends]);
+
             if (replaceRequests) {
-              setSentRequestsSet(new Set(reqData.outgoingIds));
-              setIncomingRequests(reqData.incoming);
-              setReceivedRequestsSet(new Set(reqData.incoming.map((r) => r.requesterId)));
-            } else if (fsFriendsIdsRef.size > 0 || (fsFriendsErrored && confirmedFriends.size > 0)) {
-              const verifiedSet = fsFriendsErrored ? confirmedFriends : fsFriendsIdsRef;
-              setSentRequestsSet((prev) => {
-                let changed = false;
-                const next = new Set(prev);
-                verifiedSet.forEach((fid) => {
-                  if (next.delete(fid)) changed = true;
+              setSentRequestsSet(
+                new Set(reqData.outgoingIds.filter((tid) => !combinedConfirmed.has(tid)))
+              );
+              const filteredIn = reqData.incoming.filter((r) => !combinedConfirmed.has(r.requesterId));
+              setIncomingRequests(filteredIn);
+              setReceivedRequestsSet(new Set(filteredIn.map((r) => r.requesterId)));
+            } else {
+              if (combinedConfirmed.size > 0) {
+                setSentRequestsSet((prev) => {
+                  let changed = false;
+                  const next = new Set(prev);
+                  combinedConfirmed.forEach((fid) => {
+                    if (next.delete(fid)) changed = true;
+                  });
+                  return changed ? next : prev;
                 });
-                return changed ? next : prev;
-              });
-              setReceivedRequestsSet((prev) => {
-                let changed = false;
-                const next = new Set(prev);
-                verifiedSet.forEach((fid) => {
-                  if (next.delete(fid)) changed = true;
+                setReceivedRequestsSet((prev) => {
+                  let changed = false;
+                  const next = new Set(prev);
+                  combinedConfirmed.forEach((fid) => {
+                    if (next.delete(fid)) changed = true;
+                  });
+                  return changed ? next : prev;
                 });
-                return changed ? next : prev;
-              });
-              setIncomingRequests((prev) => {
-                const filtered = prev.filter((item) => !verifiedSet.has(item.requesterId));
-                return filtered.length === prev.length ? prev : filtered;
-              });
+                setIncomingRequests((prev) => {
+                  const filtered = prev.filter((item) => !combinedConfirmed.has(item.requesterId));
+                  return filtered.length === prev.length ? prev : filtered;
+                });
+              }
+
+              // Merge SQLite-only incoming requests (e.g. sent by peer using Passkey / 2-Step login)
+              if (reqData.incoming.length > 0) {
+                const extraIncoming = reqData.incoming.filter(
+                  (r) => !combinedConfirmed.has(r.requesterId)
+                );
+                if (extraIncoming.length > 0) {
+                  setReceivedRequestsSet((prev) => {
+                    let changed = false;
+                    const next = new Set(prev);
+                    extraIncoming.forEach((r) => {
+                      if (!next.has(r.requesterId)) {
+                        next.add(r.requesterId);
+                        changed = true;
+                      }
+                    });
+                    return changed ? next : prev;
+                  });
+                  setIncomingRequests((prev) => {
+                    const existingIds = new Set(prev.map((item) => item.requesterId));
+                    const additions = extraIncoming.filter((r) => !existingIds.has(r.requesterId));
+                    if (additions.length === 0) return prev;
+                    return [...prev, ...additions].sort(
+                      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+                    );
+                  });
+                }
+              }
             }
           })
           .catch(() => {});
@@ -288,12 +331,16 @@ export function useSocialRelations(currentProfile?: Profile | null) {
               fallbackSyncRequests(false);
             }
           }
-          setFriendsSet(ids);
-          if (ids.size > 0) {
+          const mergedIds = new Set<string>(ids);
+          sqliteFriendsRef.current.forEach((fid) => {
+            if (fid && fid !== currentUserId) mergedIds.add(fid);
+          });
+          setFriendsSet(mergedIds);
+          if (mergedIds.size > 0) {
             setSentRequestsSet((prev) => {
               let changed = false;
               const next = new Set(prev);
-              ids.forEach((fid) => {
+              mergedIds.forEach((fid) => {
                 if (next.delete(fid)) changed = true;
               });
               return changed ? next : prev;
@@ -301,13 +348,13 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             setReceivedRequestsSet((prev) => {
               let changed = false;
               const next = new Set(prev);
-              ids.forEach((fid) => {
+              mergedIds.forEach((fid) => {
                 if (next.delete(fid)) changed = true;
               });
               return changed ? next : prev;
             });
             setIncomingRequests((prev) => {
-              const filtered = prev.filter((item) => !ids.has(item.requesterId));
+              const filtered = prev.filter((item) => !mergedIds.has(item.requesterId));
               return filtered.length === prev.length ? prev : filtered;
             });
           }
@@ -326,7 +373,16 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           const ids = new Set<string>();
           snap.forEach((d) => {
             const tid = d.data()?.targetId;
-            if (typeof tid === 'string' && tid && tid !== currentUserId) ids.add(tid);
+            if (
+              typeof tid === 'string' &&
+              tid &&
+              tid !== currentUserId &&
+              !fsFriendsIdsRef.has(tid) &&
+              !sqliteFriendsRef.current.has(tid) &&
+              !friendsSetRef.current.has(tid)
+            ) {
+              ids.add(tid);
+            }
           });
           setSentRequestsSet(ids);
         },
@@ -351,6 +407,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             const data = d.data() || {};
             const rid = String(data.requesterId || '');
             if (!rid || rid === currentUserId) return;
+            if (fsFriendsIdsRef.has(rid) || sqliteFriendsRef.current.has(rid)) return;
             ids.add(rid);
             const rawTs = data.createdAt;
             const iso =
@@ -363,7 +420,6 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           });
 
           rawItems.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-          setReceivedRequestsSet(ids);
 
           const initialItems: FriendRequestItem[] = rawItems.map((item) => ({
             id: item.id,
@@ -384,6 +440,22 @@ export function useSocialRelations(currentProfile?: Profile | null) {
               updated_at: item.createdAt,
             },
           }));
+
+          // Preserve SQLite-only incoming requests (e.g. from Passkey / 2-Step peers)
+          sqliteIncomingRef.current.forEach((sqItem) => {
+            if (
+              sqItem.requesterId !== currentUserId &&
+              !ids.has(sqItem.requesterId) &&
+              !fsFriendsIdsRef.has(sqItem.requesterId) &&
+              !sqliteFriendsRef.current.has(sqItem.requesterId)
+            ) {
+              ids.add(sqItem.requesterId);
+              initialItems.push(sqItem);
+            }
+          });
+          initialItems.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+          setReceivedRequestsSet(ids);
           setIncomingRequests(initialItems);
 
           // Hydrate fresh profile info in background for incoming requesters
@@ -409,7 +481,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       );
 
       const handleFriendAccepted = (ev: Event) => {
-        const peerId = (ev as CustomEvent<{ userId?: string }>)?.detail?.userId;
+        const detail = (ev as CustomEvent<{ userId?: string; targetUserId?: string }>)?.detail;
+        const peerId = detail?.userId || detail?.targetUserId;
         if (!peerId || peerId === currentUserId) {
           fallbackSyncRequests();
           return;
@@ -417,6 +490,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         void fetchRelationStatusFs(currentUserId, peerId)
           .then((status) => {
             if (status.isFriend) {
+              fsFriendsIdsRef.add(peerId);
               setFriendsSet((prev) => new Set([...prev, peerId]));
               setSentRequestsSet((prev) => {
                 const next = new Set(prev);
@@ -450,13 +524,24 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         }
       };
 
+      // Reconcile quickly while waiting on pending outgoing requests (covers Passkey / 2-Step peers)
+      const pendingPollTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (sentRequestsSetRef.current.size > 0 || fsFriendsErrored) {
+          fallbackSyncRequests(fsFriendsErrored);
+        }
+      }, 5000);
+
       window.addEventListener('liveconnect:friend-accepted', handleFriendAccepted);
+      window.addEventListener('liveconnect:relation-desync', handleFriendAccepted);
       window.addEventListener('online', handleResumeSync);
       document.addEventListener('visibilitychange', handleResumeSync);
 
       setLoading(false);
       return () => {
+        clearInterval(pendingPollTimer);
         window.removeEventListener('liveconnect:friend-accepted', handleFriendAccepted);
+        window.removeEventListener('liveconnect:relation-desync', handleFriendAccepted);
         window.removeEventListener('online', handleResumeSync);
         document.removeEventListener('visibilitychange', handleResumeSync);
         unsubByMe();
@@ -477,11 +562,24 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         void fetchRelations();
       }
     };
+    let lastApiPollMs = Date.now();
+    const apiPollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const now = Date.now();
+      const pollCadenceMs = sentRequestsSetRef.current.size > 0 ? 5000 : 15000;
+      if (now - lastApiPollMs >= pollCadenceMs) {
+        lastApiPollMs = now;
+        void fetchRelations();
+      }
+    }, 5000);
     window.addEventListener('liveconnect:friend-accepted', handleApiFriendAccepted);
+    window.addEventListener('liveconnect:relation-desync', handleApiFriendAccepted);
     window.addEventListener('online', handleApiResumeSync);
     document.addEventListener('visibilitychange', handleApiResumeSync);
     return () => {
+      clearInterval(apiPollTimer);
       window.removeEventListener('liveconnect:friend-accepted', handleApiFriendAccepted);
+      window.removeEventListener('liveconnect:relation-desync', handleApiFriendAccepted);
       window.removeEventListener('online', handleApiResumeSync);
       document.removeEventListener('visibilitychange', handleApiResumeSync);
     };
@@ -569,6 +667,7 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         if (isFirebaseSessionActive(currentUserId)) {
           const res = await sendFriendRequestFs(currentUserId, targetUserId, currentProfileRef.current, targetMeta);
           if (res.isFriend) {
+            sqliteFriendsRef.current.add(targetUserId);
             setFriendsSet((prev) => new Set([...prev, targetUserId]));
             setSentRequestsSet((prev) => {
               const next = new Set(prev);
@@ -577,8 +676,21 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             });
             dispatchConversationCreated(targetUserId, res.conversationId);
           }
-          // Best-effort sync to SQLite
-          void sendFriendRequestApi(targetUserId).catch(() => {});
+          // Best-effort sync to SQLite (if SQLite already had an incoming request from peer, honor instant accept)
+          void sendFriendRequestApi(targetUserId)
+            .then((apiRes) => {
+              if (apiRes?.isFriend) {
+                sqliteFriendsRef.current.add(targetUserId);
+                setFriendsSet((prev) => new Set([...prev, targetUserId]));
+                setSentRequestsSet((prev) => {
+                  const next = new Set(prev);
+                  next.delete(targetUserId);
+                  return next;
+                });
+                dispatchConversationCreated(targetUserId, apiRes.conversationId || res.conversationId);
+              }
+            })
+            .catch(() => {});
           socialBusRef.current?.postMessage({ type: 'FRIENDS_CHANGED', userId: currentUserId });
           return {
             success: true,
@@ -669,22 +781,44 @@ export function useSocialRelations(currentProfile?: Profile | null) {
 
       try {
         if (isFirebaseSessionActive(currentUserId)) {
-          const res = await respondFriendRequestFs(
-            currentUserId,
-            requesterId,
-            action,
-            currentProfileRef.current,
-            requesterProfile
-          );
-          void respondFriendRequestApi(requesterId, action).catch(() => {});
-          if (action === 'accept' && res.isFriend) {
-            dispatchConversationCreated(requesterId, res.conversationId);
+          let fsRes: { isFriend: boolean; conversationId: string | null } | null = null;
+          let fallbackToSqliteOnly = false;
+          try {
+            fsRes = await respondFriendRequestFs(
+              currentUserId,
+              requesterId,
+              action,
+              currentProfileRef.current,
+              requesterProfile
+            );
+          } catch (fsErr: any) {
+            if (fsErr?.code === 'friend-request-missing-firestore') {
+              fallbackToSqliteOnly = true;
+            } else {
+              throw fsErr;
+            }
+          }
+
+          const apiRes = await respondFriendRequestApi(requesterId, action).catch(() => null);
+          if (fallbackToSqliteOnly && (!apiRes || !apiRes.success)) {
+            throw new Error(apiRes?.error || 'Could not accept friend request right now.');
+          }
+
+          const acceptedNow = action === 'accept' && Boolean(fsRes?.isFriend || apiRes?.isFriend);
+          const resolvedConvId = fsRes?.conversationId || apiRes?.conversationId || null;
+
+          if (acceptedNow) {
+            sqliteFriendsRef.current.add(requesterId);
+            sqliteIncomingRef.current = sqliteIncomingRef.current.filter((r) => r.requesterId !== requesterId);
+            dispatchConversationCreated(requesterId, resolvedConvId);
+          } else if (action === 'reject') {
+            sqliteIncomingRef.current = sqliteIncomingRef.current.filter((r) => r.requesterId !== requesterId);
           }
           socialBusRef.current?.postMessage({ type: 'FRIENDS_CHANGED', userId: currentUserId });
           return {
             success: true,
-            isFriend: res.isFriend,
-            conversationId: res.conversationId,
+            isFriend: acceptedNow,
+            conversationId: resolvedConvId,
           };
         }
 
@@ -696,7 +830,11 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           return res;
         }
         if (action === 'accept' && res.isFriend) {
+          sqliteFriendsRef.current.add(requesterId);
+          sqliteIncomingRef.current = sqliteIncomingRef.current.filter((r) => r.requesterId !== requesterId);
           dispatchConversationCreated(requesterId, res.conversationId);
+        } else if (action === 'reject') {
+          sqliteIncomingRef.current = sqliteIncomingRef.current.filter((r) => r.requesterId !== requesterId);
         }
         socialBusRef.current?.postMessage({ type: 'FRIENDS_CHANGED', userId: currentUserId });
         void fetchRelations();
@@ -715,6 +853,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     async (targetUserId: string): Promise<boolean> => {
       if (!currentUserId || !targetUserId) return false;
       const prevFriends = new Set(friendsSetRef.current);
+      const hadSqliteFriend = sqliteFriendsRef.current.has(targetUserId);
+      sqliteFriendsRef.current.delete(targetUserId);
       setFriendsSet((prev) => {
         const next = new Set(prev);
         next.delete(targetUserId);
@@ -729,12 +869,14 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         }
         const ok = await removeFriendApi(targetUserId);
         if (!ok) {
+          if (hadSqliteFriend) sqliteFriendsRef.current.add(targetUserId);
           setFriendsSet(prevFriends);
           return false;
         }
         socialBusRef.current?.postMessage({ type: 'FRIENDS_CHANGED', userId: currentUserId });
         return true;
       } catch {
+        if (hadSqliteFriend) sqliteFriendsRef.current.add(targetUserId);
         setFriendsSet(prevFriends);
         return false;
       }
@@ -747,6 +889,8 @@ export function useSocialRelations(currentProfile?: Profile | null) {
       if (!currentUserId || !targetUserId || targetUserId === currentUserId) return false;
       const prevBlockedByMe = new Set(blockedByMeSetRef.current);
       const prevFriends = new Set(friendsSetRef.current);
+      sqliteFriendsRef.current.delete(targetUserId);
+      sqliteIncomingRef.current = sqliteIncomingRef.current.filter((r) => r.requesterId !== targetUserId);
       setBlockedByMeSet((prev) => new Set([...prev, targetUserId]));
       setFriendsSet((prev) => {
         const next = new Set(prev);

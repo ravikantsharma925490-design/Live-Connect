@@ -599,8 +599,39 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     const seq = ++relationCheckSeqRef.current;
     try {
       if (isFirebaseSessionActive(currentUser.id)) {
-        const data = await fetchRelationStatusFs(currentUser.id, otherUser.id);
+        let data = await fetchRelationStatusFs(currentUser.id, otherUser.id);
         if (seq !== relationCheckSeqRef.current) return;
+        if (!data.isBlocked && !data.isFriend) {
+          try {
+            const authHeaders = await getAuthHeaders();
+            const res = await fetch('/api/relations/status', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({
+                userId: currentUser.id,
+                targetUserId: otherUser.id,
+                userUsername: currentUser.username,
+                targetUsername: otherUser.username,
+              }),
+            });
+            if (seq !== relationCheckSeqRef.current) return;
+            if (res.ok) {
+              const apiData = await res.json();
+              if (apiData?.isBlocked) {
+                data = { ...data, ...apiData, isFriend: false };
+              } else if (apiData?.isFriend) {
+                data = {
+                  ...data,
+                  isFriend: true,
+                  hasSentFriendRequest: false,
+                  hasReceivedFriendRequest: false,
+                };
+              }
+            }
+          } catch {
+            // ignore API fallback error
+          }
+        }
         updateLiveRelationIfChanged(data);
       } else {
         const authHeaders = await getAuthHeaders();

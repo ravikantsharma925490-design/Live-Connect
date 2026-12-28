@@ -1152,6 +1152,7 @@ export function useCall(currentUser?: Profile | null) {
     const callerDeviceId = getClientDeviceId();
 
     try {
+      let useApiCallFallback = false;
       if (isFirebaseSessionActive(currentUser.id)) {
         const rel = await confirmOrRepairFriendshipFs(currentUser.id, calleeId, currentUser, peerProfile);
         if (rel.isBlocked) {
@@ -1162,11 +1163,36 @@ export function useCall(currentUser?: Profile | null) {
           return;
         }
         if (!rel.isFriend) {
-          setCallError('Add each other as friends to start calling.');
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: calleeId } }));
+          let sqliteConfirmed = false;
+          try {
+            const authHeaders = await getAuthHeaders();
+            const statusRes = await fetch('/api/relations/status', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({ userId: currentUser.id, targetUserId: calleeId }),
+            });
+            if (statusRes.ok) {
+              const statusData = await statusRes.json().catch(() => null);
+              if (statusData?.isFriend && !statusData?.isBlocked) {
+                sqliteConfirmed = true;
+                useApiCallFallback = true;
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(
+                    new CustomEvent('liveconnect:friend-accepted', { detail: { userId: calleeId } })
+                  );
+                }
+              }
+            }
+          } catch {
+            // ignore API check error
           }
-          return;
+          if (!sqliteConfirmed) {
+            setCallError('Add each other as friends to start calling.');
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('liveconnect:relation-desync', { detail: { targetUserId: calleeId } }));
+            }
+            return;
+          }
         }
       }
 
@@ -1208,7 +1234,7 @@ export function useCall(currentUser?: Profile | null) {
         durationFormatted: 'Calling...',
       });
 
-      if (isFirebaseSessionActive(currentUser.id)) {
+      if (isFirebaseSessionActive(currentUser.id) && !useApiCallFallback) {
         const callDocData = {
           id: callId,
           callerId: currentUser.id,

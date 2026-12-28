@@ -7012,22 +7012,13 @@ async function hydrateFriendsFromFirestoreIfNeeded(
           const tId = String(d.targetId || '');
           if (!rId || !tId || rId === tId) continue;
           if (friendsRes.ok && liveFriendPeers.has(tId)) continue;
+          if (isFriend(rId, tId)) continue;
           liveOutgoingIds.add(tId);
           insertReq.run(rId, tId, String(d.createdAt || nowIso));
         }
-        // Prune stale SQLite friendships that no longer exist in Firestore when Firestore returns the authoritative list
-        if (friendsRes.ok && friendsRes.docs.length < 500 && reqInRes.ok && reqOutRes.ok) {
-          const existingFriendRows = db
-            .prepare('SELECT user_a, user_b FROM friendships WHERE user_a = ? OR user_b = ?')
-            .all(viewerId, viewerId) as { user_a: string; user_b: string }[];
-          const delFriend = db.prepare('DELETE FROM friendships WHERE user_a = ? AND user_b = ?');
-          for (const row of existingFriendRows) {
-            const peer = row.user_a === viewerId ? row.user_b : row.user_a;
-            if (peer && !peer.startsWith('u_') && !liveFriendPeers.has(peer)) {
-              delFriend.run(row.user_a, row.user_b);
-            }
-          }
-        }
+        // NOTE: Do NOT auto-delete SQLite friendships missing from Firestore here, because users signed in
+        // via Passkey / 2-Step / local password accept requests in SQLite without a Firebase token; deleting
+        // their SQLite friendship when the Firebase peer polls would revert an accepted request back to "Requested".
         // Prune stale SQLite friend_requests when Firestore confirms the live pending set
         if (friendsRes.ok && reqInRes.ok && reqInRes.docs.length < 200) {
           const existingIn = db
@@ -7333,9 +7324,10 @@ app.get('/api/friends/requests', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const force = req.query?.force === '1' || req.query?.force === 'true';
     await Promise.all([
-      hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId),
-      hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId),
+      hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId, force),
+      hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId, force),
     ]);
 
     const incomingRows = db
