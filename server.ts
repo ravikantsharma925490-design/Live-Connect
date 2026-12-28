@@ -7351,6 +7351,69 @@ app.get('/api/friends/requests', requireAuth, async (req, res) => {
   }
 });
 
+app.get('/api/friends/list', requireAuth, async (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    await Promise.all([
+      hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId),
+      hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId),
+    ]);
+
+    const friendRows = db
+      .prepare('SELECT user_a, user_b, created_at FROM friendships WHERE user_a = ? OR user_b = ? ORDER BY created_at DESC')
+      .all(authUserId, authUserId) as { user_a: string; user_b: string; created_at: string }[];
+
+    const peerIds = Array.from(
+      new Set(
+        friendRows
+          .map((r) => (r.user_a === authUserId ? r.user_b : r.user_a))
+          .filter((fid) => fid && fid !== authUserId && !isBlocked(authUserId, fid) && !isTargetUserHidden(fid))
+      )
+    );
+
+    const profiles: any[] = [];
+    for (const fid of peerIds) {
+      let prof = getProfileCachedOrDb(fid);
+      if (!prof && fbToken && fbToken.split('.').length === 3) {
+        const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${fid}`).catch(() => null);
+        if (fsPub) {
+          prof = {
+            id: fid,
+            username: String(fsPub.username || 'user'),
+            display_name: String(fsPub.displayName || fsPub.display_name || fsPub.username || 'User'),
+            avatar_url: fsPub.avatarUrl || fsPub.avatar_url || null,
+            bio: fsPub.bio || null,
+            is_online: Boolean(fsPub.isOnline || fsPub.is_online),
+            is_verified: Boolean(fsPub.isVerified || fsPub.is_verified),
+            last_seen: fsPub.lastSeen || fsPub.last_seen || new Date().toISOString(),
+            created_at: fsPub.createdAt || fsPub.created_at || new Date().toISOString(),
+            updated_at: fsPub.updatedAt || fsPub.updated_at || new Date().toISOString(),
+          };
+        }
+      }
+      if (prof) {
+        profiles.push(prof);
+      }
+    }
+
+    profiles.sort((a, b) => {
+      if (Boolean(a.is_online) !== Boolean(b.is_online)) {
+        return a.is_online ? -1 : 1;
+      }
+      return String(a.display_name || a.username || '').localeCompare(
+        String(b.display_name || b.username || ''),
+        undefined,
+        { sensitivity: 'base' }
+      );
+    });
+
+    return res.json({ friends: profiles });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load friends list' });
+  }
+});
+
 app.post('/api/friends/request', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;

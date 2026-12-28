@@ -45,6 +45,7 @@ import {
   requestAllAppPermissions,
   requestSingleAppPermission,
 } from '@/src/lib/appPermissions';
+import { SettingsFriendsPanel } from '@/src/components/settings/SettingsFriendsPanel';
 import { useLanguage } from '@/src/lib/LanguageContext';
 
 function getSafeSocialUrl(raw?: string | null): string | null {
@@ -76,6 +77,11 @@ interface SettingsModalProps {
   socialMediaHandles?: SocialMediaHandleItem[];
   onRefreshSocialHandles?: () => Promise<void> | void;
   onOpenBubblePicker?: () => void;
+  friendIds?: string[];
+  onStartChat?: (userId: string, profile?: Profile) => void | Promise<void>;
+  onSelectUser?: (profile: Profile) => void;
+  onRemoveFriend?: (targetUserId: string) => Promise<boolean>;
+  onOpenAddFriends?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -93,8 +99,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   socialMediaHandles,
   onRefreshSocialHandles,
   onOpenBubblePicker,
+  friendIds = [],
+  onStartChat,
+  onSelectUser,
+  onRemoveFriend,
+  onOpenAddFriends,
 }) => {
   const { t } = useLanguage();
+  const [activeTab, setActiveTab] = useState<'settings' | 'friends'>('settings');
   const visibleHandles = (
     socialMediaHandles && socialMediaHandles.length > 0
       ? socialMediaHandles
@@ -159,6 +171,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setIsDeleteModalOpen(false);
       setDeleteConfirmText('');
       setDeleteError(null);
+      setActiveTab('settings');
     }
   }, [isOpen, onRefreshSocialHandles]);
 
@@ -346,8 +359,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
+        {/* Tab Switcher: Settings | Friends */}
+        <div className="px-4 md:px-5 pt-3 pb-2 border-b border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-neutral-100 dark:bg-neutral-800/80">
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className={cn(
+                'py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer',
+                activeTab === 'settings'
+                  ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 shadow-xs'
+                  : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
+              )}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>Settings</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('friends')}
+              className={cn(
+                'py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer',
+                activeTab === 'friends'
+                  ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 shadow-xs'
+                  : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
+              )}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>Friends</span>
+              {friendIds.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-blue-600/15 text-blue-600 dark:text-blue-400 text-[10px] font-bold tabular-nums leading-none">
+                  {friendIds.length}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
         {/* Error Alert */}
-        {errorMessage && (
+        {errorMessage && activeTab === 'settings' && (
           <div className="mx-5 mt-4 p-3 rounded-2xl bg-red-500/10 border border-red-500/30 flex items-start gap-2.5 text-xs text-red-600 dark:text-red-400">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <div className="flex-1">{errorMessage}</div>
@@ -360,8 +411,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
-        {/* Settings Switches */}
+        {/* Body */}
         <div className="p-5 md:p-6 overflow-y-auto space-y-4">
+          {activeTab === 'friends' ? (
+            <SettingsFriendsPanel
+              currentUserId={currentUser?.id}
+              friendIds={friendIds}
+              onStartChat={onStartChat}
+              onSelectUser={onSelectUser}
+              onRemoveFriend={onRemoveFriend}
+              onOpenAddFriends={onOpenAddFriends}
+              onCloseModal={onClose}
+            />
+          ) : (
+          <>
           {/* Privacy & Discovery Switches (Top Section) */}
           {onUpdatePrivacySettings && (
             <div className="space-y-3 pb-2 border-b border-neutral-200 dark:border-neutral-800">
@@ -879,6 +942,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 })}
               </div>
             </div>
+          )}
+          </>
           )}
         </div>
 

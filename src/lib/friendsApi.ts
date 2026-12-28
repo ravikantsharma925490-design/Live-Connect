@@ -276,6 +276,18 @@ export async function fetchFriendRequestsApi(): Promise<{
   };
 }
 
+export async function fetchFriendsListApi(): Promise<import('@/src/types').Profile[]> {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch('/api/friends/list', {
+    headers: { ...authHeaders },
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw new Error(data?.error || 'Failed to load friends list');
+  }
+  return Array.isArray(data.friends) ? data.friends : [];
+}
+
 export async function sendFriendRequestApi(targetUserId: string): Promise<{
   success: boolean;
   isFriend?: boolean;

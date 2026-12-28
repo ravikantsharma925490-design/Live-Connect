@@ -1690,6 +1690,25 @@ function LiveConnectApp() {
         socialMediaHandles={appConfig?.socialMediaHandles}
         onRefreshSocialHandles={refreshAppConfig}
         onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
+        friendIds={Array.from(socialRelations.friendsSet).filter(
+          (id) => !socialRelations.isBlocked(id)
+        )}
+        onSelectUser={(p) => {
+          setViewingProfile(p);
+          setIsProfileOpen(true);
+        }}
+        onStartChat={async (targetId, targetProfile) => {
+          setActiveTab('messages');
+          const convId = await safeStartConversation(targetId, targetProfile);
+          if (convId) {
+            setActiveConversationId(convId);
+          }
+        }}
+        onRemoveFriend={socialRelations.removeFriend}
+        onOpenAddFriends={() => {
+          setAddFriendsInitialRequests(false);
+          setShowAddFriends(true);
+        }}
       />
 
       <AddFriendsScreen
