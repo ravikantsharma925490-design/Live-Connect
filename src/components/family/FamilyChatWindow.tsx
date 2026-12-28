@@ -368,14 +368,14 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
   }
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
       {/* Header — ZERO audio/video call buttons inside Family chat */}
-      <header className="px-3 sm:px-4 py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0 z-10">
+      <header className="px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 md:py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0 z-10">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBack}
-            className="md:hidden p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-600 dark:text-neutral-300 cursor-pointer shrink-0"
+            className="md:hidden min-w-[40px] min-h-[40px] p-2 -ms-1 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-600 dark:text-neutral-300 cursor-pointer flex items-center justify-center shrink-0"
             title="Back"
           >
             <ArrowLeft className="w-5 h-5" />

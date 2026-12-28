@@ -1005,7 +1005,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           {/* Modern Instagram / WhatsApp Capsule Bar */}
           <form
             onSubmit={handleSend}
-            className="flex items-center gap-1.5 w-full px-2 py-1.5 rounded-full bg-neutral-100 dark:bg-[#1a1f26] border border-neutral-200/90 dark:border-neutral-700/80 focus-within:border-blue-500/80 focus-within:ring-2 focus-within:ring-blue-500/20 shadow-xs transition-all"
+            className="flex items-center gap-1 sm:gap-1.5 w-full px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-full bg-neutral-100 dark:bg-[#1a1f26] border border-neutral-200/90 dark:border-neutral-700/80 focus-within:border-blue-500/80 focus-within:ring-2 focus-within:ring-blue-500/20 shadow-xs transition-all"
           >
             {/* Left Icon: Emoji Picker Button (Smile Icon) */}
             <button
@@ -1014,7 +1014,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 setShowEmojiPicker(!showEmojiPicker);
                 setShowStickerPicker(false);
               }}
-              className={`p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
+              className={`p-1.5 sm:p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
                 showEmojiPicker
                   ? 'text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-neutral-800'
                   : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
@@ -1057,17 +1057,17 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 }
               }}
               disabled={disabled}
-              className="flex-1 min-w-0 bg-transparent text-base text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-neutral-500 focus:outline-none px-2 py-1.5"
+              className="flex-1 min-w-0 bg-transparent text-base text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-neutral-500 focus:outline-none px-1.5 sm:px-2 py-1.5"
             />
 
             {/* Right Section: Action Icons */}
-            <div className="flex items-center gap-0.5 shrink-0 pr-1">
+            <div className="flex items-center gap-0.5 shrink-0 pr-0.5 sm:pr-1">
               {onSendSafeCheckIn && !hasContent && (
                 <button
                   type="button"
                   onClick={handleSafeButtonClick}
                   disabled={disabled || sendingSafe}
-                  className="px-2.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shadow-xs transition-all cursor-pointer disabled:opacity-50 mr-0.5"
+                  className="px-2 sm:px-2.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shadow-xs transition-all cursor-pointer disabled:opacity-50 mr-0.5"
                   title="Send I'm Safe check-in"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
@@ -1080,7 +1080,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 type="button"
                 onClick={startVoiceRecording}
                 disabled={disabled}
-                className="p-2 rounded-full text-neutral-500 hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                className={`p-1.5 sm:p-2 rounded-full text-neutral-500 hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 transition-colors cursor-pointer ${
+                  hasContent ? 'hidden min-[400px]:inline-flex' : 'inline-flex'
+                }`}
                 title="Record Voice Message"
               >
                 <Mic className="w-5 h-5" strokeWidth={1.9} />
@@ -1091,7 +1093,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={disabled}
-                className="p-2 rounded-full text-neutral-500 hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                className="p-1.5 sm:p-2 rounded-full text-neutral-500 hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
                 title="Attach Photo (Max 5MB)"
               >
                 <ImageIcon className="w-5 h-5" strokeWidth={1.9} />
@@ -1105,7 +1107,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                   setShowEmojiPicker(false);
                 }}
                 disabled={disabled}
-                className={`p-2 rounded-full transition-colors cursor-pointer ${
+                className={`p-1.5 sm:p-2 rounded-full transition-colors cursor-pointer ${
+                  hasContent ? 'hidden min-[400px]:inline-flex' : 'inline-flex'
+                } ${
                   showStickerPicker
                     ? 'text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-neutral-800'
                     : 'text-neutral-500 hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
@@ -1120,7 +1124,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                   type="button"
                   onClick={handleTranslateDraft}
                   disabled={disabled || isTranslatingDraft}
-                  className="p-2 rounded-full text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition-colors cursor-pointer disabled:opacity-50"
+                  className="p-1.5 sm:p-2 rounded-full text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition-colors cursor-pointer disabled:opacity-50"
                   title={t('action.translateDraft', 'Translate message (106+ languages)')}
                 >
                   {isTranslatingDraft ? (
@@ -1140,7 +1144,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                     exit={{ opacity: 0, scale: 0.7 }}
                     type="submit"
                     disabled={disabled}
-                    className="ml-1 p-2 rounded-full bg-blue-600 hover:bg-blue-700 active:scale-95 text-white shadow-md shadow-blue-500/25 transition-all cursor-pointer flex items-center justify-center shrink-0 disabled:opacity-50"
+                    className="ml-0.5 sm:ml-1 p-2 rounded-full bg-blue-600 hover:bg-blue-700 active:scale-95 text-white shadow-md shadow-blue-500/25 transition-all cursor-pointer flex items-center justify-center shrink-0 disabled:opacity-50"
                     title="Send Message"
                   >
                     <Send className="w-4 h-4" />

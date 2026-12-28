@@ -4,9 +4,10 @@ import { cn } from '@/src/lib/utils';
 
 interface NetworkQualityIndicatorProps {
   quality?: 'excellent' | 'good' | 'poor';
+  className?: string;
 }
 
-export const NetworkQualityIndicator: React.FC<NetworkQualityIndicatorProps> = ({ quality }) => {
+export const NetworkQualityIndicator: React.FC<NetworkQualityIndicatorProps> = ({ quality, className }) => {
   const [showPoorWarning, setShowPoorWarning] = useState(false);
 
   useEffect(() => {
@@ -29,7 +30,7 @@ export const NetworkQualityIndicator: React.FC<NetworkQualityIndicatorProps> = (
   }
 
   return (
-    <div className="absolute top-4 right-4 z-40 flex flex-col items-end gap-2 animate-in fade-in zoom-in duration-300">
+    <div className={cn("absolute top-[max(1rem,env(safe-area-inset-top))] right-4 z-40 flex flex-col items-end gap-2 animate-in fade-in zoom-in duration-300", className)}>
       <div 
         className={cn(
           "flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold shadow-lg transition-all",

@@ -122,7 +122,7 @@ export const CallsTab: React.FC<CallsTabProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
       {/* Toast Alert */}
       {toastMessage && (
         <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl bg-neutral-900/95 dark:bg-neutral-100 text-white dark:text-neutral-900 text-xs font-semibold shadow-xl border border-neutral-800 dark:border-neutral-200 animate-in fade-in slide-in-from-top-2 duration-150 flex items-center gap-2">
@@ -215,7 +215,7 @@ export const CallsTab: React.FC<CallsTabProps> = ({
       )}
 
       {/* Main Header */}
-      <header className="p-4 md:p-6 pb-4 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex flex-col gap-3.5 shadow-xs">
+      <header className="p-4 md:p-6 pb-4 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex flex-col gap-3.5 shadow-xs shrink-0">
         <div className="flex items-center justify-between">
           <h2 className="text-xl md:text-2xl font-extrabold text-neutral-900 dark:text-neutral-100 tracking-tight flex items-center gap-2.5">
             <Phone className="w-6 h-6 text-blue-600 dark:text-blue-400" />
@@ -272,7 +272,7 @@ export const CallsTab: React.FC<CallsTabProps> = ({
       {/* Main Call List */}
       <PullToRefresh
         onRefresh={onRefreshHistory}
-        className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6"
+        className="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 pb-4 md:pb-6"
       >
         <div className="max-w-4xl mx-auto space-y-2.5">
           {historyLoading && history.length === 0 ? (

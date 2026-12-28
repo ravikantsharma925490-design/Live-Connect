@@ -11,7 +11,7 @@ import {
   onSnapshot,
   serverTimestamp,
 } from 'firebase/firestore';
-import { WebRTCP2PSession } from '@/src/lib/webrtc/p2p-session';
+import { WebRTCP2PSession, refreshIceConfiguration } from '@/src/lib/webrtc/p2p-session';
 import { audioTones } from '@/src/lib/audio-tones';
 import { ensureNativeCallPermissions, setNativeSpeakerphone, resetNativeAudioMode } from '@/src/lib/audioRoute';
 import { notificationService } from '@/src/lib/notification-service';
@@ -146,9 +146,23 @@ export function useCall(currentUser?: Profile | null) {
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
+  const callTransportRef = useRef<Map<string, 'firestore' | 'api'>>(new Map());
+
+  const getCallTransport = useCallback(
+    (callId?: string | null): 'firestore' | 'api' => {
+      if (callId) {
+        const tracked = callTransportRef.current.get(callId);
+        if (tracked) return tracked;
+      }
+      const uid = currentUserRef.current?.id;
+      return uid && isFirebaseSessionActive(uid) ? 'firestore' : 'api';
+    },
+    []
+  );
 
   useEffect(() => {
     admobService.initialize().catch(() => {});
+    refreshIceConfiguration().catch(() => {});
   }, []);
 
   const startDurationTimer = useCallback(() => {
@@ -395,6 +409,11 @@ export function useCall(currentUser?: Profile | null) {
 
   // Connect to Direct WebRTC 1-to-1 P2P Media Session
   const connectToCallRoom = useCallback(async (call: Call, isVideo: boolean) => {
+    if (connectingCallIdRef.current === call.id || p2pSessionRef.current) {
+      return;
+    }
+    connectingCallIdRef.current = call.id;
+
     try {
       const user = currentUserRef.current;
       if (!user) return;
@@ -423,6 +442,7 @@ export function useCall(currentUser?: Profile | null) {
       const isCaller = call.caller_id === user.id;
       const targetDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
       const currentDeviceId = getClientDeviceId();
+      const transportMode = getCallTransport(call.id);
 
       const p2p = new WebRTCP2PSession(
         call.id,
@@ -473,7 +493,8 @@ export function useCall(currentUser?: Profile | null) {
           },
         },
         currentDeviceId,
-        targetDeviceId
+        targetDeviceId,
+        transportMode
       );
 
       p2pSessionRef.current = p2p;
@@ -481,8 +502,12 @@ export function useCall(currentUser?: Profile | null) {
     } catch (err: any) {
       console.error('Call connection setup error:', err);
       setCallError(err.message || 'Could not connect to call');
+    } finally {
+      if (connectingCallIdRef.current === call.id) {
+        connectingCallIdRef.current = null;
+      }
     }
-  }, [acquireLocalMedia, attachRemoteStreamToElements, startDurationTimer]);
+  }, [acquireLocalMedia, attachRemoteStreamToElements, startDurationTimer, getCallTransport]);
 
   // Subscribe to incoming calls (Firestore real-time when signed in with Firebase; BroadcastChannel + polling otherwise)
   useEffect(() => {
@@ -548,6 +573,7 @@ export function useCall(currentUser?: Profile | null) {
           }
 
           if (matchedCall) {
+            callTransportRef.current.set(matchedCall.id, 'firestore');
             const currentIncoming = incomingCallRef.current;
             if (!currentIncoming || currentIncoming.id !== matchedCall.id) {
               incomingCallReceivedAtRef.current = Date.now();
@@ -585,7 +611,78 @@ export function useCall(currentUser?: Profile | null) {
         }
       );
 
+      // Hybrid fallback poll: allows Passkey/2-Step SQLite users or API-fallback callers to ring Firebase users
+      let hybridIncomingInFlight = false;
+      let hybridIncomingBackoffUntil = 0;
+      const hybridIncomingPoll = setInterval(async () => {
+        if (activeCallStateRef.current || incomingPollStopped) return;
+        if (hybridIncomingInFlight || Date.now() < hybridIncomingBackoffUntil) return;
+        if (!incomingCallRef.current && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        hybridIncomingInFlight = true;
+        try {
+          const res = await fetch('/api/calls/incoming', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              userId: currentUser.id,
+              username: currentUser.username,
+              deviceId: getClientDeviceId(),
+            }),
+          });
+          if (res.status === 429) {
+            hybridIncomingBackoffUntil = Date.now() + 12_000;
+            return;
+          }
+          if (!res.ok) return;
+          const data = await res.json().catch(() => null);
+          const foundCall = Array.isArray(data?.calls) && data.calls.length > 0 ? (data.calls[0] as Call) : null;
+          if (!foundCall) return;
+          if (answeredCallIdsRef.current.has(foundCall.id) || isAnsweringRef.current) return;
+
+          callTransportRef.current.set(foundCall.id, 'api');
+          const currentIncoming = incomingCallRef.current;
+          if (!currentIncoming || currentIncoming.id !== foundCall.id) {
+            incomingCallReceivedAtRef.current = Date.now();
+            setIncomingCall(foundCall);
+
+            const fallbackPeer = createFallbackProfile(foundCall.caller_id, 'Caller');
+            recordCallInHistory(currentUser.id, {
+              ...foundCall,
+              peer: foundCall.caller || fallbackPeer,
+              direction: 'incoming',
+              isMissed: false,
+              durationFormatted: 'Ringing...',
+            });
+
+            const isCallSoundEnabled = localStorage.getItem('liveconnect_perm_call_sound') !== 'false';
+            audioTones.startIncomingRingtone({ playAudio: isCallSoundEnabled });
+
+            const callerName = foundCall.caller?.display_name || 'Someone';
+            notificationService.sendNotification({
+              title: `Incoming ${foundCall.call_type === 'video' ? 'Video' : 'Voice'} Call`,
+              body: `${callerName} is calling you on LiveConnect...`,
+              icon: foundCall.caller?.avatar_url || '/icon.svg',
+              tag: `call-${foundCall.id}`,
+              category: 'call',
+            });
+
+            fetch('/api/calls/action', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ callId: foundCall.id, action: 'ring', userId: currentUser.id }),
+            }).catch(() => {});
+          }
+        } catch {
+          // ignore hybrid incoming poll error
+        } finally {
+          hybridIncomingInFlight = false;
+        }
+      }, 2500);
+
+      let incomingPollStopped = false;
       return () => {
+        incomingPollStopped = true;
+        clearInterval(hybridIncomingPoll);
         unsubIncoming();
       };
     }
@@ -853,49 +950,81 @@ export function useCall(currentUser?: Profile | null) {
     };
   }, [currentUser?.id, currentUser?.username, connectToCallRoom, cleanupMediaSession]);
 
-  // Monitor an incoming ringing call doc under Firebase so cancellation/timeout dismisses modal instantly
+  // Monitor an incoming ringing call doc under Firebase or API fallback so cancellation/timeout dismisses modal instantly
   useEffect(() => {
-    if (!incomingCall?.id || !currentUser?.id || !isFirebaseSessionActive(currentUser.id)) return;
+    if (!incomingCall?.id || !currentUser?.id) return;
 
     const incomingId = incomingCall.id;
-    const unsub = onSnapshot(
-      doc(db, 'calls', incomingId),
-      (snap) => {
-        if (!snap.exists()) return;
-        const d = snap.data();
-        if (TERMINAL_CALL_STATUSES.includes(d.status)) {
+    const isFsIncoming = isFirebaseSessionActive(currentUser.id) && getCallTransport(incomingId) === 'firestore';
+
+    if (isFsIncoming) {
+      const unsub = onSnapshot(
+        doc(db, 'calls', incomingId),
+        (snap) => {
+          if (!snap.exists()) return;
+          const d = snap.data();
+          if (TERMINAL_CALL_STATUSES.includes(d.status)) {
+            audioTones.stop();
+            audioTones.playCallEndedSound();
+            setIncomingCall(null);
+            updateCallInHistory(currentUser.id, incomingId, {
+              status: d.status,
+              isMissed: d.status !== 'ended',
+              ended_at: new Date().toISOString(),
+              durationFormatted: d.status === 'rejected' ? 'Declined' : 'Missed',
+            });
+          }
+        },
+        () => {}
+      );
+
+      const expireTimer = setTimeout(() => {
+        if (incomingCallRef.current?.id === incomingId) {
           audioTones.stop();
-          audioTones.playCallEndedSound();
           setIncomingCall(null);
           updateCallInHistory(currentUser.id, incomingId, {
-            status: d.status,
-            isMissed: d.status !== 'ended',
+            status: 'missed',
+            isMissed: true,
             ended_at: new Date().toISOString(),
-            durationFormatted: d.status === 'rejected' ? 'Declined' : 'Missed',
+            durationFormatted: 'Missed',
           });
         }
-      },
-      () => {}
-    );
+      }, 45000);
 
-    const expireTimer = setTimeout(() => {
-      if (incomingCallRef.current?.id === incomingId) {
-        audioTones.stop();
-        setIncomingCall(null);
-        updateCallInHistory(currentUser.id, incomingId, {
-          status: 'missed',
-          isMissed: true,
-          ended_at: new Date().toISOString(),
-          durationFormatted: 'Missed',
-        });
-      }
-    }, 45000);
+      return () => {
+        unsub();
+        clearTimeout(expireTimer);
+      };
+    }
 
-    return () => {
-      unsub();
-      clearTimeout(expireTimer);
-    };
-  }, [incomingCall?.id, currentUser?.id]);
+    if (isFirebaseSessionActive(currentUser.id)) {
+      const apiCancelPoll = setInterval(async () => {
+        if (incomingCallRef.current?.id !== incomingId) return;
+        try {
+          const res = await fetch('/api/calls/status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ callId: incomingId }),
+          });
+          if (!res.ok) return;
+          const data = await res.json().catch(() => null);
+          if (data?.status && TERMINAL_CALL_STATUSES.includes(data.status)) {
+            audioTones.stop();
+            audioTones.playCallEndedSound();
+            setIncomingCall(null);
+            updateCallInHistory(currentUser.id, incomingId, {
+              status: data.status,
+              isMissed: data.status !== 'ended',
+              ended_at: new Date().toISOString(),
+              durationFormatted: data.status === 'rejected' ? 'Declined' : 'Missed',
+            });
+          }
+        } catch {}
+      }, 1500);
+
+      return () => clearInterval(apiCancelPoll);
+    }
+  }, [incomingCall?.id, currentUser?.id, getCallTransport]);
 
   // Active call status monitor
   useEffect(() => {
@@ -903,8 +1032,9 @@ export function useCall(currentUser?: Profile | null) {
 
     const callId = activeCallState.call.id;
     const isCaller = activeCallState.isCaller;
+    const transport = getCallTransport(callId);
 
-    if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {
+    if (currentUser?.id && isFirebaseSessionActive(currentUser.id) && transport === 'firestore') {
       const unsub = onSnapshot(
         doc(db, 'calls', callId),
         async (snap) => {
@@ -1123,7 +1253,7 @@ export function useCall(currentUser?: Profile | null) {
     return () => {
       clearInterval(statusInterval);
     };
-  }, [activeCallState?.call?.id, activeCallState?.isCaller, connectToCallRoom, cleanupMediaSession, currentUser]);
+  }, [activeCallState?.call?.id, activeCallState?.isCaller, connectToCallRoom, cleanupMediaSession, currentUser, getCallTransport]);
 
   // Initiate an Outgoing Audio or Video Call
   const startCall = async (peer: Profile, callType: CallType) => {
@@ -1212,6 +1342,10 @@ export function useCall(currentUser?: Profile | null) {
         updated_at: new Date().toISOString(),
       };
 
+      let transport: 'firestore' | 'api' =
+        isFirebaseSessionActive(currentUser.id) && !useApiCallFallback ? 'firestore' : 'api';
+      callTransportRef.current.set(callId, transport);
+
       setEndedCallSummary(null);
       setActiveCallState({
         call: newCall,
@@ -1234,63 +1368,9 @@ export function useCall(currentUser?: Profile | null) {
         durationFormatted: 'Calling...',
       });
 
-      if (isFirebaseSessionActive(currentUser.id) && !useApiCallFallback) {
-        const callDocData = {
-          id: callId,
-          callerId: currentUser.id,
-          calleeId,
-          callerDeviceId: sanitizeOptionalStr(callerDeviceId, 128),
-          callerDisplayName: sanitizeOptionalStr(currentUser.display_name, 80),
-          callerUsername: sanitizeOptionalStr(currentUser.username, 32),
-          callerAvatarUrl: sanitizeOptionalStr(currentUser.avatar_url, 1024),
-          calleeDisplayName: sanitizeOptionalStr(peerProfile.display_name, 80),
-          calleeUsername: sanitizeOptionalStr(peerProfile.username, 32),
-          calleeAvatarUrl: sanitizeOptionalStr(peerProfile.avatar_url, 1024),
-          callType,
-          status: 'calling',
-          roomName,
-        };
-        try {
-          await setDoc(doc(db, 'calls', callId), {
-            ...callDocData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (callWriteErr) {
-          if (isOfflineOrUnavailableError(callWriteErr)) {
-            await restCommitWrites([
-              {
-                type: 'set',
-                path: `calls/${callId}`,
-                data: callDocData,
-                serverTimestampFields: ['createdAt', 'updatedAt'],
-              },
-            ]);
-          } else {
-            throw callWriteErr;
-          }
-        }
-
-        void reportTelemetry('call_created', callId);
-
-        // Dispatch incoming call notification
-        const notifId = `nc_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
-        const callerName = currentUser.display_name || currentUser.username || 'Someone';
-        setDoc(doc(db, 'users', calleeId, 'notifications', notifId), {
-          id: notifId,
-          userId: calleeId,
-          actorId: currentUser.id,
-          actorDisplayName: sanitizeOptionalStr(currentUser.display_name, 80),
-          actorUsername: sanitizeOptionalStr(currentUser.username, 32),
-          actorAvatarUrl: sanitizeOptionalStr(currentUser.avatar_url, 1024),
-          type: callType === 'video' ? 'call_video' : 'call_audio',
-          title: `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`,
-          message: sanitizeStr(`${callerName} is calling you on LiveConnect.`, 1000),
-          referenceId: callId,
-          isRead: false,
-          createdAt: serverTimestamp(),
-        }).catch(() => {});
-      } else {
+      const dispatchViaApiFallback = async () => {
+        transport = 'api';
+        callTransportRef.current.set(callId, 'api');
         callBusRef.current?.postMessage({
           type: 'CALL_RINGING',
           call: newCall,
@@ -1335,6 +1415,71 @@ export function useCall(currentUser?: Profile | null) {
             }
           })
           .catch(() => {});
+      };
+
+      if (transport === 'firestore') {
+        const callDocData = {
+          id: callId,
+          callerId: currentUser.id,
+          calleeId,
+          callerDeviceId: sanitizeOptionalStr(callerDeviceId, 128),
+          callerDisplayName: sanitizeOptionalStr(currentUser.display_name, 80),
+          callerUsername: sanitizeOptionalStr(currentUser.username, 32),
+          callerAvatarUrl: sanitizeOptionalStr(currentUser.avatar_url, 1024),
+          calleeDisplayName: sanitizeOptionalStr(peerProfile.display_name, 80),
+          calleeUsername: sanitizeOptionalStr(peerProfile.username, 32),
+          calleeAvatarUrl: sanitizeOptionalStr(peerProfile.avatar_url, 1024),
+          callType,
+          status: 'calling',
+          roomName,
+        };
+        try {
+          try {
+            await setDoc(doc(db, 'calls', callId), {
+              ...callDocData,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (callWriteErr) {
+            if (isOfflineOrUnavailableError(callWriteErr)) {
+              await restCommitWrites([
+                {
+                  type: 'set',
+                  path: `calls/${callId}`,
+                  data: callDocData,
+                  serverTimestampFields: ['createdAt', 'updatedAt'],
+                },
+              ]);
+            } else {
+              throw callWriteErr;
+            }
+          }
+
+          void reportTelemetry('call_created', callId);
+
+          // Dispatch incoming call notification
+          const notifId = `nc_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+          const callerName = currentUser.display_name || currentUser.username || 'Someone';
+          setDoc(doc(db, 'users', calleeId, 'notifications', notifId), {
+            id: notifId,
+            userId: calleeId,
+            actorId: currentUser.id,
+            actorDisplayName: sanitizeOptionalStr(currentUser.display_name, 80),
+            actorUsername: sanitizeOptionalStr(currentUser.username, 32),
+            actorAvatarUrl: sanitizeOptionalStr(currentUser.avatar_url, 1024),
+            type: callType === 'video' ? 'call_video' : 'call_audio',
+            title: `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`,
+            message: sanitizeStr(`${callerName} is calling you on LiveConnect.`, 1000),
+            referenceId: callId,
+            isRead: false,
+            createdAt: serverTimestamp(),
+          }).catch(() => {});
+        } catch (fsErr) {
+          console.warn('Firestore call write failed, falling back to API signaling:', fsErr);
+          await dispatchViaApiFallback();
+        }
+      } else {
+        await dispatchViaApiFallback();
       }
 
       acquireLocalMedia(callType === 'video').catch((e) => {
@@ -1347,7 +1492,7 @@ export function useCall(currentUser?: Profile | null) {
       callTimeoutRef.current = setTimeout(async () => {
         audioTones.playCallEndedSound();
 
-        if (isFirebaseSessionActive(currentUser.id)) {
+        if (isFirebaseSessionActive(currentUser.id) && getCallTransport(newCall.id) === 'firestore') {
           await safeUpdateFirestoreCall(newCall.id, {
             status: 'missed',
             endedBy: currentUser.id,
@@ -1455,7 +1600,7 @@ export function useCall(currentUser?: Profile | null) {
       durationFormatted: 'Connected',
     });
 
-    if (isFirebaseSessionActive(currentUser.id)) {
+    if (isFirebaseSessionActive(currentUser.id) && getCallTransport(callToAnswer.id) === 'firestore') {
       await safeUpdateFirestoreCall(callToAnswer.id, {
         status: 'accepted',
         calleeDeviceId: sanitizeOptionalStr(calleeDeviceId, 128),
@@ -1509,7 +1654,7 @@ export function useCall(currentUser?: Profile | null) {
     notificationService.cancelCallNotifications();
     audioTones.playCallEndedSound();
 
-    if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {
+    if (currentUser?.id && isFirebaseSessionActive(currentUser.id) && getCallTransport(callToReject.id) === 'firestore') {
       await safeUpdateFirestoreCall(callToReject.id, {
         status: 'rejected',
         endedBy: currentUser.id,
@@ -1588,7 +1733,7 @@ export function useCall(currentUser?: Profile | null) {
       });
     }
 
-    if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {
+    if (currentUser?.id && isFirebaseSessionActive(currentUser.id) && getCallTransport(callToCancel.id) === 'firestore') {
       await safeUpdateFirestoreCall(callToCancel.id, {
         status: 'cancelled',
         endedBy: currentUser.id,
@@ -1671,7 +1816,7 @@ export function useCall(currentUser?: Profile | null) {
       });
     }
 
-    if (currentUser?.id && isFirebaseSessionActive(currentUser.id)) {
+    if (currentUser?.id && isFirebaseSessionActive(currentUser.id) && getCallTransport(callToEnd.id) === 'firestore') {
       await safeUpdateFirestoreCall(callToEnd.id, {
         status: isMissed ? 'missed' : 'ended',
         endedBy: currentUser.id,

@@ -128,15 +128,15 @@ export const OfficialChatWindow: React.FC<OfficialChatWindowProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 relative overflow-hidden">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 h-full bg-neutral-50 dark:bg-neutral-950 relative overflow-hidden">
       {/* Header (Read-Only Official Account: NO calls, block, report, follow) */}
-      <header className="px-4 py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3 shrink-0 z-10">
+      <header className="px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 md:py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3 shrink-0 z-10">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             onClick={onBack}
             aria-label="Back to messages"
-            className="md:hidden p-2 -ms-2 rounded-xl text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+            className="md:hidden min-w-[40px] min-h-[40px] p-2 -ms-1.5 rounded-xl text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer flex items-center justify-center shrink-0"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
@@ -273,7 +273,7 @@ export const OfficialChatWindow: React.FC<OfficialChatWindowProps> = ({
       </div>
 
       {/* Read-Only Bottom Bar (No message box / no reply / no calls) */}
-      <div className="px-4 py-3 bg-white dark:bg-neutral-900 border-t border-neutral-200 dark:border-neutral-800 shrink-0">
+      <div className="px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-neutral-900 border-t border-neutral-200 dark:border-neutral-800 shrink-0">
         <div className="flex items-center justify-center gap-2 text-xs font-medium text-neutral-500 dark:text-neutral-400 py-1">
           <Lock className="w-3.5 h-3.5 shrink-0" />
           <span>You can only read messages in this official chat.</span>

@@ -362,6 +362,54 @@ export function useConversations(
     [currentUserId]
   );
 
+  const fsConvsCacheRef = useRef<Conversation[]>([]);
+  const apiConvsCacheRef = useRef<Conversation[]>([]);
+
+  const mergeFsAndApiConversations = useCallback(
+    (fsList: Conversation[], apiList: Conversation[]): Conversation[] => {
+      if (apiList.length === 0) return fsList;
+      const mergedMap = new Map<string, Conversation>();
+      const resolveKey = (c: Conversation) =>
+        c.other_member?.id && currentUserId && c.other_member.id !== currentUserId
+          ? getDeterministicDirectConvId(currentUserId, c.other_member.id)
+          : c.id;
+
+      fsList.forEach((c) => {
+        mergedMap.set(resolveKey(c), c);
+      });
+
+      apiList.forEach((apiConv) => {
+        const key = resolveKey(apiConv);
+        const existing = mergedMap.get(key);
+        if (!existing) {
+          mergedMap.set(key, apiConv);
+          return;
+        }
+        const fsLastMs = new Date(existing.last_message?.created_at || existing.updated_at || 0).getTime();
+        const apiLastMs = new Date(apiConv.last_message?.created_at || apiConv.updated_at || 0).getTime();
+        const apiIsNewer = Number.isFinite(apiLastMs) && (!Number.isFinite(fsLastMs) || apiLastMs > fsLastMs);
+        mergedMap.set(key, {
+          ...apiConv,
+          ...existing,
+          last_message: apiIsNewer && apiConv.last_message ? apiConv.last_message : existing.last_message || apiConv.last_message,
+          updated_at: apiIsNewer ? apiConv.updated_at : existing.updated_at || apiConv.updated_at,
+          unread_count: Math.max(existing.unread_count || 0, apiConv.unread_count || 0),
+          alias_ids: Array.from(
+            new Set([
+              ...(Array.isArray(existing.alias_ids) ? existing.alias_ids : []),
+              ...(Array.isArray(apiConv.alias_ids) ? apiConv.alias_ids : []),
+              existing.id,
+              apiConv.id,
+            ].filter(Boolean))
+          ),
+        });
+      });
+
+      return Array.from(mergedMap.values());
+    },
+    [currentUserId]
+  );
+
   // Mark all unread messages in a conversation as read and zero out unread_count
   const markConversationAsRead = useCallback(
     async (conversationId: string) => {
@@ -373,7 +421,10 @@ export function useConversations(
 
       if (isFirebaseSessionActive(currentUserId)) {
         await markMessagesAsReadFs(conversationId, currentUserId).catch(() => {});
-        return;
+        const hasInApi = apiConvsCacheRef.current.some(
+          (c) => c.id === conversationId || (Array.isArray(c.alias_ids) && c.alias_ids.includes(conversationId))
+        );
+        if (!hasInApi) return;
       }
 
       try {
@@ -478,16 +529,16 @@ export function useConversations(
       return;
     }
 
-    if (isFirebaseSessionActive(currentUserId)) {
-      return;
-    }
-
+    const isFsSession = isFirebaseSessionActive(currentUserId);
     const deletedMap = loadDeletedConvMap(currentUserId);
 
     try {
       let serverConvs: Conversation[] = [];
       try {
         const authHeaders = await getAuthHeaders();
+        if (isFsSession && !authHeaders.Authorization) {
+          return;
+        }
         const srvRes = await fetch('/api/conversations/list', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -539,13 +590,23 @@ export function useConversations(
         }
       });
 
+      if (isFsSession) {
+        apiConvsCacheRef.current = serverConvs;
+        hydrateAndApplyConversations(
+          mergeFsAndApiConversations(fsConvsCacheRef.current, apiConvsCacheRef.current)
+        );
+        return;
+      }
+
       hydrateAndApplyConversations(serverConvs);
     } catch (err: any) {
       console.warn('Error fetching conversations:', err.message);
     } finally {
-      setLoading(false);
+      if (!isFsSession) {
+        setLoading(false);
+      }
     }
-  }, [currentUserId, hydrateAndApplyConversations]);
+  }, [currentUserId, hydrateAndApplyConversations, mergeFsAndApiConversations]);
 
   useEffect(() => {
     if (!currentUserId) return;
@@ -629,7 +690,10 @@ export function useConversations(
                 )
               );
 
-            hydrateAndApplyConversations(builtConvs);
+            fsConvsCacheRef.current = builtConvs;
+            hydrateAndApplyConversations(
+              mergeFsAndApiConversations(builtConvs, apiConvsCacheRef.current)
+            );
           } finally {
             setLoading(false);
           }
@@ -797,8 +861,20 @@ export function useConversations(
       };
       window.addEventListener('liveconnect:conversation-unlocked', handleConvUnlocked);
 
+      const handleFriendAcceptedSync = () => {
+        void fetchConversations();
+      };
+      window.addEventListener('liveconnect:friend-accepted', handleFriendAcceptedSync);
+
+      void fetchConversations();
+      const hybridConvPoll = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void fetchConversations();
+      }, 12000);
+
       return () => {
         unsub();
+        clearInterval(hybridConvPoll);
         window.removeEventListener('liveconnect_conversation_message', handleLocalConvMessage);
         window.removeEventListener('liveconnect_conversation_created', handleLocalConvCreated);
         window.removeEventListener('liveconnect_messages_read_sync', handleLocalReadSync);
@@ -806,6 +882,7 @@ export function useConversations(
         window.removeEventListener('liveconnect_conversation_cleared', handleLocalConvCleared);
         window.removeEventListener('liveconnect_conversation_theme', handleLocalConvTheme);
         window.removeEventListener('liveconnect:conversation-unlocked', handleConvUnlocked);
+        window.removeEventListener('liveconnect:friend-accepted', handleFriendAcceptedSync);
       };
     }
 

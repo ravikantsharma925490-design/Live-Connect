@@ -107,7 +107,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-neutral-50/50 dark:bg-neutral-950 overflow-y-auto pb-24 md:pb-8">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 h-full bg-neutral-50/50 dark:bg-neutral-950 overflow-y-auto pb-6 md:pb-8">
       {/* Container */}
       <div className="p-4 md:p-6 max-w-4xl w-full mx-auto space-y-4">
         {/* Title */}

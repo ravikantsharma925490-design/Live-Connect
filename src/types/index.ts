@@ -182,6 +182,7 @@ export interface Conversation {
   is_muted_always?: boolean;
   is_muted?: boolean;
   cleared_at?: string | null;
+  alias_ids?: string[];
 }
 
 export interface Message {

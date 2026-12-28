@@ -503,7 +503,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
   })();
 
   return (
-    <div className="flex-1 flex h-full overflow-hidden relative">
+    <div className="flex-1 flex min-h-0 min-w-0 h-full overflow-hidden relative">
       {/* Delete Conversation Confirmation Modal (Single) */}
       {convToDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
@@ -775,7 +775,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
       <div
         className={`${
           hasActiveChatOnMobile ? 'hidden md:flex' : 'flex'
-        } flex-col w-full md:w-80 lg:w-96 h-full bg-white dark:bg-neutral-900 border-e border-neutral-200 dark:border-neutral-800 shrink-0`}
+        } flex-col w-full md:w-80 lg:w-96 min-h-0 min-w-0 h-full bg-white dark:bg-neutral-900 border-e border-neutral-200 dark:border-neutral-800 shrink-0`}
       >
         {/* Header: Standard vs Multi-Select Action Bar */}
         {multiSelectMode ? (
@@ -949,7 +949,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
         <PullToRefresh
           onRefresh={onRefresh}
           disabled={multiSelectMode}
-          className="flex-1 overflow-y-auto px-2 py-1 pb-24 md:pb-4"
+          className="flex-1 min-h-0 overflow-y-auto px-2 py-1 pb-4"
         >
           <div className="space-y-1">
           {/* Pending Incoming Friend Requests Banner */}
@@ -1184,7 +1184,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
       <div
         className={`${
           !hasActiveChatOnMobile ? 'hidden md:flex' : 'flex'
-        } flex-1 h-full overflow-hidden`}
+        } flex-1 min-h-0 min-w-0 h-full overflow-hidden`}
       >
         {isOfficialActive && officialChat ? (
           <OfficialChatWindow

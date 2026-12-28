@@ -470,7 +470,7 @@ const VoiceNotePlayer = ({
   const hasValidAudioSrc = Boolean(playableSrc && playableSrc.trim().length >= 5);
 
   return (
-    <div className="flex items-center gap-3 py-1 min-w-[205px] max-w-[265px] select-none">
+    <div className="flex items-center gap-2.5 sm:gap-3 py-1 w-[min(245px,66vw)] sm:w-[265px] min-w-[175px] max-w-full select-none">
       {hasValidAudioSrc && (
         <audio ref={audioRef} src={playableSrc} preload="none" playsInline />
       )}
@@ -1921,7 +1921,9 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
           }}
           className={cn(
             'min-w-0',
-            !isSticker && !isImage && !isVideo && !isVoice && 'max-w-[82%] md:max-w-[65%]'
+            isImage || isVideo || isVoice
+              ? 'max-w-[85%] sm:max-w-[75%] md:max-w-[65%]'
+              : !isSticker && 'max-w-[82%] md:max-w-[65%]'
           )}
         >
           {renderFamilySenderHeader()}
@@ -1987,7 +1989,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                   : undefined
               }
               className={cn(
-                'rounded-2xl shadow-xs overflow-hidden w-[280px] sm:w-[320px] border transition-all select-none',
+                'rounded-2xl shadow-xs overflow-hidden w-[min(280px,68vw)] sm:w-[320px] max-w-full border transition-all select-none',
                 isMine
                   ? activeSentPalette
                     ? 'rounded-br-xs'
@@ -2017,7 +2019,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               <div className="p-2.5 space-y-1">
                 {imageCaption && (
                   <>
-                    <p className="text-sm whitespace-pre-wrap leading-relaxed">
+                    <p className="text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed">
                       {renderHighlightedText(imageCaption, highlightQuery)}
                     </p>
                     {renderTranslationBlock(isMine)}
@@ -2063,7 +2065,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                   : undefined
               }
               className={cn(
-                'rounded-2xl shadow-xs overflow-hidden w-[280px] sm:w-[340px] border transition-all select-none',
+                'rounded-2xl shadow-xs overflow-hidden w-[min(280px,68vw)] sm:w-[340px] max-w-full border transition-all select-none',
                 isMine
                   ? activeSentPalette
                     ? 'rounded-br-xs'
@@ -2090,7 +2092,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
               <div className="p-2.5 space-y-1">
                 {videoCaption && (
                   <>
-                    <p className="text-sm whitespace-pre-wrap leading-relaxed">
+                    <p className="text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed">
                       {renderHighlightedText(videoCaption, highlightQuery)}
                     </p>
                     {renderTranslationBlock(isMine)}
@@ -2218,7 +2220,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 </div>
               )}
 
-              <p className="whitespace-pre-wrap">{renderHighlightedText(textBody, highlightQuery)}</p>
+              <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{renderHighlightedText(textBody, highlightQuery)}</p>
               {renderTranslationBlock(true, isCustomBubbleDarkText)}
 
               <div
@@ -2298,7 +2300,7 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
                 </div>
               )}
 
-              <p className="whitespace-pre-wrap">{renderHighlightedText(textBody, highlightQuery)}</p>
+              <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{renderHighlightedText(textBody, highlightQuery)}</p>
               {renderTranslationBlock(isMine)}
 
               <div

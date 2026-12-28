@@ -1165,7 +1165,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 h-full bg-neutral-50 dark:bg-neutral-950 overflow-hidden relative">
       {/* Confirmation Modal */}
       {confirmAction && (
         <div
@@ -1252,12 +1252,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       )}
 
       {/* Chat Header */}
-      <header className="px-4 py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between shadow-xs z-20">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 md:py-3 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0 shadow-xs z-20">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           {/* Mobile Back Button */}
           <button
             onClick={onBack}
-            className="md:hidden p-2 rounded-xl text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+            aria-label="Back to messages"
+            className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer shrink-0"
           >
             <ArrowLeft className="w-5 h-5 rtl:rotate-180" />
           </button>
@@ -1333,17 +1334,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         {/* Call Controls & Actions Dropdown */}
         <div className="flex items-center gap-1.5 shrink-0 relative">
           {isSelf ? (
-            <button
-              onClick={() => {
-                if (!currentUser) return;
-                onStartCall(currentUser, 'audio');
-              }}
-              title={t('action.callOtherDevice', 'Call Other Device')}
-              className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all cursor-pointer"
-            >
-              <Phone className="w-3.5 h-3.5" />
-              <span>{t('action.callOtherDevice', 'Call Other Device')}</span>
-            </button>
+            <span className="px-2.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 border border-blue-200/70 dark:border-blue-800/60 text-xs font-semibold flex items-center gap-1.5 select-none">
+              <Lock className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{t('status.personalNotesShort', 'Personal Space')}</span>
+            </span>
           ) : (
             <>
               {/* Audio Call Button */}
@@ -1361,7 +1355,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 }
                 disabled={!otherUser || !canCall}
                 className={cn(
-                  'p-2.5 rounded-xl transition-all shadow-xs',
+                  'min-w-[40px] min-h-[40px] p-2.5 rounded-xl flex items-center justify-center transition-all shadow-xs',
                   canCall
                     ? 'bg-neutral-100 dark:bg-neutral-800 hover:bg-emerald-500 hover:text-white dark:hover:bg-emerald-600 text-neutral-700 dark:text-neutral-200 hover:scale-105 active:scale-95 cursor-pointer'
                     : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-300 dark:text-neutral-600 cursor-not-allowed opacity-60'
@@ -1385,7 +1379,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 }
                 disabled={!otherUser || !canCall}
                 className={cn(
-                  'p-2.5 rounded-xl transition-all shadow-xs flex items-center gap-1.5 font-medium text-xs px-3',
+                  'min-w-[40px] min-h-[40px] p-2.5 rounded-xl transition-all shadow-xs flex items-center justify-center gap-1.5 font-medium text-xs sm:px-3',
                   canCall
                     ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-500/20 hover:scale-105 active:scale-95 cursor-pointer'
                     : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-300 dark:text-neutral-600 cursor-not-allowed opacity-60'
@@ -1406,7 +1400,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 setShowOptionsDropdown((prev) => !prev);
               }}
               title={t('label.chatOptions', 'Chat Options')}
-              className="p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-300 transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-300 flex items-center justify-center transition-colors cursor-pointer"
             >
               <MoreVertical className="w-4 h-4" />
             </button>
@@ -1863,7 +1857,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       </div>
 
       {/* Footer Area */}
-      <footer className="p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-neutral-900 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+      <footer className="shrink-0 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-neutral-900 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
         {error && messages.length > 0 && (
           <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 flex items-center gap-2 text-xs text-rose-700 dark:text-rose-300">
             <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />

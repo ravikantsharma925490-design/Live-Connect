@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Mic, MicOff, PhoneOff, ShieldCheck, Volume2, Volume1, Sparkles, VolumeX } from 'lucide-react';
+import { Mic, MicOff, PhoneOff, ShieldCheck, Volume2, Volume1, Sparkles, VolumeX, AlertTriangle, X } from 'lucide-react';
 import { ActiveCallState, ConnectionState } from '@/src/types';
 import { cn, formatDuration, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -14,6 +14,8 @@ interface AudioCallScreenProps {
   remoteAudioRef: React.RefObject<HTMLAudioElement | null>;
   remoteStreamVersion?: number;
   remoteAudioLevel?: number;
+  callError?: string | null;
+  onClearCallError?: () => void;
   onToggleMicrophone?: () => void;
   onToggleMic?: () => void;
   onEndCall: () => void;
@@ -26,6 +28,8 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
   remoteAudioRef,
   remoteStreamVersion = 0,
   remoteAudioLevel = 0,
+  callError,
+  onClearCallError,
   onToggleMicrophone,
   onToggleMic,
   onEndCall,
@@ -150,7 +154,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
   return (
     <div
       onClick={handleManualAudioResume}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-neutral-950/95 backdrop-blur-xl animate-in fade-in select-none"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] overflow-y-auto bg-neutral-950/95 backdrop-blur-xl animate-in fade-in select-none"
     >
       <NetworkQualityIndicator quality={currentCallState.networkQuality} />
 
@@ -177,7 +181,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
         }}
       />
 
-      <div className="w-full max-w-md bg-neutral-900/95 border border-neutral-800 rounded-3xl p-8 flex flex-col items-center text-center shadow-2xl relative overflow-hidden">
+      <div className="my-auto w-full max-w-md bg-neutral-900/95 border border-neutral-800 rounded-3xl p-6 sm:p-8 flex flex-col items-center text-center shadow-2xl relative overflow-hidden">
         {/* Glow ambient background */}
         <div className="absolute top-0 inset-x-0 h-48 bg-gradient-to-b from-emerald-600/15 to-transparent pointer-events-none" />
 
@@ -189,7 +193,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
         )}
 
         {/* Top Status Badge */}
-        <div className="flex flex-col items-center gap-1.5 mb-8">
+        <div className="flex flex-col items-center gap-1.5 mb-5 sm:mb-8">
           <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-neutral-800/90 border border-neutral-700/70 text-xs font-semibold">
             <span
               className={cn(
@@ -200,6 +204,27 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
             <span className="text-neutral-200 font-mono">{statusText}</span>
           </div>
         </div>
+
+        {/* Call Error Alert (visible inside overlay) */}
+        {callError && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full mb-4 px-3 py-2 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs flex items-center gap-2 text-left"
+          >
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span className="flex-1 leading-snug">{callError}</span>
+            {onClearCallError && (
+              <button
+                type="button"
+                onClick={onClearCallError}
+                className="p-1 rounded-lg hover:bg-white/10 text-rose-300 cursor-pointer shrink-0"
+                aria-label="Dismiss error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Autoplay Prompt if blocked */}
         {isAudioBlocked && isConnected && (
@@ -213,7 +238,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
         )}
 
         {/* Peer Avatar with real-time soundwave halo */}
-        <div className="relative mb-6">
+        <div className="relative mb-5 sm:mb-6">
           {isIceConnected && (
             <div
               className="absolute -inset-4 rounded-full border-2 border-emerald-500/40 transition-transform duration-100 ease-out"
@@ -228,12 +253,12 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
               <img
                 src={resolveServerUrl(avatarUrl)}
                 alt={displayName}
-                className="w-32 h-32 rounded-full object-cover border-4 border-neutral-800 shadow-2xl"
+                className="w-24 h-24 sm:w-32 sm:h-32 rounded-full object-cover border-4 border-neutral-800 shadow-2xl"
               />
             ) : (
               <div
                 className={cn(
-                  'w-32 h-32 rounded-full flex items-center justify-center font-bold text-3xl shadow-2xl border-4 border-neutral-800',
+                  'w-24 h-24 sm:w-32 sm:h-32 rounded-full flex items-center justify-center font-bold text-2xl sm:text-3xl shadow-2xl border-4 border-neutral-800',
                   getAvatarColor(peer?.id || '')
                 )}
               >
@@ -263,11 +288,11 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
         )}
 
         {/* Peer Info */}
-        <h2 className="text-2xl font-extrabold text-white mb-1">{displayName}</h2>
+        <h2 className="text-xl sm:text-2xl font-extrabold text-white mb-1 truncate max-w-full">{displayName}</h2>
         {username && <p className="text-xs text-neutral-400 font-mono mb-4">@{username}</p>}
 
         {/* Real-time WebRTC Audio info */}
-        <div className="flex items-center gap-2 text-xs text-neutral-400 mb-8 bg-neutral-800/70 px-3.5 py-1.5 rounded-full border border-neutral-700/50">
+        <div className="flex items-center gap-2 text-xs text-neutral-400 mb-6 sm:mb-8 bg-neutral-800/70 px-3.5 py-1.5 rounded-full border border-neutral-700/50">
           <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
           <span className="font-medium text-neutral-300">HD Voice Opus</span>
           <span className="text-neutral-500">•</span>
@@ -276,7 +301,7 @@ export const AudioCallScreen: React.FC<AudioCallScreenProps> = ({
         </div>
 
         {/* Controls Toolbar */}
-        <div className="flex items-center justify-center gap-6 w-full pt-4 border-t border-neutral-800">
+        <div className="flex items-center justify-center gap-5 sm:gap-6 w-full pt-4 border-t border-neutral-800">
           {/* Mute Button */}
           <div className="flex flex-col items-center gap-1.5">
             <button

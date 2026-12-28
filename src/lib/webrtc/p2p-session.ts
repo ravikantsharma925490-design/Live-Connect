@@ -76,7 +76,7 @@ let cachedIceConfiguration: RTCConfiguration = GLOBAL_DEFAULT_ICE_SERVERS;
 let lastIceFetchAt = 0;
 let iceFetchPromise: Promise<void> | null = null;
 
-async function refreshIceConfiguration(): Promise<void> {
+export async function refreshIceConfiguration(): Promise<void> {
   const now = Date.now();
   if (now - lastIceFetchAt < 5 * 60 * 1000) return;
   if (iceFetchPromise) return iceFetchPromise;
@@ -275,6 +275,7 @@ export class WebRTCP2PSession {
   private firestoreUnsubs: (() => void)[] = [];
   private onlineHandler: (() => void) | null = null;
   private deviceChangeHandler: (() => void) | null = null;
+  private signalingMode: 'firestore' | 'api';
 
   private prevPacketsLost: number = 0;
   private prevPacketsReceived: number = 0;
@@ -286,7 +287,8 @@ export class WebRTCP2PSession {
     isCaller: boolean,
     callbacks: WebRTCSessionCallbacks = {},
     currentDeviceId?: string,
-    targetDeviceId?: string
+    targetDeviceId?: string,
+    signalingMode?: 'firestore' | 'api'
   ) {
     this.callId = callId;
     this.currentUserId = currentUserId;
@@ -295,6 +297,7 @@ export class WebRTCP2PSession {
     this.callbacks = callbacks;
     this.currentDeviceId = currentDeviceId;
     this.targetDeviceId = targetDeviceId;
+    this.signalingMode = signalingMode || (isFirebaseSessionActive(currentUserId) ? 'firestore' : 'api');
   }
 
   private get callerId(): string {
@@ -312,7 +315,7 @@ export class WebRTCP2PSession {
 
     await Promise.race([
       refreshIceConfiguration(),
-      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+      new Promise<void>((resolve) => setTimeout(resolve, 1200)),
     ]);
 
     this.initPeerConnection();
@@ -715,7 +718,7 @@ export class WebRTCP2PSession {
         } catch {}
       }
 
-      if (isFirebaseSessionActive(this.currentUserId)) {
+      if (this.signalingMode === 'firestore' && isFirebaseSessionActive(this.currentUserId)) {
         if ((signal.type === 'offer' || signal.type === 'ice-restart') && signal.sdp && this.isCaller) {
           const offerStr = serializeSdpWithinLimit(signal.sdp, FIREBASE_CONSTRAINTS.MAX_SDP_LEN);
           if (!offerStr) {
@@ -879,7 +882,7 @@ export class WebRTCP2PSession {
       } catch {}
     }
 
-    if (isFirebaseSessionActive(this.currentUserId)) {
+    if (this.signalingMode === 'firestore' && isFirebaseSessionActive(this.currentUserId)) {
       // 1. Watch call document for offerSdp / answerSdp
       const unsubCallDoc = onSnapshot(
         doc(db, 'calls', this.callId),

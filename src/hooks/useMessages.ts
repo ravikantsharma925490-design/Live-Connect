@@ -328,6 +328,9 @@ export function useMessages(
   messagesRef.current = messages;
   const knownMsgIdsRef = useRef<Set<string>>(new Set(messages.map((m) => m.id)));
   const hasLoadedInitialRef = useRef<boolean>(false);
+  const fsMsgsCacheRef = useRef<Map<string, ClientMessage>>(new Map());
+  const apiMsgsCacheRef = useRef<Map<string, ClientMessage>>(new Map());
+  const apiMsgIdsRef = useRef<Set<string>>(new Set());
 
   const clearTyping = useCallback(() => {
     if (typingTimeoutRef.current) {
@@ -339,6 +342,9 @@ export function useMessages(
 
   useEffect(() => {
     hasLoadedInitialRef.current = false;
+    fsMsgsCacheRef.current = new Map();
+    apiMsgsCacheRef.current = new Map();
+    apiMsgIdsRef.current = new Set();
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
       typingTimeoutRef.current = null;
@@ -432,6 +438,69 @@ export function useMessages(
     [currentUserId]
   );
 
+  const applyCombinedFirebaseSources = useCallback(() => {
+    if (!conversationId) return;
+    const deletedSet = loadDeletedMsgIds(conversationId);
+    const candidateIds = getCandidateConvIdsRef.current();
+    const clearedMs = getEffectiveClearedAtMs(conversationId, conversationObjRef.current?.cleared_at, candidateIds);
+    const snapNowMs = Date.now();
+
+    const combinedMap = new Map<string, ClientMessage>();
+    const addMsg = (m: ClientMessage) => {
+      if (!m?.id || deletedSet.has(m.id)) return;
+      if (isMessageExpired(m, snapNowMs)) return;
+      const resolvedCreatedMs = new Date(m.created_at || 0).getTime();
+      if (clearedMs && Number.isFinite(resolvedCreatedMs) && resolvedCreatedMs <= clearedMs) return;
+      const existing = combinedMap.get(m.id);
+      if (!existing) {
+        combinedMap.set(m.id, m);
+      } else {
+        combinedMap.set(m.id, {
+          ...existing,
+          ...m,
+          is_read: Boolean(existing.is_read || m.is_read),
+          is_pending: Boolean(existing.is_pending && m.is_pending),
+          should_animate: Boolean(existing.should_animate || m.should_animate),
+          client_id: existing.client_id || m.client_id || m.id,
+        });
+      }
+    };
+
+    fsMsgsCacheRef.current.forEach(addMsg);
+    apiMsgsCacheRef.current.forEach(addMsg);
+
+    const combinedList = Array.from(combinedMap.values());
+    let lastSnapTimeMs = combinedList.reduce((max, m) => {
+      const t = new Date(m.created_at || 0).getTime();
+      return Number.isFinite(t) && t > max ? t : max;
+    }, 0);
+
+    const combinedIds = new Set(combinedList.map((m) => m.id));
+    const combinedClientIds = new Set(combinedList.map((m) => m.client_id || m.id));
+
+    messagesRef.current.forEach((localMsg) => {
+      if (
+        isMessagePending(localMsg) &&
+        !deletedSet.has(localMsg.id) &&
+        !combinedIds.has(localMsg.id) &&
+        !combinedClientIds.has(localMsg.client_id || localMsg.id)
+      ) {
+        const localMs = new Date(localMsg.created_at || 0).getTime();
+        const monotonicIso =
+          Number.isFinite(localMs) && localMs > lastSnapTimeMs
+            ? localMsg.created_at
+            : new Date(++lastSnapTimeMs).toISOString();
+        combinedList.push({
+          ...localMsg,
+          created_at: monotonicIso,
+        });
+      }
+    });
+
+    updateMessagesState(combinedList);
+    setLoading(false);
+  }, [conversationId, updateMessagesState]);
+
   const fetchMessages = useCallback(async () => {
     if (!conversationId) {
       setMessages([]);
@@ -439,15 +508,12 @@ export function useMessages(
       return;
     }
 
-    if (isFirebaseSessionActive(currentUserId)) {
-      return;
-    }
-
+    const isFsSession = isFirebaseSessionActive(currentUserId);
     const candidateIds = getCandidateConvIds();
     const cached = loadCombinedLocalMessages(candidateIds);
     if (cached.length > 0) {
       updateMessagesState((prev) => (prev.length === 0 ? cached : prev));
-    } else {
+    } else if (!isFsSession) {
       setLoading(true);
     }
 
@@ -456,6 +522,10 @@ export function useMessages(
     try {
       const deletedSet = loadDeletedMsgIds(conversationId);
       const authHeaders = await getAuthHeaders();
+      if (isFsSession && !authHeaders.Authorization) {
+        return;
+      }
+
       const res = await fetch('/api/messages/list', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -484,7 +554,19 @@ export function useMessages(
         is_read: Boolean(m.is_read),
       }));
 
-      formattedRemoteMessages.forEach((m) => knownMsgIdsRef.current.add(m.id));
+      formattedRemoteMessages.forEach((m) => {
+        knownMsgIdsRef.current.add(m.id);
+        apiMsgIdsRef.current.add(m.id);
+      });
+
+      if (isFsSession) {
+        const nextApiMap = new Map<string, ClientMessage>();
+        formattedRemoteMessages.forEach((m) => nextApiMap.set(m.id, m));
+        apiMsgsCacheRef.current = nextApiMap;
+        applyCombinedFirebaseSources();
+        return;
+      }
+
       hasLoadedInitialRef.current = true;
 
       updateMessagesState((prev) => {
@@ -531,15 +613,15 @@ export function useMessages(
     } catch (err: any) {
       console.warn('Notice fetching messages:', err.message);
     } finally {
-      setLoading(false);
+      if (!isFsSession) {
+        setLoading(false);
+      }
     }
-  }, [conversationId, currentUserId, getCandidateConvIds, scrollToBottom, updateMessagesState, applyServerTyping]);
+  }, [conversationId, currentUserId, getCandidateConvIds, scrollToBottom, updateMessagesState, applyServerTyping, applyCombinedFirebaseSources]);
 
   useEffect(() => {
-    if (!isFirebaseSessionActive(currentUserId)) {
-      fetchMessages();
-    }
-  }, [currentUserId, fetchMessages]);
+    fetchMessages();
+  }, [fetchMessages]);
 
   // Mark unread messages from other user as read
   const markMessagesAsRead = useCallback(async () => {
@@ -554,6 +636,7 @@ export function useMessages(
 
     try {
       const unreadIds = unreadMessages.map((m) => m.id);
+      const hasApiUnread = unreadMessages.some((m) => apiMsgIdsRef.current.has(m.id));
 
       updateMessagesState((prev) =>
         prev.map((msg) =>
@@ -570,8 +653,10 @@ export function useMessages(
       }
 
       if (isFirebaseSessionActive(currentUserId)) {
-        await markMessagesAsReadFs(conversationId, currentUserId);
-        return;
+        await markMessagesAsReadFs(conversationId, currentUserId).catch(() => {});
+        if (!hasApiUnread && apiMsgsCacheRef.current.size === 0) {
+          return;
+        }
       }
 
       const authHeaders = await getAuthHeaders();
@@ -752,35 +837,16 @@ export function useMessages(
             );
           }
 
-          // Preserve any still-in-flight optimistic pending messages so they never vanish during pre-write checks
-          const remoteIds = new Set(remoteList.map((m) => m.id));
-          const remoteClientIds = new Set(remoteList.map((m) => m.client_id || m.id));
-          messagesRef.current.forEach((localMsg) => {
-            if (
-              isMessagePending(localMsg) &&
-              !deletedSet.has(localMsg.id) &&
-              !remoteIds.has(localMsg.id) &&
-              !remoteClientIds.has(localMsg.client_id || localMsg.id)
-            ) {
-              const localMs = new Date(localMsg.created_at || 0).getTime();
-              const monotonicIso =
-                Number.isFinite(localMs) && localMs > lastSnapTimeMs
-                  ? localMsg.created_at
-                  : new Date(++lastSnapTimeMs).toISOString();
-              remoteList.push({
-                ...localMsg,
-                created_at: monotonicIso,
-              });
-            }
-          });
+          const nextFsMap = new Map<string, ClientMessage>();
+          remoteList.forEach((m) => nextFsMap.set(m.id, m));
+          fsMsgsCacheRef.current = nextFsMap;
 
           hasLoadedInitialRef.current = true;
           if (receivedNewPeerMessage) {
             clearTyping();
           }
 
-          updateMessagesState(remoteList);
-          setLoading(false);
+          applyCombinedFirebaseSources();
         },
         (err) => {
           if (!auth.currentUser) return;
@@ -831,6 +897,8 @@ export function useMessages(
         if (ids.some((id: string) => currentCandidates.includes(id))) {
           const clearedIso = e?.detail?.clearedAt || new Date().toISOString();
           setLocalClearedAt(currentCandidates, clearedIso);
+          fsMsgsCacheRef.current.clear();
+          apiMsgsCacheRef.current.clear();
           updateMessagesState([]);
         }
       };
@@ -838,8 +906,69 @@ export function useMessages(
         window.addEventListener('liveconnect_conversation_cleared', handleExternalClear);
       }
 
+      // Hybrid background SQLite overlay poll for Firebase <-> Passkey/2-Step cross-mode chats
+      let hybridPollInFlight = false;
+      let hybridBackoffUntil = 0;
+      const hybridPollInterval = setInterval(() => {
+        if (hybridPollInFlight || Date.now() < hybridBackoffUntil) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        hybridPollInFlight = true;
+        const currentCandidateIds = getCandidateConvIdsRef.current();
+        void (async () => {
+          try {
+            const authHeaders = await getAuthHeaders().catch(() => ({} as Record<string, string>));
+            if (!authHeaders.Authorization) return;
+            const res = await fetch('/api/messages/list', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({
+                conversationId,
+                candidateIds: currentCandidateIds,
+                userId: currentUserId,
+                otherUserId: conversationObjRef.current?.other_member?.id,
+              }),
+            });
+            if (res.status === 429) {
+              hybridBackoffUntil = Date.now() + 12_000;
+              return;
+            }
+            const json = res.ok ? await res.json().catch(() => null) : null;
+            if (json?.typingUserIds) {
+              applyServerTyping(json.typingUserIds);
+            }
+            if (Array.isArray(json?.messages)) {
+              const deletedSet = loadDeletedMsgIds(conversationId);
+              const nextApiMap = new Map<string, ClientMessage>();
+              for (const srvMsg of json.messages) {
+                if (!srvMsg?.id || deletedSet.has(srvMsg.id) || isMessageExpired(srvMsg)) continue;
+                const isNew = !apiMsgIdsRef.current.has(srvMsg.id) && !knownMsgIdsRef.current.has(srvMsg.id);
+                apiMsgIdsRef.current.add(srvMsg.id);
+                knownMsgIdsRef.current.add(srvMsg.id);
+                nextApiMap.set(srvMsg.id, {
+                  ...srvMsg,
+                  client_id: srvMsg.client_id || srvMsg.id,
+                  is_pending: false,
+                  should_animate: isNew,
+                  is_read: Boolean(srvMsg.is_read),
+                });
+                if (isNew && srvMsg.sender_id !== currentUserId && srvMsg.media_type !== 'system') {
+                  clearTyping();
+                }
+              }
+              apiMsgsCacheRef.current = nextApiMap;
+              applyCombinedFirebaseSources();
+            }
+          } catch {
+            // silent network poll failure
+          } finally {
+            hybridPollInFlight = false;
+          }
+        })();
+      }, 4500);
+
       return () => {
         unsubMsgs();
+        clearInterval(hybridPollInterval);
         typingUnsubs.forEach((u) => u());
         if (typeof window !== 'undefined') {
           window.removeEventListener('liveconnect_conversation_cleared', handleExternalClear);
@@ -1340,6 +1469,11 @@ export function useMessages(
           : { ...optimisticMessage, is_pending: false };
 
         knownMsgIdsRef.current.add(savedMsg.id);
+        apiMsgIdsRef.current.add(savedMsg.id);
+        apiMsgsCacheRef.current.set(savedMsg.id, {
+          ...savedMsg,
+          is_pending: false,
+        });
         updateMessagesState((prev) =>
           prev.map((m) =>
             m.id === tempId || m.client_id === tempId
@@ -1435,11 +1569,15 @@ export function useMessages(
         }
 
         recordDeletedMsgId(conversationId, messageId);
+        fsMsgsCacheRef.current.delete(messageId);
+        apiMsgsCacheRef.current.delete(messageId);
         updateMessagesState((prev) => prev.filter((m) => m.id !== messageId));
 
         if (isFirebaseSessionActive(currentUserId) && conversationId) {
           await deleteMessageForAllFs(conversationId, messageId).catch(() => {});
-          return true;
+          if (!apiMsgIdsRef.current.has(messageId)) {
+            return true;
+          }
         }
 
         msgBusRef.current?.postMessage({

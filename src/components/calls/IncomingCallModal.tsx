@@ -40,8 +40,8 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[999999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-lg animate-in fade-in duration-200">
-      <div className="bg-neutral-900 border border-neutral-700/80 text-white w-full max-w-sm rounded-3xl p-6 md:p-8 shadow-2xl flex flex-col items-center text-center relative overflow-hidden animate-in zoom-in-95 duration-200">
+    <div className="fixed inset-0 z-[999999] flex items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] overflow-y-auto bg-black/85 backdrop-blur-lg animate-in fade-in duration-200">
+      <div className="my-auto bg-neutral-900 border border-neutral-700/80 text-white w-full max-w-sm rounded-3xl p-6 md:p-8 shadow-2xl flex flex-col items-center text-center relative overflow-hidden animate-in zoom-in-95 duration-200">
         {/* Glowing backdrop rings */}
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-64 h-64 bg-emerald-500/20 rounded-full blur-3xl pointer-events-none animate-pulse" />
 

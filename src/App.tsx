@@ -1210,6 +1210,10 @@ function LiveConnectApp() {
   }
 
   const isCallActive = Boolean(activeCallState || incomingCall);
+  const hideBottomChrome =
+    isCallActive ||
+    (activeTab === 'messages' && Boolean(activeConversationId)) ||
+    (activeTab === 'family' && Boolean(activeFamilyId));
 
   return (
     <div className="h-screen-safe w-screen flex flex-col md:flex-row bg-neutral-100 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100 overflow-hidden font-sans">
@@ -1227,15 +1231,15 @@ function LiveConnectApp() {
       />
 
       {/* 2. Main Tab View Area */}
-      <main className="flex-1 flex flex-col h-full overflow-hidden relative">
+      <main
+        className={`flex-1 flex flex-col min-h-0 min-w-0 h-full overflow-hidden relative ${
+          !hideBottomChrome ? 'pb-[calc(4.5rem+env(safe-area-inset-bottom,0px))] md:pb-0' : ''
+        }`}
+      >
         <MobileHeader
           unreadNotificationsCount={unreadNotificationsCount}
           onOpenNotifications={() => setIsNotificationOpen(true)}
-          hide={
-            isCallActive ||
-            (activeTab === 'messages' && Boolean(activeConversationId)) ||
-            (activeTab === 'family' && Boolean(activeFamilyId))
-          }
+          hide={hideBottomChrome}
         />
 
         {/* Tab 1: Messages (💬) */}
@@ -1423,11 +1427,7 @@ function LiveConnectApp() {
         unreadCount={totalUnreadCount}
         missedCallsCount={missedCallsCount}
         familyBadgeCount={adjustedFamilyBadgeCount}
-        hide={
-          isCallActive ||
-          (activeTab === 'messages' && Boolean(activeConversationId)) ||
-          (activeTab === 'family' && Boolean(activeFamilyId))
-        }
+        hide={hideBottomChrome}
       />
 
       {/* 4. Realtime Incoming Call Modal */}
@@ -1450,6 +1450,8 @@ function LiveConnectApp() {
           remoteAudioRef={remoteAudioRef}
           remoteStreamVersion={remoteStreamVersion}
           remoteAudioLevel={remoteAudioLevel}
+          callError={callError}
+          onClearCallError={clearCallError}
           onToggleMicrophone={toggleMicrophone}
           onToggleMic={toggleMicrophone}
           onEndCall={endCall}
@@ -1467,6 +1469,8 @@ function LiveConnectApp() {
           localStreamVersion={localStreamVersion}
           remoteStreamVersion={remoteStreamVersion}
           hasRemoteVideo={hasRemoteVideo}
+          callError={callError}
+          onClearCallError={clearCallError}
           onToggleMicrophone={toggleMicrophone}
           onToggleMic={toggleMicrophone}
           onToggleCamera={toggleCamera}

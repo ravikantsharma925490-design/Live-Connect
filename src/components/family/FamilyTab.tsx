@@ -96,16 +96,16 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
   };
 
   return (
-    <div className="flex-1 flex h-full overflow-hidden relative">
+    <div className="flex-1 flex min-h-0 min-w-0 h-full overflow-hidden relative">
       {/* Left Family List Column */}
       <div
         className={cn(
           hasActiveFamilyOnMobile ? 'hidden md:flex' : 'flex',
-          'flex-col w-full md:w-80 lg:w-96 h-full bg-white dark:bg-neutral-900 border-e border-neutral-200 dark:border-neutral-800 shrink-0'
+          'flex-col w-full md:w-80 lg:w-96 min-h-0 min-w-0 h-full bg-white dark:bg-neutral-900 border-e border-neutral-200 dark:border-neutral-800 shrink-0'
         )}
       >
         {/* Header */}
-        <div className="p-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2">
+        <div className="p-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0">
           <div>
             <h2 className="text-xl font-extrabold text-neutral-900 dark:text-neutral-100 tracking-tight">
               {t('nav.family', 'Family')}
@@ -155,7 +155,7 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
         {/* List Scroll */}
         <PullToRefresh
           onRefresh={onRefreshFamilies}
-          className="flex-1 overflow-y-auto px-3 pb-24 md:pb-4"
+          className="flex-1 min-h-0 overflow-y-auto px-3 pb-4"
         >
           <div className="space-y-2">
           {inviteError && (
@@ -368,7 +368,7 @@ export const FamilyTab: React.FC<FamilyTabProps> = ({
       <div
         className={cn(
           hasActiveFamilyOnMobile ? 'flex' : 'hidden md:flex',
-          'flex-1 flex-col h-full overflow-hidden'
+          'flex-1 flex-col min-h-0 min-w-0 h-full overflow-hidden'
         )}
       >
         <FamilyChatWindow

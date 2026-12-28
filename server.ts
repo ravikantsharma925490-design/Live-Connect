@@ -8116,16 +8116,31 @@ app.post('/api/calls/action', (req, res) => {
       _t: Date.now(),
     };
 
+    const appendCallSignal = (key: string, sigPayload: any) => {
+      const existing = serverSignalsStore.get(key) || [];
+      const sigId = sigPayload?.id;
+      const filtered = sigId ? existing.filter((item) => item?.id !== sigId) : existing;
+      const combined = [...filtered, sigPayload];
+      const critical = combined.filter(
+        (item) => item?.type !== 'ice-candidate' && item?.type !== 'candidate'
+      );
+      const candidates = combined.filter(
+        (item) => item?.type === 'ice-candidate' || item?.type === 'candidate'
+      );
+      const merged = [...critical.slice(-60), ...candidates.slice(-200)].sort(
+        (a, b) => (a?._t || 0) - (b?._t || 0)
+      );
+      serverSignalsStore.set(key, merged);
+    };
+
     const globalKey = `call_${callId}`;
-    serverSignalsStore.set(globalKey, [...(serverSignalsStore.get(globalKey) || []).slice(-40), actionSignal]);
+    appendCallSignal(globalKey, actionSignal);
 
     if (call.caller_id && call.caller_id !== 'unknown') {
-      const callerKey = `${callId}_${call.caller_id}`;
-      serverSignalsStore.set(callerKey, [...(serverSignalsStore.get(callerKey) || []).slice(-40), actionSignal]);
+      appendCallSignal(`${callId}_${call.caller_id}`, actionSignal);
     }
     if (call.callerDeviceId) {
-      const devKey = `${callId}_${call.callerDeviceId}`;
-      serverSignalsStore.set(devKey, [...(serverSignalsStore.get(devKey) || []).slice(-40), actionSignal]);
+      appendCallSignal(`${callId}_${call.callerDeviceId}`, actionSignal);
     }
 
     return res.json({ success: true, status: call.status, call });
@@ -8134,25 +8149,40 @@ app.post('/api/calls/action', (req, res) => {
   }
 });
 
+const appendSignalEntry = (key: string, sigPayload: any) => {
+  const existing = serverSignalsStore.get(key) || [];
+  const sigId = sigPayload?.id;
+  const filtered = sigId ? existing.filter((item) => item?.id !== sigId) : existing;
+  const combined = [...filtered, sigPayload];
+  const critical = combined.filter(
+    (item) => item?.type !== 'ice-candidate' && item?.type !== 'candidate'
+  );
+  const candidates = combined.filter(
+    (item) => item?.type === 'ice-candidate' || item?.type === 'candidate'
+  );
+  const merged = [...critical.slice(-60), ...candidates.slice(-200)].sort(
+    (a, b) => (a?._t || 0) - (b?._t || 0)
+  );
+  serverSignalsStore.set(key, merged);
+};
+
 app.post('/api/calls/signal', (req, res) => {
   try {
     const signal = req.body;
     if (signal && signal.callId) {
       const payload = {
         ...signal,
+        _t: signal._t || Date.now(),
         id: signal.id || `sig_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
       };
 
       if (signal.targetDeviceId) {
-        const devKey = `${signal.callId}_${signal.targetDeviceId}`;
-        serverSignalsStore.set(devKey, [...(serverSignalsStore.get(devKey) || []).slice(-40), payload]);
+        appendSignalEntry(`${signal.callId}_${signal.targetDeviceId}`, payload);
       }
       if (signal.targetId) {
-        const userKey = `${signal.callId}_${signal.targetId}`;
-        serverSignalsStore.set(userKey, [...(serverSignalsStore.get(userKey) || []).slice(-40), payload]);
+        appendSignalEntry(`${signal.callId}_${signal.targetId}`, payload);
       }
-      const globalKey = `call_${signal.callId}`;
-      serverSignalsStore.set(globalKey, [...(serverSignalsStore.get(globalKey) || []).slice(-40), payload]);
+      appendSignalEntry(`call_${signal.callId}`, payload);
     }
     return res.json({ success: true });
   } catch {
@@ -8183,6 +8213,8 @@ app.post('/api/calls/signals', (req, res) => {
     if (deviceId) checkKey(`${callId}_${deviceId}`);
     if (targetId) checkKey(`${callId}_${targetId}`);
     checkKey(`call_${callId}`);
+
+    collected.sort((a, b) => (a?._t || 0) - (b?._t || 0));
 
     return res.json({ signals: collected });
   } catch {
