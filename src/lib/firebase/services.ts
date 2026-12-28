@@ -1702,7 +1702,10 @@ export async function respondFriendRequestFs(
       receiverProfile: peerProf,
       content: 'You are now friends! Say hi 👋',
       mediaType: 'system',
-    }).catch(() => {});
+      allowSystem: true,
+    }).catch((err) => {
+      console.warn('[respondFriendRequestFs] Failed to send welcome system message:', err);
+    });
   }
 
   return {
