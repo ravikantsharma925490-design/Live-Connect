@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, Check, Palette, Loader2, Sparkles } from 'lucide-react';
 import {
-  CHAT_THEMES,
   CHAT_THEME_GROUPS,
   ChatThemeConfig,
+  getAvailableChatThemes,
   getChatTheme,
   resolveChatThemePalette,
   getChatThemeTilePreviewStyle,
+  subscribeChatThemesRegistry,
 } from '@/src/lib/chatThemes';
 import { ChatThemeBackground } from './ChatThemeBackground';
 import { useLanguage } from '@/src/lib/LanguageContext';
@@ -30,20 +31,27 @@ export const ChatThemePickerModal: React.FC<ChatThemePickerModalProps> = ({
   const [draftThemeId, setDraftThemeId] = useState<string>(normalizedInitial);
   const [saving, setSaving] = useState(false);
 
+  const [registryVersion, setRegistryVersion] = useState(0);
+
+  useEffect(() => {
+    return subscribeChatThemesRegistry(() => {
+      setRegistryVersion((v) => v + 1);
+    });
+  }, []);
+
   useEffect(() => {
     if (isOpen) {
       setDraftThemeId(getChatTheme(currentThemeId).id);
     }
   }, [isOpen, currentThemeId]);
 
-  const groupedThemes = useMemo(
-    () =>
-      CHAT_THEME_GROUPS.map((groupMeta) => ({
-        ...groupMeta,
-        themes: CHAT_THEMES.filter((item) => item.group === groupMeta.id),
-      })).filter((g) => g.themes.length > 0),
-    []
-  );
+  const groupedThemes = useMemo(() => {
+    const available = getAvailableChatThemes();
+    return CHAT_THEME_GROUPS.map((groupMeta) => ({
+      ...groupMeta,
+      themes: available.filter((item) => item.group === groupMeta.id),
+    })).filter((g) => g.themes.length > 0);
+  }, [registryVersion]);
 
   if (!isOpen) return null;
 

@@ -645,14 +645,38 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
   }, [relationStatus, updateLiveRelationIfChanged]);
 
-  // Polling fallback when not using live Firebase listeners
+  // Immediately refresh relation if the peer accepts our friend request
   useEffect(() => {
-    if (!otherUser?.id || isSelf || (currentUser?.id && isFirebaseSessionActive(currentUser.id))) return;
+    if (!otherUser?.id || isSelf || typeof window === 'undefined') return;
+    const handleAccepted = (ev: Event) => {
+      const peerId = (ev as CustomEvent<{ userId?: string }>)?.detail?.userId;
+      if (!peerId || peerId === otherUser.id) {
+        void checkLiveRelation();
+      }
+    };
+    window.addEventListener('liveconnect:friend-accepted', handleAccepted);
+    return () => window.removeEventListener('liveconnect:friend-accepted', handleAccepted);
+  }, [otherUser?.id, isSelf, checkLiveRelation]);
+
+  // Polling fallback when not using live Firebase listeners, or while actively viewing a pending Requested chat
+  useEffect(() => {
+    if (!otherUser?.id || isSelf || isGroup || isBlocked || isFriend) return;
+    const usingFirebase = Boolean(currentUser?.id && isFirebaseSessionActive(currentUser.id));
+    if (usingFirebase && !effectiveRelation?.hasSentFriendRequest) return;
     const interval = setInterval(() => {
       void checkLiveRelation();
     }, 3500);
     return () => clearInterval(interval);
-  }, [currentUser?.id, otherUser?.id, isSelf, checkLiveRelation]);
+  }, [
+    currentUser?.id,
+    otherUser?.id,
+    isSelf,
+    isGroup,
+    isBlocked,
+    isFriend,
+    effectiveRelation?.hasSentFriendRequest,
+    checkLiveRelation,
+  ]);
 
   // Stable callbacks passed to memoized MessageBubble
   const handleViewImage = useCallback((url: string, caption?: string) => {

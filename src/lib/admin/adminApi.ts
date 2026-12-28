@@ -19,6 +19,7 @@ export interface AdminPermissions {
   roles: boolean;
   tickets: boolean;
   verificationRequests: boolean;
+  storage?: boolean;
 }
 
 export interface AdminAuthState {
@@ -33,6 +34,73 @@ export interface AdminAuthState {
   pinSessionValid: boolean;
   pinSessionExpiresAt: string | null;
   idleTimeoutSeconds: number;
+}
+
+export interface AdminStorageStatus {
+  cloudinary: {
+    configured: boolean;
+    status: 'connected' | 'not_configured' | 'error';
+    plan: string | null;
+    lastUpdated: string | null;
+    storageBytes: number;
+    storageLimitBytes: number | null;
+    storageCreditsUsage: number;
+    bandwidthBytes: number;
+    bandwidthLimitBytes: number | null;
+    bandwidthCreditsUsage: number;
+    transformationsUsage: number;
+    transformationsCreditsUsage: number;
+    creditsUsage: number;
+    creditsLimit: number | null;
+    creditsUsedPercent: number | null;
+    objectsCount: number;
+    resourcesCount: number;
+    derivedResourcesCount: number;
+    requestsCount: number;
+    error: string | null;
+    checkedAt: string;
+  };
+  b2: {
+    configured: boolean;
+    status: 'connected' | 'not_configured' | 'error';
+    bucketName: string | null;
+    totalBytes: number;
+    freeLimitBytes: number;
+    usedPercent: number;
+    fileCount: number;
+    truncated: boolean;
+    categories: {
+      profile: { count: number; bytes: number };
+      photos: { count: number; bytes: number };
+      videos: { count: number; bytes: number };
+      voiceNotes: { count: number; bytes: number };
+      other: { count: number; bytes: number };
+    };
+    error: string | null;
+    checkedAt: string;
+  };
+  localFallback: {
+    fileCount: number;
+    totalBytes: number;
+  };
+  databaseStats: {
+    profilePhotos: number;
+    chatPhotos: number;
+    chatVideos: number;
+    chatVoiceNotes: number;
+    cloudinaryRefs: number;
+    b2Refs: number;
+    localRefs: number;
+  };
+  retention: {
+    days: number;
+    enabled: boolean;
+  };
+  fetchedAt: string;
+  serverUptimeSeconds: number;
+  cached: boolean;
+  cacheAgeSeconds: number;
+  nextRefreshAllowedInSeconds: number;
 }
 
 const ADMIN_SESSION_STORAGE_KEY = 'liveconnect_admin_session_token';
@@ -200,6 +268,9 @@ export const adminApi = {
       openTicketsCount: number;
     }>('/dashboard'),
 
+  getStorageStatus: (force = false) =>
+    adminFetch<AdminStorageStatus>(`/storage-status${force ? '?force=1' : ''}`),
+
   getAnalytics: (range: 'daily' | 'weekly' | 'monthly') =>
     adminFetch<{
       range: 'daily' | 'weekly' | 'monthly';
@@ -222,13 +293,66 @@ export const adminApi = {
       peakOnlineHours: Array<{ hour: number; label: string; count: number }>;
     }>(`/analytics?range=${encodeURIComponent(range)}`),
 
-  getUsers: (params: { q?: string; status?: string; verified?: string } = {}) => {
+  getUsers: (params: {
+    q?: string;
+    status?: string;
+    verified?: string;
+    page?: number;
+    limit?: number;
+    refresh?: boolean;
+  } = {}) => {
     const qs = new URLSearchParams();
     if (params.q) qs.set('q', params.q);
     if (params.status) qs.set('status', params.status);
     if (params.verified) qs.set('verified', params.verified);
-    return adminFetch<{ users: any[] }>(`/users?${qs.toString()}`);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.refresh) qs.set('refresh', '1');
+    return adminFetch<{
+      users: any[];
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    }>(`/users?${qs.toString()}`);
   },
+
+  bulkUserAction: (payload: {
+    userIds: string[];
+    action: 'verify' | 'unverify' | 'warn' | 'suspend' | 'restore' | 'force_logout' | 'delete';
+    reason?: string;
+    durationDays?: number;
+  }) =>
+    adminFetch<{ success: boolean; action: string; affected: number; skipped: number; errors?: string[] }>(
+      '/users/bulk-action',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getWarnings: (params: { q?: string; page?: number; limit?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.limit) qs.set('limit', String(params.limit));
+    return adminFetch<{
+      warnings: any[];
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+      settings: { warningThreshold: number; warningAutoAction: string; warningSuspendDays: number };
+    }>(`/warnings?${qs.toString()}`);
+  },
+
+  removeWarning: (warningId: string) =>
+    adminFetch<{ success: boolean; warningId: string; userId: string; strikeCount: number }>(
+      `/warnings/${encodeURIComponent(warningId)}`,
+      { method: 'DELETE', body: '{}' }
+    ),
 
   getUserDetail: (userId: string) => adminFetch<any>(`/users/${encodeURIComponent(userId)}`),
 
@@ -325,11 +449,20 @@ export const adminApi = {
       body: JSON.stringify({ newOwnerId }),
     }),
 
-  getLogs: (params: { q?: string; action?: string } = {}) => {
+  getLogs: (params: { q?: string; action?: string; page?: number; limit?: number } = {}) => {
     const qs = new URLSearchParams();
     if (params.q) qs.set('q', params.q);
     if (params.action) qs.set('action', params.action);
-    return adminFetch<{ logs: any[] }>(`/logs?${qs.toString()}`);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.limit) qs.set('limit', String(params.limit));
+    return adminFetch<{
+      logs: any[];
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    }>(`/logs?${qs.toString()}`);
   },
 
   getSettings: () =>
@@ -374,8 +507,20 @@ export const adminApi = {
       body: JSON.stringify(payload),
     }),
 
-  getAppeals: (status?: string) =>
-    adminFetch<{ appeals: any[] }>(`/appeals${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  getAppeals: (status?: string, page = 1, limit = 50) => {
+    const qs = new URLSearchParams();
+    if (status) qs.set('status', status);
+    qs.set('page', String(page));
+    qs.set('limit', String(limit));
+    return adminFetch<{
+      appeals: any[];
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    }>(`/appeals?${qs.toString()}`);
+  },
 
   reviewAppeal: (appealId: string, decision: 'approved' | 'rejected', note?: string) =>
     adminFetch<{ success: boolean; status: string }>(`/appeals/${encodeURIComponent(appealId)}/review`, {
@@ -496,4 +641,113 @@ export const adminApi = {
       `/verification-requests/${encodeURIComponent(requestId)}/reject`,
       { method: 'POST', body: JSON.stringify({ reason }) }
     ),
+
+  getBroadcasts: () =>
+    adminFetch<{
+      broadcasts: Array<{
+        id: string;
+        title: string;
+        message: string;
+        createdBy: string;
+        createdByEmail?: string | null;
+        createdAt: string;
+      }>;
+      estimatedRecipients: number;
+    }>('/broadcasts'),
+
+  sendBroadcast: (payload: { title: string; message: string }) =>
+    adminFetch<{
+      success: boolean;
+      broadcast: {
+        id: string;
+        title: string;
+        message: string;
+        createdBy: string;
+        createdByEmail?: string | null;
+        createdAt: string;
+      };
+      estimatedRecipients: number;
+    }>('/broadcasts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getAppUpdateConfig: () =>
+    adminFetch<{
+      config: {
+        enabled: boolean;
+        title: string;
+        message: string;
+        latestVersion: string;
+        forceUpdate: boolean;
+        downloadUrl: string;
+        buttonText: string;
+      };
+    }>('/app-update'),
+
+  saveAppUpdateConfig: (payload: {
+    enabled: boolean;
+    title: string;
+    message: string;
+    latestVersion: string;
+    forceUpdate: boolean;
+    downloadUrl: string;
+    buttonText: string;
+  }) =>
+    adminFetch<{
+      success: boolean;
+      config: {
+        enabled: boolean;
+        title: string;
+        message: string;
+        latestVersion: string;
+        forceUpdate: boolean;
+        downloadUrl: string;
+        buttonText: string;
+      };
+    }>('/app-update', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getAdminChatThemes: () =>
+    adminFetch<{
+      customThemes: Array<{
+        id: string;
+        name: string;
+        group: 'solid' | 'gradient' | 'pattern';
+        primaryColor: string;
+        secondaryColor?: string;
+        lightFeedBg: string;
+        darkFeedBg: string;
+        pattern?: string;
+        forcesDarkFeed?: boolean;
+        enabled?: boolean;
+      }>;
+      disabledThemeIds: string[];
+    }>('/chat-themes'),
+
+  saveAdminChatThemes: (payload: {
+    customThemes: Array<{
+      id: string;
+      name: string;
+      group: 'solid' | 'gradient' | 'pattern';
+      primaryColor: string;
+      secondaryColor?: string;
+      lightFeedBg: string;
+      darkFeedBg: string;
+      pattern?: string;
+      forcesDarkFeed?: boolean;
+      enabled?: boolean;
+    }>;
+    disabledThemeIds: string[];
+  }) =>
+    adminFetch<{
+      success: boolean;
+      customThemes: any[];
+      disabledThemeIds: string[];
+    }>('/chat-themes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

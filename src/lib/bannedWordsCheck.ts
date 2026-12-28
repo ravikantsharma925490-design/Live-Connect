@@ -35,6 +35,21 @@ export const DEFAULT_SOCIAL_MEDIA_HANDLES: SocialMediaHandleItem[] = [
   },
 ];
 
+export interface AppUpdatePopupConfig {
+  enabled: boolean;
+  title: string;
+  message: string;
+  latestVersion: string;
+  forceUpdate: boolean;
+  downloadUrl: string;
+  buttonText: string;
+}
+
+export interface ChatThemesConfigPayload {
+  customThemes: any[];
+  disabledThemeIds: string[];
+}
+
 export interface AppConfigSnapshot {
   maintenanceMode: boolean;
   maintenanceMessage: string;
@@ -49,6 +64,8 @@ export interface AppConfigSnapshot {
   }>;
   socialMediaHandles?: SocialMediaHandleItem[];
   forceLogout?: boolean;
+  appUpdate?: AppUpdatePopupConfig;
+  chatThemes?: ChatThemesConfigPayload;
 }
 
 let cachedWords: BannedWordRule[] = [];
@@ -150,6 +167,27 @@ export async function fetchAppConfigSnapshot(includeAuth = true): Promise<AppCon
         ? data.socialMediaHandles
         : DEFAULT_SOCIAL_MEDIA_HANDLES,
       forceLogout: Boolean(data.forceLogout || data.forceLoggedOut),
+      appUpdate:
+        data.appUpdate && typeof data.appUpdate === 'object'
+          ? {
+              enabled: Boolean(data.appUpdate.enabled),
+              title: String(data.appUpdate.title || 'New Update Available'),
+              message: String(data.appUpdate.message || ''),
+              latestVersion: String(data.appUpdate.latestVersion || ''),
+              forceUpdate: Boolean(data.appUpdate.forceUpdate),
+              downloadUrl: String(data.appUpdate.downloadUrl || ''),
+              buttonText: String(data.appUpdate.buttonText || 'Update Now'),
+            }
+          : undefined,
+      chatThemes:
+        data.chatThemes && typeof data.chatThemes === 'object'
+          ? {
+              customThemes: Array.isArray(data.chatThemes.customThemes) ? data.chatThemes.customThemes : [],
+              disabledThemeIds: Array.isArray(data.chatThemes.disabledThemeIds)
+                ? data.chatThemes.disabledThemeIds
+                : [],
+            }
+          : undefined,
     };
   } catch {
     return null;

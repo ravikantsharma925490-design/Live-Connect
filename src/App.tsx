@@ -60,6 +60,8 @@ import { ReportUserModal } from '@/src/components/moderation/ReportUserModal';
 import { UnderMaintenanceScreen } from '@/src/components/moderation/UnderMaintenanceScreen';
 import { WarningsBannerModal } from '@/src/components/moderation/WarningsBannerModal';
 import { AdminRoot } from '@/src/components/admin/AdminRoot';
+import { AppUpdateModal } from '@/src/components/ui/AppUpdateModal';
+import { applyRuntimeChatThemes } from '@/src/lib/chatThemes';
 import { fetchAppConfigSnapshot, AppConfigSnapshot } from '@/src/lib/bannedWordsCheck';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { sendMessageToFirestoreFs } from '@/src/lib/firebase/services';
@@ -170,6 +172,9 @@ function LiveConnectApp() {
     if (snap.forceLogout && readyUserId) {
       await signOut();
       return;
+    }
+    if (snap.chatThemes) {
+      applyRuntimeChatThemes(snap.chatThemes);
     }
     setAppConfig(snap);
   }, [readyUserId, signOut]);
@@ -1855,6 +1860,7 @@ function LiveConnectApp() {
         <span>LiveConnect</span>
       </div>
       {renderContent()}
+      {!appConfig?.maintenanceMode && <AppUpdateModal config={appConfig?.appUpdate} />}
       <PwaUpdateToast
         visible={pwa.updateAvailable}
         onReload={pwa.applyUpdate}

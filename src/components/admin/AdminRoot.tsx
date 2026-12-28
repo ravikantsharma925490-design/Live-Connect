@@ -24,6 +24,9 @@ import {
   ShieldCheck,
   AlertCircle,
   CheckCircle2,
+  Cloud,
+  Bell,
+  Palette,
 } from 'lucide-react';
 import { auth, googleProvider } from '@/src/lib/firebase/client';
 import {
@@ -42,21 +45,29 @@ import { AdminTicketsView } from './AdminTicketsView';
 import { AdminGovernanceView } from './AdminGovernanceView';
 import { AdminOfficialChatView } from './AdminOfficialChatView';
 import { AdminVerificationRequestsView } from './AdminVerificationRequestsView';
+import { AdminStorageView } from './AdminStorageView';
+import { AdminVerifiedView } from './AdminVerifiedView';
+import { AdminBroadcastView } from './AdminBroadcastView';
+import { AdminAppControlsView } from './AdminAppControlsView';
 import { cn } from '@/src/lib/utils';
 import { applyAppTheme, isDarkThemeEnabled } from '@/src/lib/theme';
 
 type AdminTab =
   | 'dashboard'
   | 'users'
+  | 'verified'
   | 'reports'
   | 'families'
   | 'appeals'
   | 'tickets'
   | 'verification_requests'
   | 'official_chat'
+  | 'broadcast'
+  | 'app_controls'
   | 'banned_words'
   | 'roles'
   | 'logs'
+  | 'storage'
   | 'settings';
 
 interface NavItem {
@@ -69,15 +80,19 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, roles: ['super_admin'] },
   { id: 'users', label: 'Users', icon: Users, roles: ['super_admin', 'moderator', 'support'] },
+  { id: 'verified', label: 'Verified Accounts', icon: BadgeCheck, roles: ['super_admin', 'moderator'] },
   { id: 'reports', label: 'Reports', icon: Flag, roles: ['super_admin', 'moderator'] },
   { id: 'families', label: 'Families', icon: Home, roles: ['super_admin'] },
   { id: 'appeals', label: 'Ban Appeals', icon: Scale, roles: ['super_admin', 'moderator'] },
   { id: 'tickets', label: 'Support Tickets', icon: LifeBuoy, roles: ['super_admin', 'support'] },
   { id: 'verification_requests', label: 'Verification Requests', icon: CheckCircle2, roles: ['super_admin', 'moderator'] },
   { id: 'official_chat', label: 'Official Chat', icon: BadgeCheck, roles: ['super_admin', 'moderator'] },
+  { id: 'broadcast', label: 'Broadcast Alerts', icon: Bell, roles: ['super_admin'] },
+  { id: 'app_controls', label: 'Update & Themes', icon: Palette, roles: ['super_admin'] },
   { id: 'banned_words', label: 'Banned Words', icon: ShieldBan, roles: ['super_admin'] },
   { id: 'roles', label: 'Admin Roles', icon: UserCog, roles: ['super_admin'] },
   { id: 'logs', label: 'Activity Logs', icon: FileText, roles: ['super_admin'] },
+  { id: 'storage', label: 'Cloud Storage', icon: Cloud, roles: ['super_admin'] },
   { id: 'settings', label: 'Settings & PIN', icon: Settings, roles: ['super_admin'] },
 ];
 
@@ -820,6 +835,7 @@ export const AdminRoot: React.FC = () => {
           {resolvedTab === 'users' && (
             <AdminUsersView permissions={authState.permissions} adminRole={authState.adminRole} />
           )}
+          {resolvedTab === 'verified' && <AdminVerifiedView />}
           {resolvedTab === 'reports' && <AdminReportsView />}
           {resolvedTab === 'families' && <AdminFamiliesView />}
           {resolvedTab === 'appeals' && <AdminAppealsView />}
@@ -845,6 +861,9 @@ export const AdminRoot: React.FC = () => {
               }
             />
           )}
+          {resolvedTab === 'broadcast' && <AdminBroadcastView />}
+          {resolvedTab === 'app_controls' && <AdminAppControlsView />}
+          {resolvedTab === 'storage' && <AdminStorageView />}
           {(resolvedTab === 'banned_words' ||
             resolvedTab === 'roles' ||
             resolvedTab === 'logs' ||

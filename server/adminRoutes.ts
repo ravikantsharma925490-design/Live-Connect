@@ -1,5 +1,7 @@
 import express from 'express';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import {
   db,
   generateId,
@@ -37,6 +39,8 @@ import {
   fsRestSetOrPatchDoc,
   fsRestDeleteDoc,
 } from './firestoreRest';
+import { getCloudinaryStorageUsage, CloudinaryStorageUsage } from './cloudinaryService';
+import { getB2StorageUsage, B2StorageUsage } from './b2Service';
 
 export interface FirebaseJwtClaims {
   uid: string;
@@ -89,6 +93,7 @@ function getPermissionsForRole(role: AdminPanelRole) {
       roles: true,
       tickets: true,
       verificationRequests: true,
+      storage: true,
     };
   }
   if (role === 'moderator') {
@@ -107,6 +112,7 @@ function getPermissionsForRole(role: AdminPanelRole) {
       roles: false,
       tickets: false,
       verificationRequests: true,
+      storage: false,
     };
   }
   if (role === 'support') {
@@ -125,6 +131,7 @@ function getPermissionsForRole(role: AdminPanelRole) {
       roles: false,
       tickets: true,
       verificationRequests: false,
+      storage: false,
     };
   }
   return {
@@ -245,18 +252,282 @@ function validateAndTouchAdminSession(token: string, expectedUserId: string) {
   return { ...row, expires_at: nextExpiresAt };
 }
 
-async function syncFirestoreSnapshotIfAvailable(idToken: string | null) {
-  if (!idToken || idToken.split('.').length !== 3) return;
+let lastFsSnapshotSyncAt = 0;
+const FS_SNAPSHOT_SYNC_TTL_MS = 20_000;
+
+interface PaginationMeta {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+function parsePaginationParams(
+  req: express.Request,
+  defaultLimit = 50,
+  maxLimit = 200
+): { page: number; limit: number } {
+  const rawPage = Number(req.query.page ?? 1);
+  const rawLimit = Number(req.query.limit ?? defaultLimit);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit >= 1
+      ? Math.min(maxLimit, Math.floor(rawLimit))
+      : defaultLimit;
+  return { page, limit };
+}
+
+function paginateItems<T>(items: T[], page: number, limit: number): { items: T[]; meta: PaginationMeta } {
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const start = (safePage - 1) * limit;
+  const sliced = items.slice(start, start + limit);
+  return {
+    items: sliced,
+    meta: {
+      page: safePage,
+      limit,
+      total,
+      totalPages,
+      hasMore: safePage < totalPages,
+    },
+  };
+}
+
+const DEFAULT_APP_UPDATE_CONFIG = {
+  enabled: false,
+  title: 'New Update Available',
+  message: 'A newer version of LiveConnect is ready with performance improvements and bug fixes.',
+  latestVersion: '1.0.0',
+  forceUpdate: false,
+  downloadUrl: '',
+  buttonText: 'Update Now',
+};
+
+function sanitizeSafeHttpUrl(raw: unknown): string {
+  const trimmed = String(raw || '').trim().slice(0, 500);
+  if (!trimmed) return '';
   try {
-    const [fsProfiles, fsFamilies, fsUserReports, fsProblemReports, fsAppeals, fsCalls, fsVerifRequests] = await Promise.all([
-      fsRestListCollection(idToken, 'public_profiles', 250),
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function sanitizeAppUpdateConfig(raw: any) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: Boolean(obj.enabled),
+    title: String(obj.title || DEFAULT_APP_UPDATE_CONFIG.title).trim().slice(0, 100) || DEFAULT_APP_UPDATE_CONFIG.title,
+    message:
+      String(obj.message || DEFAULT_APP_UPDATE_CONFIG.message).trim().slice(0, 600) ||
+      DEFAULT_APP_UPDATE_CONFIG.message,
+    latestVersion: String(obj.latestVersion || '').trim().slice(0, 40),
+    forceUpdate: Boolean(obj.forceUpdate),
+    downloadUrl: sanitizeSafeHttpUrl(obj.downloadUrl),
+    buttonText:
+      String(obj.buttonText || DEFAULT_APP_UPDATE_CONFIG.buttonText).trim().slice(0, 40) ||
+      DEFAULT_APP_UPDATE_CONFIG.buttonText,
+  };
+}
+
+const CUSTOM_THEME_ID_RX = /^custom_[a-z0-9_]{2,40}$/;
+const HEX_COLOR_RX = /^#[0-9a-fA-F]{6}$/;
+const ALLOWED_CUSTOM_THEME_PATTERNS = new Set([
+  'none',
+  'doodles',
+  'stars_night',
+  'cricket',
+  'flowers',
+  'hearts',
+  'rose_love',
+  'paw_prints',
+  'bones_and_balls',
+  'puppy_faces',
+  'cat_faces',
+  'yarn_and_fish',
+  'sleepy_cats',
+]);
+
+function sanitizeChatThemesConfig(raw: any): { customThemes: any[]; disabledThemeIds: string[] } {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const seenIds = new Set<string>();
+  const customThemes: any[] = [];
+  if (Array.isArray(obj.customThemes)) {
+    for (const item of obj.customThemes.slice(0, 30)) {
+      const id = String(item?.id || '').trim().toLowerCase();
+      const name = String(item?.name || '').trim().slice(0, 40);
+      if (!CUSTOM_THEME_ID_RX.test(id) || !name || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const group =
+        item?.group === 'gradient' ? 'gradient' : item?.group === 'pattern' ? 'pattern' : 'solid';
+      const primaryColor = HEX_COLOR_RX.test(String(item?.primaryColor || '')) ? String(item.primaryColor) : '#2563EB';
+      const secondaryColor = HEX_COLOR_RX.test(String(item?.secondaryColor || ''))
+        ? String(item.secondaryColor)
+        : primaryColor;
+      const lightFeedBg = HEX_COLOR_RX.test(String(item?.lightFeedBg || '')) ? String(item.lightFeedBg) : '#F8FAFC';
+      const darkFeedBg = HEX_COLOR_RX.test(String(item?.darkFeedBg || '')) ? String(item.darkFeedBg) : '#0F172A';
+      const rawPattern = String(item?.pattern || 'none');
+      const pattern = group === 'pattern' && ALLOWED_CUSTOM_THEME_PATTERNS.has(rawPattern) ? rawPattern : 'none';
+      customThemes.push({
+        id,
+        name,
+        group,
+        primaryColor,
+        secondaryColor,
+        lightFeedBg,
+        darkFeedBg,
+        pattern,
+        forcesDarkFeed: Boolean(item?.forcesDarkFeed),
+        enabled: item?.enabled !== false,
+      });
+    }
+  }
+  const disabledThemeIds: string[] = Array.isArray(obj.disabledThemeIds)
+    ? Array.from(
+        new Set<string>(
+          obj.disabledThemeIds
+            .map((v: unknown) => String(v || '').trim())
+            .filter((id: string) => id && id !== 'default' && id.length <= 64)
+        )
+      )
+    : [];
+  return { customThemes, disabledThemeIds };
+}
+
+function getCallerFirestoreUid(req: express.Request): string {
+  const claims = (req as any).firebaseClaims as FirebaseJwtClaims | null | undefined;
+  return String(claims?.uid || (req as any).adminUserId || 'admin');
+}
+
+function mirrorAuditLogToFirestore(
+  idToken: string | null | undefined,
+  fbAdminUid: string,
+  params: { id?: string; targetUserId: string; action: string; reason: string }
+): void {
+  if (!idToken || idToken.split('.').length !== 3) return;
+  const logId = String(params.id || generateId()).replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
+  const safeTarget = String(params.targetUserId || 'system').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120) || 'system';
+  const safeAction = String(params.action || 'admin_action').trim().slice(0, 64) || 'admin_action';
+  const safeReason = String(params.reason || safeAction).trim().slice(0, 500) || safeAction;
+  void fsRestSetOrPatchDoc(
+    idToken,
+    `audit_logs/${logId}`,
+    {
+      id: logId,
+      adminId: fbAdminUid,
+      targetUserId: safeTarget,
+      action: safeAction,
+      reason: safeReason,
+    },
+    { serverTimestampKeys: ['createdAt'] }
+  ).catch(() => false);
+}
+
+function mirrorBanToFirestore(
+  idToken: string | null | undefined,
+  fbAdminUid: string,
+  ban: {
+    id: string;
+    userId: string;
+    actionType: string;
+    statusApplied: string;
+    reason: string;
+    ruleBroken: string;
+    strikeNumber: number;
+    banUntil?: string | null;
+    isActive: boolean;
+  }
+): void {
+  if (!idToken || idToken.split('.').length !== 3) return;
+  const allowedActions = new Set(['warn', 'restrict', 'suspend', 'ban', 'restore', 'auto_restore']);
+  const allowedStatuses = new Set(['active', 'restricted', 'suspended', 'disabled', 'deactivated']);
+  const actionType = allowedActions.has(ban.actionType) ? ban.actionType : 'warn';
+  const statusApplied = allowedStatuses.has(ban.statusApplied) ? ban.statusApplied : 'active';
+  const payload: Record<string, any> = {
+    id: ban.id,
+    userId: ban.userId,
+    adminId: fbAdminUid,
+    actionType,
+    statusApplied,
+    reason: String(ban.reason || 'Policy action').trim().slice(0, 500) || 'Policy action',
+    ruleBroken: String(ban.ruleBroken || 'community_guidelines').trim().slice(0, 200) || 'community_guidelines',
+    strikeNumber: Math.max(0, Math.min(100, Math.floor(Number(ban.strikeNumber || 0)))),
+    isActive: Boolean(ban.isActive),
+  };
+  if (ban.banUntil) {
+    payload.banUntil = String(ban.banUntil).slice(0, 64);
+  }
+  void fsRestSetOrPatchDoc(idToken, `bans/${ban.id}`, payload, {
+    serverTimestampKeys: ['createdAt'],
+  }).catch(() => false);
+}
+
+function mirrorWarningToFirestore(
+  idToken: string | null | undefined,
+  fbAdminUid: string,
+  warning: {
+    id: string;
+    userId: string;
+    reason: string;
+    ruleBroken?: string | null;
+    acknowledged?: boolean;
+    createdAt: string;
+  }
+): void {
+  if (!idToken || idToken.split('.').length !== 3) return;
+  const payload: Record<string, any> = {
+    id: warning.id,
+    userId: warning.userId,
+    adminId: fbAdminUid,
+    reason: String(warning.reason || 'Community guidelines warning').trim().slice(0, 500) || 'Warning',
+    acknowledged: Boolean(warning.acknowledged),
+    createdAt: warning.createdAt,
+  };
+  if (warning.ruleBroken) {
+    payload.ruleBroken = String(warning.ruleBroken).trim().slice(0, 128);
+  }
+  void fsRestSetOrPatchDoc(idToken, `user_warnings/${warning.id}`, payload).catch(() => false);
+}
+
+async function syncFirestoreSnapshotIfAvailable(idToken: string | null, force = false) {
+  if (!idToken || idToken.split('.').length !== 3) return;
+  if (!force && Date.now() - lastFsSnapshotSyncAt < FS_SNAPSHOT_SYNC_TTL_MS) return;
+  try {
+    const [
+      fsProfiles,
+      fsFamilies,
+      fsUserReports,
+      fsProblemReports,
+      fsAppeals,
+      fsCalls,
+      fsVerifRequests,
+      fsBans,
+      fsWarnings,
+      fsAuditLogs,
+      fsTickets,
+      fsAnnouncements,
+    ] = await Promise.all([
+      fsRestListAllCollection(idToken, 'public_profiles', 2000),
       fsRestListCollection(idToken, 'families', 250),
-      fsRestListCollection(idToken, 'user_reports', 200),
+      fsRestListCollection(idToken, 'user_reports', 250),
       fsRestListCollection(idToken, 'problem_reports', 200),
-      fsRestListCollection(idToken, 'appeals', 200),
+      fsRestListCollection(idToken, 'appeals', 250),
       fsRestListCollection(idToken, 'calls', 200),
       fsRestListCollection(idToken, 'verification_requests', 250),
+      fsRestListAllCollection(idToken, 'bans', 1000),
+      fsRestListAllCollection(idToken, 'user_warnings', 1000),
+      fsRestListAllCollection(idToken, 'audit_logs', 1000),
+      fsRestListAllCollection(idToken, 'support_tickets', 500),
+      fsRestListCollection(idToken, 'announcements', 100),
     ]);
+    lastFsSnapshotSyncAt = Date.now();
 
     const nowIso = new Date().toISOString();
 
@@ -489,6 +760,121 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null) {
         typeof d.reviewedAt === 'string' ? d.reviewedAt : null,
         typeof d.createdAt === 'string' ? d.createdAt : nowIso,
         typeof d.updatedAt === 'string' ? d.updatedAt : nowIso
+      );
+    }
+
+    for (const b of fsBans) {
+      const d = b.data;
+      const bid = String(d.id || b.id);
+      if (!bid || !d.userId) continue;
+      db.prepare(`
+        INSERT OR IGNORE INTO bans (
+          id, user_id, admin_id, action_type, status_applied, reason, rule_broken,
+          severity, strike_number, duration_days, ban_until, scheduled_deletion_at, is_active, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+      `).run(
+        bid,
+        String(d.userId),
+        String(d.adminId || 'system'),
+        String(d.actionType || 'warn'),
+        String(d.statusApplied || 'active'),
+        String(d.reason || ''),
+        String(d.ruleBroken || 'community_guidelines'),
+        d.statusApplied === 'disabled'
+          ? 'permanent'
+          : d.statusApplied === 'suspended'
+            ? 'suspension'
+            : d.statusApplied === 'restricted'
+              ? 'restriction'
+              : d.actionType === 'restore' || d.actionType === 'auto_restore'
+                ? 'system'
+                : 'warning',
+        Number(d.strikeNumber || 0),
+        typeof d.banUntil === 'string' ? d.banUntil : null,
+        d.isActive ? 1 : 0,
+        typeof d.createdAt === 'string' ? d.createdAt : nowIso
+      );
+    }
+
+    for (const w of fsWarnings) {
+      const d = w.data;
+      const wid = String(d.id || w.id);
+      if (!wid || !d.userId) continue;
+      db.prepare(`
+        INSERT OR IGNORE INTO user_warnings (id, user_id, admin_id, reason, rule_broken, acknowledged, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        wid,
+        String(d.userId),
+        String(d.adminId || 'system'),
+        String(d.reason || ''),
+        d.ruleBroken ? String(d.ruleBroken) : 'community_guidelines',
+        d.acknowledged ? 1 : 0,
+        typeof d.createdAt === 'string' ? d.createdAt : nowIso
+      );
+    }
+
+    for (const l of fsAuditLogs) {
+      const d = l.data;
+      const lid = String(d.id || l.id);
+      if (!lid || !d.action) continue;
+      db.prepare(`
+        INSERT OR IGNORE INTO audit_logs (id, admin_id, target_user_id, action, reason, details_json, created_at)
+        VALUES (?, ?, ?, ?, ?, NULL, ?)
+      `).run(
+        lid,
+        String(d.adminId || 'system'),
+        String(d.targetUserId || 'system'),
+        String(d.action),
+        String(d.reason || ''),
+        typeof d.createdAt === 'string' ? d.createdAt : nowIso
+      );
+    }
+
+    for (const t of fsTickets) {
+      const d = t.data;
+      const tid = String(d.id || t.id);
+      if (!tid || !d.userId) continue;
+      const existingUser = findUserById(String(d.userId));
+      const existingProf = getProfileById(String(d.userId));
+      db.prepare(`
+        INSERT INTO support_tickets (
+          id, user_id, user_email, username, display_name, category, subject, message, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status,
+          updated_at = CASE WHEN excluded.updated_at > support_tickets.updated_at THEN excluded.updated_at ELSE support_tickets.updated_at END
+      `).run(
+        tid,
+        String(d.userId),
+        existingUser?.email || null,
+        existingProf?.username || null,
+        existingProf?.display_name || null,
+        String(d.category || 'general'),
+        String(d.subject || 'Support Request'),
+        String(d.message || ''),
+        d.status === 'closed' ? 'closed' : 'open',
+        typeof d.createdAt === 'string' ? d.createdAt : nowIso,
+        typeof d.updatedAt === 'string' ? d.updatedAt : nowIso
+      );
+    }
+
+    for (const ann of fsAnnouncements) {
+      const d = ann.data;
+      const aid = String(d.id || ann.id);
+      const title = String(d.title || '').trim();
+      const message = String(d.message || '').trim();
+      if (!aid || !title || !message) continue;
+      db.prepare(`
+        INSERT OR IGNORE INTO announcements (id, title, message, created_by, created_by_email, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        aid,
+        title,
+        message,
+        String(d.createdBy || 'firestore_sync'),
+        d.createdByEmail ? String(d.createdByEmail) : null,
+        typeof d.createdAt === 'string' ? d.createdAt : nowIso
       );
     }
   } catch {
@@ -864,6 +1250,193 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   });
 
   // ------------------------------------------------------------------
+  // FEATURE 1B: REAL-TIME CLOUD STORAGE STATUS (Super Admin Only)
+  // ------------------------------------------------------------------
+  const STORAGE_CACHE_TTL_MS = 20_000;
+  const STORAGE_FORCE_COOLDOWN_MS = 5_000;
+  let storageStatusCache: {
+    fetchedAtMs: number;
+    data: {
+      cloudinary: CloudinaryStorageUsage;
+      b2: B2StorageUsage;
+      localFallback: {
+        fileCount: number;
+        totalBytes: number;
+      };
+      databaseStats: {
+        profilePhotos: number;
+        chatPhotos: number;
+        chatVideos: number;
+        chatVoiceNotes: number;
+        cloudinaryRefs: number;
+        b2Refs: number;
+        localRefs: number;
+      };
+      retention: {
+        days: number;
+        enabled: boolean;
+      };
+      fetchedAt: string;
+      serverUptimeSeconds: number;
+    };
+  } | null = null;
+  let inFlightStoragePromise: Promise<NonNullable<typeof storageStatusCache>['data']> | null = null;
+
+  function readRetentionDaysSafe(): number {
+    const raw = String(process.env.CLOUD_MEDIA_RETENTION_DAYS ?? '').trim();
+    if (!raw) return 30;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return 30;
+    return Math.floor(parsed);
+  }
+
+  function scanLocalFallbackUploads(): { fileCount: number; totalBytes: number } {
+    const dirs = Array.from(
+      new Set([
+        path.resolve(process.cwd(), 'data', 'uploads'),
+        path.resolve(process.cwd(), 'uploads'),
+      ])
+    );
+    const seen = new Set<string>();
+    let fileCount = 0;
+    let totalBytes = 0;
+
+    for (const dir of dirs) {
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isFile()) continue;
+          const full = path.resolve(dir, entry.name);
+          if (!full.startsWith(dir + path.sep)) continue;
+          if (seen.has(entry.name)) continue;
+          try {
+            const st = fs.lstatSync(full);
+            if (!st.isFile() || st.isSymbolicLink()) continue;
+            seen.add(entry.name);
+            fileCount += 1;
+            totalBytes += st.size;
+          } catch {
+            // skip unreadable entry
+          }
+        }
+      } catch {
+        // skip unreadable directory
+      }
+    }
+    return { fileCount, totalBytes };
+  }
+
+  function readMediaDatabaseStats() {
+    const safeCount = (sql: string): number => {
+      try {
+        const row = db.prepare(sql).get() as { cnt?: number } | undefined;
+        return Number(row?.cnt || 0);
+      } catch {
+        return 0;
+      }
+    };
+
+    const profilePhotos = safeCount(
+      "SELECT COUNT(*) as cnt FROM profiles WHERE avatar_url IS NOT NULL AND avatar_url != ''"
+    );
+    const chatPhotos = safeCount(
+      "SELECT COUNT(*) as cnt FROM messages WHERE media_type = 'image' OR content LIKE '[IMAGE:%'"
+    );
+    const chatVideos = safeCount(
+      "SELECT COUNT(*) as cnt FROM messages WHERE media_type = 'video' OR content LIKE '[VIDEO:%'"
+    );
+    const chatVoiceNotes = safeCount(
+      "SELECT COUNT(*) as cnt FROM messages WHERE media_type = 'voice' OR content LIKE '[VOICE:%'"
+    );
+    const b2Refs = safeCount(
+      `SELECT COUNT(*) as cnt FROM messages
+       WHERE cloudinary_public_id LIKE 'b2:%'
+          OR b2_file_id LIKE 'b2:%'
+          OR b2_file_id LIKE '%/%'
+          OR content LIKE '%/api/b2/file/%'`
+    );
+    const cloudinaryRefs = safeCount(
+      `SELECT COUNT(*) as cnt FROM messages
+       WHERE (cloudinary_public_id IS NOT NULL AND cloudinary_public_id != '' AND cloudinary_public_id NOT LIKE 'b2:%')
+          OR content LIKE '%res.cloudinary.com%'`
+    );
+    const localRefs = safeCount(
+      "SELECT COUNT(*) as cnt FROM messages WHERE content LIKE '%/api/media/file/%'"
+    );
+
+    return {
+      profilePhotos,
+      chatPhotos,
+      chatVideos,
+      chatVoiceNotes,
+      cloudinaryRefs,
+      b2Refs,
+      localRefs,
+    };
+  }
+
+  async function computeStorageSnapshot() {
+    const [cloudinary, b2] = await Promise.all([
+      getCloudinaryStorageUsage(),
+      getB2StorageUsage(),
+    ]);
+    const localFallback = scanLocalFallbackUploads();
+    const databaseStats = readMediaDatabaseStats();
+    const retentionDays = readRetentionDaysSafe();
+    return {
+      cloudinary,
+      b2,
+      localFallback,
+      databaseStats,
+      retention: {
+        days: retentionDays,
+        enabled: retentionDays > 0,
+      },
+      fetchedAt: new Date().toISOString(),
+      serverUptimeSeconds: Math.floor(process.uptime()),
+    };
+  }
+
+  router.get('/storage-status', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const force = String(req.query.force || '') === '1' || String(req.query.force || '').toLowerCase() === 'true';
+      const now = Date.now();
+      const cacheAgeMs = storageStatusCache ? now - storageStatusCache.fetchedAtMs : Number.POSITIVE_INFINITY;
+
+      if (storageStatusCache) {
+        const minAllowedAge = force ? STORAGE_FORCE_COOLDOWN_MS : STORAGE_CACHE_TTL_MS;
+        if (cacheAgeMs < minAllowedAge) {
+          return res.json({
+            ...storageStatusCache.data,
+            cached: true,
+            cacheAgeSeconds: Math.floor(cacheAgeMs / 1000),
+            nextRefreshAllowedInSeconds: Math.max(0, Math.ceil((STORAGE_FORCE_COOLDOWN_MS - cacheAgeMs) / 1000)),
+          });
+        }
+      }
+
+      if (!inFlightStoragePromise) {
+        inFlightStoragePromise = computeStorageSnapshot().finally(() => {
+          inFlightStoragePromise = null;
+        });
+      }
+
+      const data = await inFlightStoragePromise;
+      storageStatusCache = { fetchedAtMs: Date.now(), data };
+
+      return res.json({
+        ...data,
+        cached: false,
+        cacheAgeSeconds: 0,
+        nextRefreshAllowedInSeconds: Math.ceil(STORAGE_FORCE_COOLDOWN_MS / 1000),
+      });
+    } catch {
+      return res.status(500).json({ error: 'Failed to load cloud storage status' });
+    }
+  });
+
+  // ------------------------------------------------------------------
   // FEATURE 14: ANALYTICS GRAPHS (Super Admin)
   // ------------------------------------------------------------------
   router.get('/analytics', requireRoles('super_admin'), async (req, res) => {
@@ -980,7 +1553,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.get('/users', requireRoles('super_admin', 'moderator', 'support'), async (req, res) => {
     try {
       const idToken = (req as any).firebaseIdToken as string | null;
-      await syncFirestoreSnapshotIfAvailable(idToken);
+      const { page, limit } = parsePaginationParams(req, 50, 200);
+      await syncFirestoreSnapshotIfAvailable(idToken, page === 1 && String(req.query.refresh || '') === '1');
 
       const q = String(req.query.q || '').trim().toLowerCase();
       const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
@@ -997,7 +1571,6 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           FROM users u
           LEFT JOIN profiles p ON p.id = u.id
           ORDER BY u.updated_at DESC
-          LIMIT 500
         `)
         .all() as any[];
 
@@ -1043,7 +1616,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           };
         });
 
-      return res.json({ users: filtered });
+      const { items, meta } = paginateItems(filtered, page, limit);
+      return res.json({ users: items, ...meta });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to fetch users' });
     }
@@ -1248,11 +1822,17 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         { updateMask: ['forceLogoutAfter', 'updatedAt'] }
       );
 
+      const forceReason = String(req.body?.reason || 'Forced session logout by Super Admin');
       writeAuditLog({
         adminId,
         targetUserId: userId,
         action: 'force_logout',
-        reason: String(req.body?.reason || 'Forced session logout by Super Admin'),
+        reason: forceReason,
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: userId,
+        action: 'force_logout',
+        reason: forceReason,
       });
 
       return res.json({ success: true, forceLogoutAfter: nowIso });
@@ -1297,11 +1877,18 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         ),
       ]);
 
+      const verifyAction = nextVerified ? 'grant_verified_badge' : 'revoke_verified_badge';
+      const verifyReason = nextVerified ? 'Granted blue verified badge' : 'Removed blue verified badge';
       writeAuditLog({
         adminId,
         targetUserId: userId,
-        action: nextVerified ? 'grant_verified_badge' : 'revoke_verified_badge',
-        reason: nextVerified ? 'Granted blue verified badge' : 'Removed blue verified badge',
+        action: verifyAction,
+        reason: verifyReason,
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: userId,
+        action: verifyAction,
+        reason: verifyReason,
       });
 
       return res.json({ success: true, isVerified: nextVerified });
@@ -1333,6 +1920,11 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         reason,
         details: { email: target.email, username: prof?.username },
       });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: userId,
+        action: 'delete_user_account',
+        reason,
+      });
 
       deleteAccountCompletely(userId, false);
       deps.invalidateTokenCachesForUser(userId);
@@ -1346,6 +1938,214 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       return res.json({ success: true });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to delete user account' });
+    }
+  });
+
+  // Bulk Actions on selected users (max 50 per batch)
+  router.post('/users/bulk-action', requireRoles('super_admin', 'moderator'), async (req, res) => {
+    try {
+      const adminId = (req as any).adminUserId as string;
+      const adminRole = (req as any).adminRole as AdminPanelRole;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const fbUid = getCallerFirestoreUid(req);
+      const { userIds, action, reason, durationDays } = req.body || {};
+
+      const allowedActions = new Set([
+        'verify',
+        'unverify',
+        'warn',
+        'suspend',
+        'restore',
+        'force_logout',
+        'delete',
+      ]);
+      const cleanAction = String(action || '').trim().toLowerCase();
+      if (!allowedActions.has(cleanAction)) {
+        return res.status(400).json({ error: 'Invalid bulk action.' });
+      }
+      if ((cleanAction === 'delete' || cleanAction === 'force_logout') && adminRole !== 'super_admin') {
+        return res.status(403).json({ error: 'Only Super Admin can perform bulk delete or force logout.' });
+      }
+      if (!Array.isArray(userIds) || userIds.length === 0) {
+        return res.status(400).json({ error: 'Select at least one user.' });
+      }
+
+      const uniqueIds = Array.from(
+        new Set(userIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))
+      ).slice(0, 50);
+
+      const cleanReason =
+        String(reason || `Bulk action: ${cleanAction}`).trim().slice(0, 300) || `Bulk ${cleanAction}`;
+      const days = Math.min(365, Math.max(1, Number(durationDays || 7)));
+
+      let affected = 0;
+      let skipped = 0;
+      const errors: string[] = [];
+
+      for (const uid of uniqueIds) {
+        try {
+          if (uid === adminId || uid === fbUid) {
+            skipped += 1;
+            continue;
+          }
+          const target = findUserById(uid);
+          if (!target) {
+            skipped += 1;
+            continue;
+          }
+          if (resolveEffectiveAdminRole(target) === 'super_admin') {
+            skipped += 1;
+            continue;
+          }
+
+          const nowIso = new Date().toISOString();
+          if (cleanAction === 'verify' || cleanAction === 'unverify') {
+            const nextVal = cleanAction === 'verify';
+            db.prepare('UPDATE users SET is_verified = ?, updated_at = ? WHERE id = ?').run(
+              nextVal ? 1 : 0,
+              nowIso,
+              uid
+            );
+            db.prepare('UPDATE profiles SET is_verified = ?, updated_at = ? WHERE id = ?').run(
+              nextVal ? 1 : 0,
+              nowIso,
+              uid
+            );
+            deps.refreshProfileCache?.(uid);
+            await Promise.all([
+              fsRestSetOrPatchDoc(
+                idToken,
+                `public_profiles/${uid}`,
+                { isVerified: nextVal },
+                { updateMask: ['isVerified'], serverTimestampKeys: ['updatedAt'] }
+              ),
+              fsRestSetOrPatchDoc(
+                idToken,
+                `users/${uid}/private/info`,
+                { isVerified: nextVal },
+                { updateMask: ['isVerified'], serverTimestampKeys: ['updatedAt'] }
+              ),
+            ]);
+          } else if (cleanAction === 'force_logout') {
+            revokeAllSessionsForUser(uid);
+            db.prepare('DELETE FROM admin_sessions WHERE user_id = ?').run(uid);
+            db.prepare('UPDATE users SET force_logout_after = ?, updated_at = ? WHERE id = ?').run(
+              nowIso,
+              nowIso,
+              uid
+            );
+            db.prepare('UPDATE profiles SET is_online = 0, last_seen = ?, updated_at = ? WHERE id = ?').run(
+              nowIso,
+              nowIso,
+              uid
+            );
+            deps.invalidateTokenCachesForUser(uid);
+            await fsRestSetOrPatchDoc(
+              idToken,
+              `users/${uid}/private/info`,
+              { forceLogoutAfter: nowIso, updatedAt: nowIso },
+              { updateMask: ['forceLogoutAfter', 'updatedAt'] }
+            );
+          } else if (cleanAction === 'delete') {
+            const prof = getProfileById(uid);
+            deleteAccountCompletely(uid, false);
+            deps.invalidateTokenCachesForUser(uid);
+            await Promise.all([
+              fsRestDeleteDoc(idToken, `public_profiles/${uid}`),
+              fsRestDeleteDoc(idToken, `users/${uid}/private/info`),
+              prof?.username
+                ? fsRestDeleteDoc(idToken, `usernames/${prof.username.toLowerCase()}`)
+                : Promise.resolve(false),
+            ]);
+          } else if (cleanAction === 'warn' || cleanAction === 'suspend' || cleanAction === 'restore') {
+            const modRes = await executeModerationAction({
+              adminId,
+              targetUserId: uid,
+              action: cleanAction,
+              reason: cleanReason,
+              durationDays: cleanAction === 'suspend' ? days : undefined,
+              onStatusUpdated: deps.onStatusUpdated,
+            });
+            deps.invalidateTokenCachesForUser(uid);
+            await fsRestSetOrPatchDoc(
+              idToken,
+              `users/${uid}/private/info`,
+              {
+                status: modRes.statusApplied,
+                strikeCount: modRes.strikeCount,
+                banReason: modRes.user.ban_reason || '',
+                ruleBroken: modRes.user.rule_broken || '',
+                banUntil: modRes.user.ban_until || '',
+                bannedUntil: modRes.user.ban_until || '',
+                updatedAt: nowIso,
+              },
+              {
+                updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil', 'updatedAt'],
+              }
+            );
+            if (modRes.banId) {
+              const bRow = db.prepare('SELECT * FROM bans WHERE id = ? LIMIT 1').get(modRes.banId) as any;
+              if (bRow) {
+                mirrorBanToFirestore(idToken, fbUid, {
+                  id: bRow.id,
+                  userId: uid,
+                  actionType: bRow.action_type,
+                  statusApplied: bRow.status_applied,
+                  reason: bRow.reason,
+                  ruleBroken: bRow.rule_broken,
+                  strikeNumber: bRow.strike_number,
+                  banUntil: bRow.ban_until,
+                  isActive: Boolean(bRow.is_active),
+                });
+              }
+            }
+            if (cleanAction === 'warn') {
+              const wRow = db
+                .prepare('SELECT * FROM user_warnings WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+                .get(uid) as any;
+              if (wRow) {
+                mirrorWarningToFirestore(idToken, fbUid, {
+                  id: wRow.id,
+                  userId: uid,
+                  reason: wRow.reason,
+                  ruleBroken: wRow.rule_broken,
+                  acknowledged: Boolean(wRow.acknowledged),
+                  createdAt: wRow.created_at,
+                });
+              }
+            }
+          }
+          affected += 1;
+        } catch (err: any) {
+          skipped += 1;
+          errors.push(`${uid}: ${err?.message || 'failed'}`);
+        }
+      }
+
+      const bulkLogAction = `bulk_${cleanAction}`;
+      const bulkLogReason = `${cleanReason} (${affected} affected, ${skipped} skipped)`;
+      writeAuditLog({
+        adminId,
+        targetUserId: 'bulk_users',
+        action: bulkLogAction,
+        reason: bulkLogReason,
+        details: { count: affected, skipped, userIds: uniqueIds.slice(0, 20) },
+      });
+      mirrorAuditLogToFirestore(idToken, fbUid, {
+        targetUserId: 'bulk_users',
+        action: bulkLogAction,
+        reason: bulkLogReason,
+      });
+
+      return res.json({
+        success: true,
+        action: cleanAction,
+        affected,
+        skipped,
+        ...(errors.length > 0 ? { errors: errors.slice(0, 5) } : {}),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Bulk action failed' });
     }
   });
 
@@ -1394,6 +2194,44 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         }
       );
 
+      const fbUid = getCallerFirestoreUid(req);
+      if (result.banId) {
+        const banRow = db.prepare('SELECT * FROM bans WHERE id = ? LIMIT 1').get(result.banId) as any;
+        if (banRow) {
+          mirrorBanToFirestore(idToken, fbUid, {
+            id: banRow.id,
+            userId,
+            actionType: banRow.action_type,
+            statusApplied: banRow.status_applied,
+            reason: banRow.reason,
+            ruleBroken: banRow.rule_broken,
+            strikeNumber: banRow.strike_number,
+            banUntil: banRow.ban_until,
+            isActive: Boolean(banRow.is_active),
+          });
+        }
+      }
+      if (String(action) === 'warn') {
+        const latestWarn = db
+          .prepare('SELECT * FROM user_warnings WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+          .get(userId) as any;
+        if (latestWarn) {
+          mirrorWarningToFirestore(idToken, fbUid, {
+            id: latestWarn.id,
+            userId,
+            reason: latestWarn.reason,
+            ruleBroken: latestWarn.rule_broken,
+            acknowledged: Boolean(latestWarn.acknowledged),
+            createdAt: latestWarn.created_at,
+          });
+        }
+      }
+      mirrorAuditLogToFirestore(idToken, fbUid, {
+        targetUserId: userId,
+        action: String(action) === 'permanent_ban' ? 'ban' : String(action),
+        reason: String(reason || `Moderation action: ${action}`),
+      });
+
       return res.json({
         success: true,
         statusApplied: result.statusApplied,
@@ -1406,8 +2244,13 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
     }
   });
 
-  router.get('/warnings', requireRoles('super_admin', 'moderator'), (_req, res) => {
+  router.get('/warnings', requireRoles('super_admin', 'moderator'), async (req, res) => {
     try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const { page, limit } = parsePaginationParams(req, 50, 200);
+      await syncFirestoreSnapshotIfAvailable(idToken);
+      const q = String(req.query.q || '').trim().toLowerCase();
+
       const rows = db
         .prepare(`
           SELECT w.*, p.username, p.display_name, u.email, u.status as user_status, u.strike_count,
@@ -1418,11 +2261,23 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           LEFT JOIN users au ON au.id = w.admin_id
           LEFT JOIN profiles ap ON ap.id = w.admin_id
           ORDER BY w.created_at DESC
-          LIMIT 200
         `)
-        .all();
+        .all() as any[];
+
+      const filtered = !q
+        ? rows
+        : rows.filter(
+            (w) =>
+              String(w.username || '').toLowerCase().includes(q) ||
+              String(w.display_name || '').toLowerCase().includes(q) ||
+              String(w.email || '').toLowerCase().includes(q) ||
+              String(w.reason || '').toLowerCase().includes(q)
+          );
+
+      const { items, meta } = paginateItems(filtered, page, limit);
       return res.json({
-        warnings: rows,
+        warnings: items,
+        ...meta,
         settings: {
           warningThreshold: Number(getAppSetting('warning_threshold', '3')) || 3,
           warningAutoAction: getAppSetting('warning_auto_action', 'suspend'),
@@ -1431,6 +2286,58 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load warnings' });
+    }
+  });
+
+  // Remove a single user warning (Super Admin only to match firestore.rules delete guard)
+  router.delete('/warnings/:warningId', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const adminId = (req as any).adminUserId as string;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const fbUid = getCallerFirestoreUid(req);
+      const { warningId } = req.params;
+
+      const warnRow = db.prepare('SELECT * FROM user_warnings WHERE id = ? LIMIT 1').get(warningId) as any;
+      if (!warnRow) {
+        return res.status(404).json({ error: 'Warning not found' });
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare('DELETE FROM user_warnings WHERE id = ?').run(warningId);
+      db.prepare(
+        'UPDATE users SET strike_count = MAX(0, COALESCE(strike_count, 0) - 1), updated_at = ? WHERE id = ?'
+      ).run(nowIso, warnRow.user_id);
+
+      const updatedUser = findUserById(warnRow.user_id);
+      const nextStrikes = Number(updatedUser?.strike_count || 0);
+
+      await Promise.all([
+        fsRestDeleteDoc(idToken, `user_warnings/${warningId}`),
+        fsRestSetOrPatchDoc(
+          idToken,
+          `users/${warnRow.user_id}/private/info`,
+          { strikeCount: nextStrikes, updatedAt: nowIso },
+          { updateMask: ['strikeCount', 'updatedAt'] }
+        ),
+      ]);
+
+      const removeReason = `Removed warning: "${String(warnRow.reason || '').slice(0, 140)}"`;
+      writeAuditLog({
+        adminId,
+        targetUserId: warnRow.user_id,
+        action: 'warning_removed',
+        reason: removeReason,
+        details: { warningId, nextStrikes },
+      });
+      mirrorAuditLogToFirestore(idToken, fbUid, {
+        targetUserId: warnRow.user_id,
+        action: 'warning_removed',
+        reason: removeReason,
+      });
+
+      return res.json({ success: true, warningId, userId: warnRow.user_id, strikeCount: nextStrikes });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to remove warning' });
     }
   });
 
@@ -2061,8 +2968,12 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // ------------------------------------------------------------------
   // FEATURE 7: IMMUTABLE ACTIVITY LOGS (Super Admin)
   // ------------------------------------------------------------------
-  router.get('/logs', requireRoles('super_admin'), (req, res) => {
+  router.get('/logs', requireRoles('super_admin'), async (req, res) => {
     try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const { page, limit } = parsePaginationParams(req, 50, 200);
+      await syncFirestoreSnapshotIfAvailable(idToken);
+
       const q = String(req.query.q || '').trim().toLowerCase();
       const actionFilter = String(req.query.action || 'all').trim().toLowerCase();
       const adminFilter = String(req.query.adminId || 'all').trim();
@@ -2079,12 +2990,13 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           LEFT JOIN users tu ON tu.id = a.target_user_id
           LEFT JOIN profiles tp ON tp.id = a.target_user_id
           ORDER BY a.created_at DESC
-          LIMIT 500
         `)
         .all() as any[];
 
-      const logs = rows.filter((l) => {
-        if (actionFilter !== 'all' && String(l.action || '').toLowerCase() !== actionFilter) return false;
+      const filtered = rows.filter((l) => {
+        if (actionFilter && actionFilter !== 'all' && String(l.action || '').toLowerCase() !== actionFilter) {
+          return false;
+        }
         if (adminFilter !== 'all' && l.admin_id !== adminFilter) return false;
         if (!q) return true;
         return (
@@ -2097,7 +3009,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         );
       });
 
-      return res.json({ logs });
+      const { items, meta } = paginateItems(filtered, page, limit);
+      return res.json({ logs: items, ...meta });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load activity logs' });
     }
@@ -2307,6 +3220,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.get('/appeals', requireRoles('super_admin', 'moderator'), async (req, res) => {
     try {
       const idToken = (req as any).firebaseIdToken as string | null;
+      const { page, limit } = parsePaginationParams(req, 50, 200);
       await syncFirestoreSnapshotIfAvailable(idToken);
 
       const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
@@ -2318,11 +3232,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           LEFT JOIN users u ON u.id = a.user_id
           LEFT JOIN profiles p ON p.id = a.user_id
           ORDER BY CASE WHEN a.status = 'pending' THEN 0 ELSE 1 END, a.created_at DESC
-          LIMIT 200
         `)
         .all() as any[];
 
-      const appeals = rows
+      const filtered = rows
         .filter((r) => statusFilter === 'all' || r.status === statusFilter)
         .map((r) => ({
           ...r,
@@ -2340,7 +3253,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           },
         }));
 
-      return res.json({ appeals });
+      const { items, meta } = paginateItems(filtered, page, limit);
+      return res.json({ appeals: items, ...meta });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load appeals' });
     }
@@ -2969,8 +3883,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // ------------------------------------------------------------------
   // FEATURE 15: SUPPORT TICKETS (Super Admin & Support)
   // ------------------------------------------------------------------
-  router.get('/tickets', requireRoles('super_admin', 'support'), (req, res) => {
+  router.get('/tickets', requireRoles('super_admin', 'support'), async (req, res) => {
     try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      await syncFirestoreSnapshotIfAvailable(idToken);
       const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
       const rows = db
         .prepare(`
@@ -2979,7 +3895,6 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           LEFT JOIN profiles p ON p.id = t.user_id
           LEFT JOIN users u ON u.id = t.user_id
           ORDER BY CASE WHEN t.status = 'open' THEN 0 ELSE 1 END, t.updated_at DESC
-          LIMIT 300
         `)
         .all() as any[];
 
@@ -3370,6 +4285,326 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       return res.json({ success: true, status: 'rejected', rejectionReason });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to reject verification request' });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // FEATURE: BROADCAST IN-APP NOTIFICATIONS TO ALL USERS (Super Admin)
+  // ------------------------------------------------------------------
+  async function dispatchBroadcastNotificationsInBatches(params: {
+    announcementId: string;
+    title: string;
+    message: string;
+    createdAt: string;
+    idToken: string | null;
+  }) {
+    const { announcementId, title, message, createdAt, idToken } = params;
+    try {
+      const sqliteUsers = db
+        .prepare("SELECT id FROM users WHERE status NOT IN ('disabled', 'deactivated')")
+        .all() as Array<{ id: string }>;
+      const allRecipientIds = new Set<string>(sqliteUsers.map((u) => u.id).filter(Boolean));
+
+      if (idToken && idToken.split('.').length === 3) {
+        const fsProfiles = await fsRestListAllCollection(idToken, 'public_profiles', 5000);
+        for (const p of fsProfiles) {
+          const uid = String(p.data?.id || p.id);
+          if (uid) allRecipientIds.add(uid);
+        }
+      }
+
+      const actorJson = JSON.stringify({
+        id: 'official_liveconnect',
+        username: 'liveconnect',
+        display_name: 'LiveConnect',
+        avatar_url: '/icon.svg',
+        is_verified: true,
+      });
+
+      const notifStmt = db.prepare(`
+        INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at)
+        VALUES (?, ?, 'official_liveconnect', 'announcement', ?, ?, ?, ?, 0, ?)
+      `);
+
+      const recipientArray = Array.from(allRecipientIds);
+      const SQLITE_CHUNK = 100;
+      for (let i = 0; i < recipientArray.length; i += SQLITE_CHUNK) {
+        const chunk = recipientArray.slice(i, i + SQLITE_CHUNK);
+        db.exec('BEGIN');
+        try {
+          for (const uid of chunk) {
+            notifStmt.run(
+              `notif_ann_${generateId().replace(/-/g, '').slice(0, 16)}`,
+              uid,
+              title.slice(0, 160),
+              message.slice(0, 1000),
+              announcementId,
+              actorJson,
+              createdAt
+            );
+          }
+          db.exec('COMMIT');
+        } catch {
+          try {
+            db.exec('ROLLBACK');
+          } catch {}
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      if (idToken && idToken.split('.').length === 3 && recipientArray.length > 0) {
+        const writeOps = recipientArray.map((uid) => {
+          const notifId = `notif_ann_${announcementId}_${uid}`.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
+          return {
+            docPath: `users/${uid}/notifications/${notifId}`,
+            fields: {
+              id: notifId,
+              userId: uid,
+              actorId: 'official_liveconnect',
+              actorDisplayName: 'LiveConnect',
+              actorUsername: 'liveconnect',
+              actorAvatarUrl: '/icon.svg',
+              type: 'announcement',
+              title: title.slice(0, 160),
+              message: message.slice(0, 1000),
+              referenceId: announcementId,
+              isRead: false,
+              createdAt,
+            },
+            timestampKeys: ['createdAt'],
+          };
+        });
+        await fsRestCommitBatchWrites(idToken, writeOps);
+      }
+    } catch {
+      // Non-fatal background fan-out guard
+    }
+  }
+
+  router.get('/broadcasts', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      await syncFirestoreSnapshotIfAvailable(idToken);
+      const estRow = db
+        .prepare("SELECT COUNT(*) as cnt FROM users WHERE status NOT IN ('disabled', 'deactivated')")
+        .get() as { cnt: number };
+      const rows = db
+        .prepare('SELECT id, title, message, created_by as createdBy, created_by_email as createdByEmail, created_at as createdAt FROM announcements ORDER BY created_at DESC LIMIT 100')
+        .all();
+      return res.json({
+        broadcasts: rows,
+        estimatedRecipients: Number(estRow?.cnt || 0),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load broadcasts' });
+    }
+  });
+
+  router.post('/broadcasts', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const adminRow = (req as any).adminUserRow as DbUserRow;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const fbUid = getCallerFirestoreUid(req);
+      const cleanTitle = String(req.body?.title || '').trim().slice(0, 160);
+      const cleanMessage = String(req.body?.message || '').trim().slice(0, 1000);
+
+      if (cleanTitle.length < 2) {
+        return res.status(400).json({ error: 'Title must be at least 2 characters.' });
+      }
+      if (cleanMessage.length < 2) {
+        return res.status(400).json({ error: 'Message must be at least 2 characters.' });
+      }
+
+      const id = `ann_${generateId().replace(/-/g, '').slice(0, 18)}`;
+      const nowIso = new Date().toISOString();
+
+      db.prepare(
+        'INSERT INTO announcements (id, title, message, created_by, created_by_email, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(id, cleanTitle, cleanMessage, adminRow.id, adminRow.email || null, nowIso);
+
+      await fsRestSetOrPatchDoc(idToken, `announcements/${id}`, {
+        id,
+        title: cleanTitle,
+        message: cleanMessage,
+        createdBy: fbUid,
+        createdByEmail: adminRow.email || null,
+        createdAt: nowIso,
+      });
+
+      const estRow = db
+        .prepare("SELECT COUNT(*) as cnt FROM users WHERE status NOT IN ('disabled', 'deactivated')")
+        .get() as { cnt: number };
+      const estimatedRecipients = Number(estRow?.cnt || 0);
+
+      writeAuditLog({
+        adminId: adminRow.id,
+        targetUserId: 'all_users',
+        action: 'broadcast_notification_sent',
+        reason: `${cleanTitle}: ${cleanMessage.slice(0, 120)}`,
+        details: { announcementId: id, estimatedRecipients },
+      });
+      mirrorAuditLogToFirestore(idToken, fbUid, {
+        targetUserId: 'all_users',
+        action: 'broadcast_notification_sent',
+        reason: `${cleanTitle}: ${cleanMessage.slice(0, 120)}`,
+      });
+
+      setImmediate(() => {
+        void dispatchBroadcastNotificationsInBatches({
+          announcementId: id,
+          title: cleanTitle,
+          message: cleanMessage,
+          createdAt: nowIso,
+          idToken,
+        });
+      });
+
+      return res.json({
+        success: true,
+        broadcast: {
+          id,
+          title: cleanTitle,
+          message: cleanMessage,
+          createdBy: adminRow.id,
+          createdByEmail: adminRow.email || null,
+          createdAt: nowIso,
+        },
+        estimatedRecipients,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to send broadcast notification' });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // FEATURE: APP UPDATE POPUP ON/OFF CONFIG (Super Admin)
+  // ------------------------------------------------------------------
+  router.get('/app-update', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      if (idToken) {
+        const fsDoc = await fsRestGetDoc(idToken, 'app_config/app_update').catch(() => null);
+        if (fsDoc) {
+          const clean = sanitizeAppUpdateConfig(fsDoc);
+          setAppSetting('app_update_config', JSON.stringify(clean), String(fsDoc.updatedBy || 'firestore_sync'));
+        }
+      }
+      const raw = getAppSetting('app_update_config', '');
+      let parsed = DEFAULT_APP_UPDATE_CONFIG;
+      if (raw) {
+        try {
+          parsed = sanitizeAppUpdateConfig(JSON.parse(raw));
+        } catch {}
+      }
+      return res.json({ config: parsed });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load app update config' });
+    }
+  });
+
+  router.post('/app-update', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const adminId = (req as any).adminUserId as string;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const fbUid = getCallerFirestoreUid(req);
+      const rawUrl = String(req.body?.downloadUrl || '').trim();
+      if (rawUrl && !sanitizeSafeHttpUrl(rawUrl)) {
+        return res.status(400).json({ error: 'Download URL must start with http:// or https://.' });
+      }
+      const clean = sanitizeAppUpdateConfig(req.body);
+      const nowIso = new Date().toISOString();
+      setAppSetting('app_update_config', JSON.stringify(clean), adminId);
+
+      await fsRestSetOrPatchDoc(idToken, 'app_config/app_update', {
+        ...clean,
+        updatedBy: fbUid,
+        updatedAt: nowIso,
+      });
+
+      const reason = clean.enabled
+        ? `Enabled App Update popup (v${clean.latestVersion || 'latest'}${clean.forceUpdate ? ', forced' : ''})`
+        : 'Disabled App Update popup';
+      writeAuditLog({
+        adminId,
+        targetUserId: 'app_update_config',
+        action: 'app_update_config_updated',
+        reason,
+        details: clean,
+      });
+      mirrorAuditLogToFirestore(idToken, fbUid, {
+        targetUserId: 'app_update_config',
+        action: 'app_update_config_updated',
+        reason,
+      });
+
+      return res.json({ success: true, config: clean });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to save app update config' });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // FEATURE: ADMIN CHAT THEMES MANAGER (Super Admin)
+  // ------------------------------------------------------------------
+  router.get('/chat-themes', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      if (idToken) {
+        const fsDoc = await fsRestGetDoc(idToken, 'app_config/chat_themes').catch(() => null);
+        if (fsDoc) {
+          const clean = sanitizeChatThemesConfig(fsDoc);
+          setAppSetting('chat_themes_config', JSON.stringify(clean), String(fsDoc.updatedBy || 'firestore_sync'));
+        }
+      }
+      const raw = getAppSetting('chat_themes_config', '');
+      let parsed = { customThemes: [] as any[], disabledThemeIds: [] as string[] };
+      if (raw) {
+        try {
+          parsed = sanitizeChatThemesConfig(JSON.parse(raw));
+        } catch {}
+      }
+      return res.json(parsed);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load chat themes config' });
+    }
+  });
+
+  router.post('/chat-themes', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const adminId = (req as any).adminUserId as string;
+      const idToken = (req as any).firebaseIdToken as string | null;
+      const fbUid = getCallerFirestoreUid(req);
+      const clean = sanitizeChatThemesConfig(req.body);
+      const nowIso = new Date().toISOString();
+
+      setAppSetting('chat_themes_config', JSON.stringify(clean), adminId);
+      await fsRestSetOrPatchDoc(idToken, 'app_config/chat_themes', {
+        customThemes: clean.customThemes,
+        disabledThemeIds: clean.disabledThemeIds,
+        updatedBy: fbUid,
+        updatedAt: nowIso,
+      });
+
+      const reason = `Updated chat themes (${clean.customThemes.length} custom, ${clean.disabledThemeIds.length} disabled)`;
+      writeAuditLog({
+        adminId,
+        targetUserId: 'chat_themes_config',
+        action: 'chat_themes_updated',
+        reason,
+        details: {
+          customCount: clean.customThemes.length,
+          disabledCount: clean.disabledThemeIds.length,
+        },
+      });
+      mirrorAuditLogToFirestore(idToken, fbUid, {
+        targetUserId: 'chat_themes_config',
+        action: 'chat_themes_updated',
+        reason,
+      });
+
+      return res.json({ success: true, ...clean });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to save chat themes config' });
     }
   });
 

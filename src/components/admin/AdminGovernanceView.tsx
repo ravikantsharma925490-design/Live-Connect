@@ -23,6 +23,7 @@ import { adminApi, reauthenticateGoogleFresh } from '@/src/lib/admin/adminApi';
 import { DEFAULT_SOCIAL_MEDIA_HANDLES } from '@/src/lib/bannedWordsCheck';
 import { SocialHandleLogo } from '@/src/components/settings/SocialHandleLogo';
 import type { SocialHandleIconType, SocialMediaHandleItem } from '@/src/types';
+import { AdminPagination } from './AdminPagination';
 import { cn } from '@/src/lib/utils';
 
 export type GovernanceSection = 'banned_words' | 'logs' | 'roles' | 'settings';
@@ -71,6 +72,17 @@ const LOG_ACTION_OPTIONS = [
   { value: 'warning_settings_updated', label: 'Warning Rules Updated' },
   { value: 'ticket_replied', label: 'Ticket Replied' },
   { value: 'ticket_status_updated', label: 'Ticket Status Updated' },
+  { value: 'warning_removed', label: 'Warning Removed' },
+  { value: 'broadcast_notification_sent', label: 'Broadcast Notification Sent' },
+  { value: 'app_update_config_updated', label: 'App Update Popup Updated' },
+  { value: 'chat_themes_updated', label: 'Chat Themes Updated' },
+  { value: 'bulk_verify', label: 'Bulk Verify' },
+  { value: 'bulk_unverify', label: 'Bulk Unverify' },
+  { value: 'bulk_warn', label: 'Bulk Warn' },
+  { value: 'bulk_suspend', label: 'Bulk Suspend' },
+  { value: 'bulk_restore', label: 'Bulk Restore' },
+  { value: 'bulk_force_logout', label: 'Bulk Force Logout' },
+  { value: 'bulk_delete', label: 'Bulk Delete' },
 ];
 
 export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
@@ -161,18 +173,29 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
   const [logsLoading, setLogsLoading] = useState(false);
   const [logQuery, setLogQuery] = useState('');
   const [logActionFilter, setLogActionFilter] = useState('');
+  const [logPage, setLogPage] = useState(1);
+  const [logPageSize, setLogPageSize] = useState(50);
+  const [logTotal, setLogTotal] = useState(0);
+  const [logTotalPages, setLogTotalPages] = useState(1);
 
   const loadLogs = useCallback(async () => {
     setLogsLoading(true);
     try {
-      const res = await adminApi.getLogs({ q: logQuery.trim(), action: logActionFilter });
+      const res = await adminApi.getLogs({
+        q: logQuery.trim(),
+        action: logActionFilter,
+        page: logPage,
+        limit: logPageSize,
+      });
       setLogs(res.logs || []);
+      setLogTotal(Number(res.total ?? (res.logs || []).length));
+      setLogTotalPages(Number(res.totalPages ?? 1));
     } catch (err: any) {
       flash('err', err?.message || 'Failed to load activity logs.');
     } finally {
       setLogsLoading(false);
     }
-  }, [logQuery, logActionFilter]);
+  }, [logQuery, logActionFilter, logPage, logPageSize]);
 
   // ==================== ADMIN ROLES ====================
   const [admins, setAdmins] = useState<any[]>([]);
@@ -588,7 +611,10 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
                 <input
                   type="text"
                   value={logQuery}
-                  onChange={(e) => setLogQuery(e.target.value)}
+                  onChange={(e) => {
+                    setLogQuery(e.target.value);
+                    setLogPage(1);
+                  }}
                   onKeyDown={(e) => e.key === 'Enter' && void loadLogs()}
                   placeholder="Search admin, target, detail..."
                   className="pl-8 pr-3 py-1.5 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-900 dark:text-neutral-100 w-52"
@@ -596,7 +622,10 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
               </div>
               <select
                 value={logActionFilter}
-                onChange={(e) => setLogActionFilter(e.target.value)}
+                onChange={(e) => {
+                  setLogActionFilter(e.target.value);
+                  setLogPage(1);
+                }}
                 className="px-2.5 py-1.5 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-900 dark:text-neutral-100"
               >
                 {LOG_ACTION_OPTIONS.map((opt) => (
@@ -661,6 +690,18 @@ export const AdminGovernanceView: React.FC<AdminGovernanceViewProps> = ({
               </tbody>
             </table>
           </div>
+          <AdminPagination
+            page={logPage}
+            pageSize={logPageSize}
+            total={logTotal}
+            totalPages={logTotalPages}
+            loading={logsLoading}
+            onPageChange={setLogPage}
+            onPageSizeChange={(next) => {
+              setLogPageSize(next);
+              setLogPage(1);
+            }}
+          />
         </div>
       )}
 

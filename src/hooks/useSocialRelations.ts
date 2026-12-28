@@ -7,6 +7,7 @@ import {
   blockUserFs,
   cancelFriendRequestFs,
   fetchPublicProfileFs,
+  fetchRelationStatusFs,
   removeFriendFs,
   respondFriendRequestFs,
   sendFriendRequestFs,
@@ -191,6 +192,54 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         () => {}
       );
 
+      const fallbackSyncRequests = (replaceRequests = false) => {
+        void fetchFriendRequestsApi()
+          .then((reqData) => {
+            if (!reqData) return;
+            const confirmedFriends = new Set(reqData.friendIds);
+            if (confirmedFriends.size > 0) {
+              setFriendsSet((prev) => {
+                let changed = false;
+                const next = new Set(prev);
+                confirmedFriends.forEach((fid) => {
+                  if (!next.has(fid)) {
+                    next.add(fid);
+                    changed = true;
+                  }
+                });
+                return changed ? next : prev;
+              });
+            }
+            if (replaceRequests) {
+              setSentRequestsSet(new Set(reqData.outgoingIds));
+              setIncomingRequests(reqData.incoming);
+              setReceivedRequestsSet(new Set(reqData.incoming.map((r) => r.requesterId)));
+            } else if (confirmedFriends.size > 0) {
+              setSentRequestsSet((prev) => {
+                let changed = false;
+                const next = new Set(prev);
+                confirmedFriends.forEach((fid) => {
+                  if (next.delete(fid)) changed = true;
+                });
+                return changed ? next : prev;
+              });
+              setReceivedRequestsSet((prev) => {
+                let changed = false;
+                const next = new Set(prev);
+                confirmedFriends.forEach((fid) => {
+                  if (next.delete(fid)) changed = true;
+                });
+                return changed ? next : prev;
+              });
+              setIncomingRequests((prev) => {
+                const filtered = prev.filter((item) => !confirmedFriends.has(item.requesterId));
+                return filtered.length === prev.length ? prev : filtered;
+              });
+            }
+          })
+          .catch(() => {});
+      };
+
       const unsubFriends = onSnapshot(
         qFriends,
         (snap) => {
@@ -203,8 +252,33 @@ export function useSocialRelations(currentProfile?: Profile | null) {
             }
           });
           setFriendsSet(ids);
+          if (ids.size > 0) {
+            setSentRequestsSet((prev) => {
+              let changed = false;
+              const next = new Set(prev);
+              ids.forEach((fid) => {
+                if (next.delete(fid)) changed = true;
+              });
+              return changed ? next : prev;
+            });
+            setReceivedRequestsSet((prev) => {
+              let changed = false;
+              const next = new Set(prev);
+              ids.forEach((fid) => {
+                if (next.delete(fid)) changed = true;
+              });
+              return changed ? next : prev;
+            });
+            setIncomingRequests((prev) => {
+              const filtered = prev.filter((item) => !ids.has(item.requesterId));
+              return filtered.length === prev.length ? prev : filtered;
+            });
+          }
         },
-        () => {}
+        (err) => {
+          console.warn('[SocialRelations] friends listener failed, syncing fallback:', err?.message || err);
+          fallbackSyncRequests(true);
+        }
       );
 
       const unsubReqOut = onSnapshot(
@@ -217,7 +291,10 @@ export function useSocialRelations(currentProfile?: Profile | null) {
           });
           setSentRequestsSet(ids);
         },
-        () => {}
+        (err) => {
+          console.warn('[SocialRelations] outgoing requests listener failed, syncing fallback:', err?.message || err);
+          fallbackSyncRequests(true);
+        }
       );
 
       const unsubReqIn = onSnapshot(
@@ -292,8 +369,57 @@ export function useSocialRelations(currentProfile?: Profile | null) {
         () => {}
       );
 
+      const handleFriendAccepted = (ev: Event) => {
+        const peerId = (ev as CustomEvent<{ userId?: string }>)?.detail?.userId;
+        if (!peerId || peerId === currentUserId) {
+          fallbackSyncRequests();
+          return;
+        }
+        void fetchRelationStatusFs(currentUserId, peerId)
+          .then((status) => {
+            if (status.isFriend) {
+              setFriendsSet((prev) => new Set([...prev, peerId]));
+              setSentRequestsSet((prev) => {
+                const next = new Set(prev);
+                next.delete(peerId);
+                return next;
+              });
+              setReceivedRequestsSet((prev) => {
+                const next = new Set(prev);
+                next.delete(peerId);
+                return next;
+              });
+              setIncomingRequests((prev) => prev.filter((item) => item.requesterId !== peerId));
+              window.dispatchEvent(
+                new CustomEvent('liveconnect:conversation-unlocked', {
+                  detail: {
+                    targetUserId: peerId,
+                    conversationId: getDeterministicDirectConvId(currentUserId, peerId),
+                  },
+                })
+              );
+            } else {
+              fallbackSyncRequests();
+            }
+          })
+          .catch(() => fallbackSyncRequests());
+      };
+
+      const handleResumeSync = () => {
+        if (typeof document === 'undefined' || !document.hidden) {
+          fallbackSyncRequests();
+        }
+      };
+
+      window.addEventListener('liveconnect:friend-accepted', handleFriendAccepted);
+      window.addEventListener('online', handleResumeSync);
+      document.addEventListener('visibilitychange', handleResumeSync);
+
       setLoading(false);
       return () => {
+        window.removeEventListener('liveconnect:friend-accepted', handleFriendAccepted);
+        window.removeEventListener('online', handleResumeSync);
+        document.removeEventListener('visibilitychange', handleResumeSync);
         unsubByMe();
         unsubByThem();
         unsubFriends();
@@ -303,6 +429,23 @@ export function useSocialRelations(currentProfile?: Profile | null) {
     }
 
     void fetchRelations();
+
+    const handleApiFriendAccepted = () => {
+      void fetchRelations();
+    };
+    const handleApiResumeSync = () => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        void fetchRelations();
+      }
+    };
+    window.addEventListener('liveconnect:friend-accepted', handleApiFriendAccepted);
+    window.addEventListener('online', handleApiResumeSync);
+    document.addEventListener('visibilitychange', handleApiResumeSync);
+    return () => {
+      window.removeEventListener('liveconnect:friend-accepted', handleApiFriendAccepted);
+      window.removeEventListener('online', handleApiResumeSync);
+      document.removeEventListener('visibilitychange', handleApiResumeSync);
+    };
   }, [currentUserId, firebaseUid, fetchRelations]);
 
   const isBlockedByMe = useCallback(

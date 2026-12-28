@@ -1417,13 +1417,155 @@ export const CHAT_THEME_MAP: Record<string, ChatThemeConfig> = Object.fromEntrie
   CHAT_THEMES.map((theme) => [theme.id, theme])
 );
 
+export interface CustomChatThemeInput {
+  id: string;
+  name: string;
+  group: 'solid' | 'gradient' | 'pattern';
+  primaryColor: string;
+  secondaryColor?: string;
+  lightFeedBg: string;
+  darkFeedBg: string;
+  pattern?: ChatThemePatternKey;
+  forcesDarkFeed?: boolean;
+  enabled?: boolean;
+}
+
+const CUSTOM_THEME_ID_REGEX = /^custom_[a-z0-9_]{2,40}$/;
+const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+let runtimeCustomThemes: Array<ChatThemeConfig & { isCustom?: boolean; enabled?: boolean }> = [];
+let runtimeDisabledThemeIds = new Set<string>();
+const themeRegistryListeners = new Set<() => void>();
+
+function notifyThemeRegistry() {
+  themeRegistryListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {}
+  });
+}
+
+export function subscribeChatThemesRegistry(listener: () => void): () => void {
+  themeRegistryListeners.add(listener);
+  return () => {
+    themeRegistryListeners.delete(listener);
+  };
+}
+
+function isLightHexColor(hex: string): boolean {
+  const h = hex.replace('#', '');
+  if (h.length !== 6) return false;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 > 186;
+}
+
+export function buildCustomChatThemeConfig(input: CustomChatThemeInput): (ChatThemeConfig & { isCustom: true; enabled: boolean }) | null {
+  const id = String(input?.id || '').trim().toLowerCase();
+  const name = String(input?.name || '').trim().slice(0, 40);
+  if (!CUSTOM_THEME_ID_REGEX.test(id) || !name) return null;
+  const primary = HEX_COLOR_REGEX.test(String(input.primaryColor || '')) ? input.primaryColor : '#2563EB';
+  const secondary = HEX_COLOR_REGEX.test(String(input.secondaryColor || '')) ? input.secondaryColor! : primary;
+  const lightFeedBg = HEX_COLOR_REGEX.test(String(input.lightFeedBg || '')) ? input.lightFeedBg : '#F8FAFC';
+  const darkFeedBg = HEX_COLOR_REGEX.test(String(input.darkFeedBg || '')) ? input.darkFeedBg : '#0F172A';
+  const group: ChatThemeGroup =
+    input.group === 'gradient' ? 'gradient' : input.group === 'pattern' ? 'pattern' : 'solid';
+  const isGradient = group === 'gradient' && secondary !== primary;
+  const sentBg = isGradient ? `linear-gradient(135deg, ${primary} 0%, ${secondary} 100%)` : primary;
+  const darkText = isLightHexColor(primary);
+  const textColor = darkText ? '#111827' : '#FFFFFF';
+  const subtextColor = darkText ? 'rgba(17, 24, 39, 0.72)' : 'rgba(255, 255, 255, 0.88)';
+  const quoteBg = darkText ? 'rgba(255, 255, 255, 0.45)' : 'rgba(0, 0, 0, 0.16)';
+  const pattern: ChatThemePatternKey =
+    group === 'pattern' && input.pattern && input.pattern !== 'none' ? input.pattern : 'none';
+
+  const makePalette = (feedBg: string, isDark: boolean): ChatThemePalette => ({
+    feedBg,
+    ...(isGradient ? { feedGradient: `linear-gradient(180deg, ${feedBg} 0%, ${feedBg} 100%)` } : {}),
+    ...(pattern !== 'none'
+      ? {
+          patternColor: isDark ? '#CBD5E1' : primary,
+          patternOpacity: isDark ? 0.14 : 0.16,
+        }
+      : {}),
+    sentBubbleBg: sentBg,
+    sentBubbleBorder: primary,
+    sentTextColor: textColor,
+    sentSubtextColor: subtextColor,
+    sentQuoteBg: quoteBg,
+    sentQuoteBorder: darkText ? '#111827' : 'rgba(255,255,255,0.6)',
+    sentAudioBtnBg: darkText ? '#111827' : '#FFFFFF',
+    sentAudioBtnText: darkText ? '#FFFFFF' : primary,
+    sentAudioTrackEmpty: darkText ? 'rgba(17, 24, 39, 0.25)' : 'rgba(255, 255, 255, 0.42)',
+    sentAudioTrackFilled: darkText ? '#111827' : '#FFFFFF',
+  });
+
+  return {
+    id: id as ChatThemeId,
+    name,
+    labelKey: `theme.${id}`,
+    group,
+    pattern,
+    animation: 'none',
+    swatchBackground: sentBg,
+    forcesDarkFeed: Boolean(input.forcesDarkFeed),
+    light: makePalette(lightFeedBg, false),
+    dark: makePalette(darkFeedBg, true),
+    isCustom: true,
+    enabled: input.enabled !== false,
+  };
+}
+
+export function applyRuntimeChatThemes(payload?: {
+  customThemes?: CustomChatThemeInput[];
+  disabledThemeIds?: string[];
+} | null) {
+  const customList: Array<ChatThemeConfig & { isCustom?: boolean; enabled?: boolean }> = [];
+  if (Array.isArray(payload?.customThemes)) {
+    for (const raw of payload.customThemes) {
+      const built = buildCustomChatThemeConfig(raw);
+      if (built) customList.push(built);
+    }
+  }
+  runtimeCustomThemes = customList;
+  runtimeDisabledThemeIds = new Set(
+    Array.isArray(payload?.disabledThemeIds)
+      ? payload.disabledThemeIds.filter((id) => typeof id === 'string' && id !== 'default')
+      : []
+  );
+  notifyThemeRegistry();
+}
+
+export function getAllChatThemes(): Array<ChatThemeConfig & { isCustom?: boolean; enabled?: boolean }> {
+  return [...CHAT_THEMES, ...runtimeCustomThemes];
+}
+
+export function getAvailableChatThemes(): ChatThemeConfig[] {
+  return getAllChatThemes().filter((t) => {
+    if (t.id === 'default') return true;
+    if (runtimeDisabledThemeIds.has(t.id)) return false;
+    if (t.enabled === false) return false;
+    return true;
+  });
+}
+
+export function getDisabledChatThemeIds(): string[] {
+  return Array.from(runtimeDisabledThemeIds);
+}
+
 export function isValidChatThemeId(themeId: unknown): themeId is ChatThemeId {
-  return typeof themeId === 'string' && CHAT_THEME_ID_SET.has(themeId);
+  if (typeof themeId !== 'string') return false;
+  if (CHAT_THEME_ID_SET.has(themeId)) return true;
+  if (CUSTOM_THEME_ID_REGEX.test(themeId)) return true;
+  return false;
 }
 
 export function getChatTheme(themeId?: string | null): ChatThemeConfig {
-  if (themeId && CHAT_THEME_MAP[themeId]) {
-    return CHAT_THEME_MAP[themeId];
+  if (themeId) {
+    if (CHAT_THEME_MAP[themeId]) return CHAT_THEME_MAP[themeId];
+    const customMatch = runtimeCustomThemes.find((t) => t.id === themeId);
+    if (customMatch) return customMatch;
   }
   return CHAT_THEMES[0];
 }

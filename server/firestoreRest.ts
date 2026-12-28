@@ -253,15 +253,18 @@ export async function fsRestDeleteDoc(
   }
 }
 
-export async function fsRestRunStructuredQuery(
+export async function fsRestRunStructuredQueryResult(
   idToken: string | null | undefined,
   collectionId: string,
   fieldPath: string,
   value: any,
-  limit = 1000
-): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  limit = 1000,
+  op: 'EQUAL' | 'ARRAY_CONTAINS' = 'EQUAL'
+): Promise<{ ok: boolean; status: number; docs: Array<{ id: string; data: Record<string, any> }> }> {
   const cfg = getFirestoreConfig();
-  if (!cfg || !idToken || idToken.split('.').length !== 3) return [];
+  if (!cfg || !idToken || idToken.split('.').length !== 3) {
+    return { ok: false, status: 0, docs: [] };
+  }
   try {
     const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
     const resp = await fetch(queryUrl, {
@@ -277,7 +280,7 @@ export async function fsRestRunStructuredQuery(
           where: {
             fieldFilter: {
               field: { fieldPath },
-              op: 'EQUAL',
+              op,
               value: toFsValue(value),
             },
           },
@@ -285,16 +288,36 @@ export async function fsRestRunStructuredQuery(
         },
       }),
     });
-    if (!resp.ok) return [];
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      console.warn(
+        `[FirestoreRest] QUERY failed (${resp.status}) on ${collectionId}.${fieldPath} (${op}): ${errBody.slice(0, 200)}`
+      );
+      return { ok: false, status: resp.status, docs: [] };
+    }
     const rows = (await resp.json()) as Array<{ document?: any }>;
-    if (!Array.isArray(rows)) return [];
-    return rows
+    if (!Array.isArray(rows)) return { ok: true, status: resp.status, docs: [] };
+    const docs = rows
       .map((r) => (r?.document ? parseFsDoc(r.document) : null))
       .filter(Boolean)
       .map((d) => ({ id: d!.id, data: d!.data }));
-  } catch {
-    return [];
+    return { ok: true, status: resp.status, docs };
+  } catch (err: any) {
+    console.warn(`[FirestoreRest] QUERY error on ${collectionId}.${fieldPath}:`, err?.message || err);
+    return { ok: false, status: 0, docs: [] };
   }
+}
+
+export async function fsRestRunStructuredQuery(
+  idToken: string | null | undefined,
+  collectionId: string,
+  fieldPath: string,
+  value: any,
+  limit = 1000,
+  op: 'EQUAL' | 'ARRAY_CONTAINS' = 'EQUAL'
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const res = await fsRestRunStructuredQueryResult(idToken, collectionId, fieldPath, value, limit, op);
+  return res.docs;
 }
 
 export async function fsRestListAllCollection(

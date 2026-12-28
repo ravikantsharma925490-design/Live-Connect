@@ -90,6 +90,11 @@ export function useNotifications(
                 notif.type === 'friend_request' || notif.type === 'friend_accepted'
                   ? 'friend'
                   : 'message';
+              if (notif.type === 'friend_accepted' && notif.actor_id && typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('liveconnect:friend-accepted', { detail: { userId: notif.actor_id } })
+                );
+              }
               notificationService.sendNotification({
                 title: notif.title || 'LiveConnect Notification',
                 body: notif.message || 'You have a new update',
@@ -178,6 +183,11 @@ export function useNotifications(
                   notif.type === 'friend_request' || notif.type === 'friend_accepted'
                     ? 'friend'
                     : 'message';
+                if (notif.type === 'friend_accepted' && notif.actor_id && typeof window !== 'undefined') {
+                  window.dispatchEvent(
+                    new CustomEvent('liveconnect:friend-accepted', { detail: { userId: notif.actor_id } })
+                  );
+                }
                 notificationService.sendNotification({
                   title: notif.title || 'LiveConnect Notification',
                   body: notif.message || 'You have a new update',

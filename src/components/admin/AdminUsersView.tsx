@@ -19,6 +19,7 @@ import {
 import { adminApi, AdminPermissions, AdminRole } from '@/src/lib/admin/adminApi';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { UserAvatar } from '@/src/components/ui/UserAvatar';
+import { AdminPagination } from './AdminPagination';
 import { cn } from '@/src/lib/utils';
 
 interface AdminUsersViewProps {
@@ -30,9 +31,22 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [verifiedFilter, setVerifiedFilter] = useState('all');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [totalUsers, setTotalUsers] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Bulk selection state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkAction, setBulkAction] = useState<
+    'verify' | 'unverify' | 'warn' | 'suspend' | 'restore' | 'force_logout' | 'delete'
+  >('verify');
+  const [bulkReason, setBulkReason] = useState('');
+  const [bulkSuspendDays, setBulkSuspendDays] = useState('7');
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   // User detail modal
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
@@ -48,26 +62,38 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
   const [revealedPhone, setRevealedPhone] = useState<string | null>(null);
   const [revealingPhone, setRevealingPhone] = useState(false);
 
-  const fetchUsers = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await adminApi.getUsers({
-        q: query.trim() || undefined,
-        status: statusFilter !== 'all' ? statusFilter : undefined,
-        verified: verifiedFilter !== 'all' ? verifiedFilter : undefined,
-      });
-      setUsers(res.users || []);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load users.');
-    } finally {
-      setLoading(false);
-    }
-  }, [query, statusFilter, verifiedFilter]);
+  const canBulk = Boolean(permissions.usersManage || permissions.reports);
+  const isSuperAdmin = adminRole === 'super_admin';
+
+  const fetchUsers = useCallback(
+    async (forceRefresh = false) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await adminApi.getUsers({
+          q: query.trim() || undefined,
+          status: statusFilter !== 'all' ? statusFilter : undefined,
+          verified: verifiedFilter !== 'all' ? verifiedFilter : undefined,
+          page,
+          limit: pageSize,
+          refresh: forceRefresh,
+        });
+        setUsers(res.users || []);
+        setTotalUsers(Number(res.total ?? (res.users || []).length));
+        setTotalPages(Number(res.totalPages ?? 1));
+        setSelectedIds(new Set());
+      } catch (err: any) {
+        setError(err?.message || 'Failed to load users.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [query, statusFilter, verifiedFilter, page, pageSize]
+  );
 
   useEffect(() => {
     const t = setTimeout(() => {
-      void fetchUsers();
+      void fetchUsers(false);
     }, 200);
     return () => clearTimeout(t);
   }, [fetchUsers]);
@@ -189,6 +215,70 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
     }
   };
 
+  const handleRemoveWarning = async (warningId: string) => {
+    if (!selectedUserId || !isSuperAdmin || busy) return;
+    setBusy(`delwarn_${warningId}`);
+    setError(null);
+    try {
+      await adminApi.removeWarning(warningId);
+      notify('Warning removed and strike count updated.');
+      await openDetail(selectedUserId);
+      await fetchUsers(false);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to remove warning.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleSelectUser = (userId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(userId)) next.delete(userId);
+      else if (next.size < 50) next.add(userId);
+      return next;
+    });
+  };
+
+  const allPageSelected = users.length > 0 && users.every((u) => selectedIds.has(u.id));
+  const toggleSelectAllPage = () => {
+    if (allPageSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(users.slice(0, 50).map((u) => u.id)));
+    }
+  };
+
+  const handleBulkSubmit = async () => {
+    if (selectedIds.size === 0 || bulkBusy) return;
+    if ((bulkAction === 'warn' || bulkAction === 'suspend') && !bulkReason.trim()) {
+      setError('Please enter a reason for bulk warn or suspend.');
+      return;
+    }
+    setBulkBusy(true);
+    setError(null);
+    try {
+      const res = await adminApi.bulkUserAction({
+        userIds: Array.from(selectedIds),
+        action: bulkAction,
+        reason: bulkReason.trim() || undefined,
+        durationDays: bulkAction === 'suspend' ? Number(bulkSuspendDays || 7) : undefined,
+      });
+      notify(
+        `Bulk ${bulkAction.replace('_', ' ')} done: ${res.affected} updated${
+          res.skipped > 0 ? `, ${res.skipped} skipped` : ''
+        }.`
+      );
+      setBulkReason('');
+      setSelectedIds(new Set());
+      await fetchUsers(false);
+    } catch (err: any) {
+      setError(err?.message || 'Bulk action failed.');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const statusBadge = (status: string) => {
     if (status === 'active') return 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400';
     if (status === 'suspended') return 'bg-amber-500/10 text-amber-700 dark:text-amber-400';
@@ -201,15 +291,15 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Users ({users.length})
+            Users ({totalUsers.toLocaleString()})
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Search by name, @username, email, or phone number
+            Search by name, @username, email, or phone number · Select up to 50 for bulk actions
           </p>
         </div>
         <button
           type="button"
-          onClick={() => void fetchUsers()}
+          onClick={() => void fetchUsers(true)}
           className="self-start sm:self-auto px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
         >
           <RefreshCw className={cn('w-3.5 h-3.5', loading && 'animate-spin')} />
@@ -235,7 +325,10 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
           <input
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setPage(1);
+            }}
             placeholder="Search name, @username, email, phone..."
             className="w-full ps-10 pr-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
           />
@@ -243,7 +336,10 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
 
         <select
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
+          onChange={(e) => {
+            setStatusFilter(e.target.value);
+            setPage(1);
+          }}
           className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200"
         >
           <option value="all">All Statuses</option>
@@ -255,7 +351,10 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
 
         <select
           value={verifiedFilter}
-          onChange={(e) => setVerifiedFilter(e.target.value)}
+          onChange={(e) => {
+            setVerifiedFilter(e.target.value);
+            setPage(1);
+          }}
           className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200"
         >
           <option value="all">All Users</option>
@@ -263,6 +362,71 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
           <option value="unverified">Unverified</option>
         </select>
       </div>
+
+      {/* Bulk Action Bar */}
+      {canBulk && selectedIds.size > 0 && (
+        <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 text-xs font-bold text-blue-800 dark:text-blue-200">
+            <span>{selectedIds.size} user(s) selected</span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={bulkAction}
+              onChange={(e) => setBulkAction(e.target.value as any)}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-xs font-semibold text-slate-800 dark:text-slate-100"
+            >
+              <option value="verify">Give Blue Badge</option>
+              <option value="unverify">Remove Blue Badge</option>
+              <option value="warn">Send Warning</option>
+              <option value="suspend">Suspend</option>
+              <option value="restore">Restore / Unban</option>
+              {isSuperAdmin && <option value="force_logout">Force Logout</option>}
+              {isSuperAdmin && <option value="delete">Delete Permanently</option>}
+            </select>
+            {bulkAction === 'suspend' && (
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={bulkSuspendDays}
+                onChange={(e) => setBulkSuspendDays(e.target.value)}
+                placeholder="Days"
+                className="w-20 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-xs tabular-nums"
+              />
+            )}
+            {(bulkAction === 'warn' || bulkAction === 'suspend' || bulkAction === 'delete') && (
+              <input
+                type="text"
+                value={bulkReason}
+                onChange={(e) => setBulkReason(e.target.value)}
+                placeholder="Reason (required for warn/suspend)"
+                className="w-52 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-xs"
+              />
+            )}
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkSubmit()}
+              className={cn(
+                'px-3.5 py-1.5 rounded-lg text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50',
+                bulkAction === 'delete'
+                  ? 'bg-rose-600 hover:bg-rose-700'
+                  : 'bg-blue-600 hover:bg-blue-700'
+              )}
+            >
+              {bulkBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Apply to {selectedIds.size}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Users Table */}
       <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -277,6 +441,17 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-950/40">
+                  {canBulk && (
+                    <th className="py-2.5 ps-4 pe-1 w-9">
+                      <input
+                        type="checkbox"
+                        checked={allPageSelected}
+                        onChange={toggleSelectAllPage}
+                        aria-label="Select all users on page"
+                        className="rounded border-slate-300 dark:border-slate-700 cursor-pointer accent-blue-600"
+                      />
+                    </th>
+                  )}
                   <th className="py-2.5 px-4 text-start font-semibold">User</th>
                   <th className="py-2.5 px-3 text-start font-semibold hidden md:table-cell">Contact</th>
                   <th className="py-2.5 px-3 text-start font-semibold">Status</th>
@@ -286,69 +461,104 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {users.map((u) => (
-                  <tr
-                    key={u.id}
-                    onClick={() => void openDetail(u.id)}
-                    className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer transition-colors"
-                  >
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <UserAvatar
-                          src={u.avatarUrl}
-                          name={u.displayName || u.username}
-                          id={u.id}
-                          className="w-8 h-8 rounded-lg shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
-                            <span className="truncate max-w-[160px]">{u.displayName}</span>
-                            {u.isVerified && <VerifiedBadge size="xs" />}
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-400 truncate max-w-[160px]">
-                            @{u.username}
+                {users.map((u) => {
+                  const isChecked = selectedIds.has(u.id);
+                  return (
+                    <tr
+                      key={u.id}
+                      onClick={() => void openDetail(u.id)}
+                      className={cn(
+                        'hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer transition-colors',
+                        isChecked && 'bg-blue-50/50 dark:bg-blue-950/25'
+                      )}
+                    >
+                      {canBulk && (
+                        <td
+                          className="py-3 ps-4 pe-1 w-9"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSelectUser(u.id);
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => {}}
+                            aria-label={`Select ${u.username || u.displayName}`}
+                            className="rounded border-slate-300 dark:border-slate-700 cursor-pointer accent-blue-600"
+                          />
+                        </td>
+                      )}
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <UserAvatar
+                            src={u.avatarUrl}
+                            name={u.displayName || u.username}
+                            id={u.id}
+                            className="w-8 h-8 rounded-lg shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                              <span className="truncate max-w-[160px]">{u.displayName}</span>
+                              {u.isVerified && <VerifiedBadge size="xs" />}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-400 truncate max-w-[160px]">
+                              @{u.username}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 hidden md:table-cell text-slate-600 dark:text-slate-300">
-                      <div className="truncate max-w-[200px]">{u.email || '—'}</div>
-                      {u.phone && <div className="text-[11px] text-slate-400">{u.phone}</div>}
-                    </td>
-                    <td className="py-3 px-3">
-                      <span
-                        className={cn(
-                          'inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase',
-                          statusBadge(u.status)
-                        )}
-                      >
-                        {u.status === 'disabled' ? 'banned' : u.status}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-end hidden sm:table-cell tabular-nums font-semibold text-slate-700 dark:text-slate-300">
-                      {u.warningsCount ?? 0}
-                    </td>
-                    <td className="py-3 px-3 text-end hidden lg:table-cell text-slate-400 tabular-nums">
-                      {u.createdAt ? new Date(u.createdAt).toLocaleDateString() : '—'}
-                    </td>
-                    <td className="py-3 px-4 text-end">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void openDetail(u.id);
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-600 hover:text-white text-[11px] font-semibold cursor-pointer transition-colors"
-                      >
-                        Manage
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-3 px-3 hidden md:table-cell text-slate-600 dark:text-slate-300">
+                        <div className="truncate max-w-[200px]">{u.email || '—'}</div>
+                        {u.phone && <div className="text-[11px] text-slate-400">{u.phone}</div>}
+                      </td>
+                      <td className="py-3 px-3">
+                        <span
+                          className={cn(
+                            'inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase',
+                            statusBadge(u.status)
+                          )}
+                        >
+                          {u.status === 'disabled' ? 'banned' : u.status}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-end hidden sm:table-cell tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                        {u.warningsCount ?? 0}
+                      </td>
+                      <td className="py-3 px-3 text-end hidden lg:table-cell text-slate-400 tabular-nums">
+                        {u.createdAt ? new Date(u.createdAt).toLocaleDateString() : '—'}
+                      </td>
+                      <td className="py-3 px-4 text-end">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openDetail(u.id);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-600 hover:text-white text-[11px] font-semibold cursor-pointer transition-colors"
+                        >
+                          Manage
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
+        <AdminPagination
+          page={page}
+          pageSize={pageSize}
+          total={totalUsers}
+          totalPages={totalPages}
+          loading={loading}
+          onPageChange={setPage}
+          onPageSizeChange={(next) => {
+            setPageSize(next);
+            setPage(1);
+          }}
+        />
       </div>
 
       {/* User Detail Modal */}
@@ -690,23 +900,78 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ permissions, adm
                     </div>
                   )}
 
-                  {/* Warnings History */}
+                  {/* Warnings History with Super Admin Remove Button */}
                   {(detail.warnings || []).length > 0 && (
                     <div className="space-y-2">
                       <h5 className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                        Recent Warnings
+                        Warnings History ({detail.warnings.length})
                       </h5>
                       <div className="space-y-1.5">
-                        {detail.warnings.slice(0, 8).map((w: any) => (
+                        {detail.warnings.map((w: any, idx: number) => (
                           <div
                             key={w.id}
                             className="p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/60 dark:border-amber-900/50 text-xs flex items-center justify-between gap-2"
                           >
-                            <span className="text-slate-800 dark:text-slate-200">
-                              #{w.strikeNumber}: {w.reason}
-                            </span>
+                            <div className="min-w-0">
+                              <span className="text-slate-800 dark:text-slate-200 break-words">
+                                #{w.strikeNumber ?? detail.warnings.length - idx}: {w.reason}
+                              </span>
+                              <div className="text-[10px] text-slate-400 tabular-nums mt-0.5">
+                                {w.createdAt ? new Date(w.createdAt).toLocaleString() : '—'}
+                              </div>
+                            </div>
+                            {isSuperAdmin && (
+                              <button
+                                type="button"
+                                disabled={Boolean(busy)}
+                                onClick={() => void handleRemoveWarning(w.id)}
+                                className="px-2 py-1 rounded-md bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                                title="Remove warning"
+                              >
+                                {busy === `delwarn_${w.id}` ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3 h-3" />
+                                )}
+                                <span>Remove</span>
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Ban & Moderation History */}
+                  {(detail.bans || []).length > 0 && (
+                    <div className="space-y-2">
+                      <h5 className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                        Moderation & Ban History ({detail.bans.length})
+                      </h5>
+                      <div className="space-y-1.5">
+                        {detail.bans.slice(0, 12).map((b: any) => (
+                          <div
+                            key={b.id}
+                            className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs flex items-start justify-between gap-2"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px] font-bold uppercase text-slate-700 dark:text-slate-200">
+                                  {b.action_type || b.action}
+                                </span>
+                                <span className="text-[11px] text-slate-500">
+                                  → {b.status_applied === 'disabled' ? 'banned' : b.status_applied}
+                                </span>
+                                {b.is_active && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 text-[10px] font-bold uppercase">
+                                    Active
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-slate-700 dark:text-slate-200 break-words">{b.reason}</p>
+                            </div>
                             <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
-                              {new Date(w.createdAt).toLocaleDateString()}
+                              {b.created_at ? new Date(b.created_at).toLocaleDateString() : '—'}
                             </span>
                           </div>
                         ))}

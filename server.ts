@@ -91,6 +91,12 @@ import {
   validateCloudinaryFileSize,
   CloudinaryMediaCategory,
 } from './server/cloudinaryService';
+import {
+  extractB2KeyFromRef,
+  isB2AssetRef,
+  isB2Configured,
+  streamB2FileToResponse,
+} from './server/b2Service';
 import { createFamilyRouter } from './server/familyRoutes';
 import { createAdminRouter, FirebaseJwtClaims } from './server/adminRoutes';
 import {
@@ -99,6 +105,7 @@ import {
   fsRestSetOrPatchDoc,
   fsRestDeleteDoc,
   fsRestRunStructuredQuery,
+  fsRestRunStructuredQueryResult,
   fsRestListCollection,
 } from './server/firestoreRest';
 import {
@@ -1977,6 +1984,17 @@ function extractCloudinaryPublicIdFromRow(row: any): { publicId: string | null; 
       ? 'raw'
       : 'image';
 
+  if (!cPublicId && row?.b2_file_id) {
+    const rawB2 = String(row.b2_file_id).trim();
+    if (rawB2.startsWith('b2:') || rawB2.includes('/')) {
+      const b2Key = extractB2KeyFromRef(rawB2);
+      if (b2Key) cPublicId = `b2:${b2Key}`;
+    }
+  }
+  if (!cPublicId && content.includes('/api/b2/file/')) {
+    const b2Key = extractB2KeyFromRef(content);
+    if (b2Key) cPublicId = `b2:${b2Key}`;
+  }
   if (!cPublicId && content.includes('cloudinary.com')) {
     const parts = content.split('/upload/');
     if (parts[1]) {
@@ -4610,6 +4628,7 @@ app.post('/api/auth/update-profile', async (req, res) => {
       const oldAvatarMeta = extractCloudinaryPublicIdFromRow({
         media_type: 'image',
         cloudinary_public_id: existing?.cloudinary_public_id || null,
+        b2_file_id: existing?.b2_file_id || null,
         content: existing?.avatar_url || '',
       });
       if (oldAvatarMeta.publicId && oldAvatarMeta.publicId !== profile.cloudinary_public_id) {
@@ -5913,8 +5932,10 @@ async function hydrateAppConfigFromFirestoreIfNeeded(fbToken?: string | null): P
 
   inFlightAppConfigHydrate = (async () => {
     try {
-      const [fsSettings, fsBannedWords, fsAnnouncements] = await Promise.all([
+      const [fsSettings, fsAppUpdate, fsChatThemes, fsBannedWords, fsAnnouncements] = await Promise.all([
         fsRestGetDoc(fbToken, 'app_config/settings').catch(() => null),
+        fsRestGetDoc(fbToken, 'app_config/app_update').catch(() => null),
+        fsRestGetDoc(fbToken, 'app_config/chat_themes').catch(() => null),
         fsRestListCollection(fbToken, 'banned_words', 250).catch(() => []),
         fsRestListCollection(fbToken, 'announcements', 50).catch(() => []),
       ]);
@@ -5947,6 +5968,45 @@ async function hydrateAppConfigFromFirestoreIfNeeded(fbToken?: string | null): P
         if (fsSettings.warningSuspendDays !== undefined && Number(fsSettings.warningSuspendDays) >= 1) {
           setAppSetting('warning_suspend_days', String(Math.min(365, Math.max(1, Number(fsSettings.warningSuspendDays)))), updatedBy);
         }
+      }
+
+      if (fsAppUpdate && typeof fsAppUpdate === 'object') {
+        const safeUrl = (() => {
+          const raw = String(fsAppUpdate.downloadUrl || '').trim();
+          if (!raw) return '';
+          try {
+            const parsed = new URL(raw);
+            return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : '';
+          } catch {
+            return '';
+          }
+        })();
+        setAppSetting(
+          'app_update_config',
+          JSON.stringify({
+            enabled: Boolean(fsAppUpdate.enabled),
+            title: String(fsAppUpdate.title || 'New Update Available').trim().slice(0, 100),
+            message: String(fsAppUpdate.message || '').trim().slice(0, 600),
+            latestVersion: String(fsAppUpdate.latestVersion || '').trim().slice(0, 40),
+            forceUpdate: Boolean(fsAppUpdate.forceUpdate),
+            downloadUrl: safeUrl,
+            buttonText: String(fsAppUpdate.buttonText || 'Update Now').trim().slice(0, 40),
+          }),
+          String(fsAppUpdate.updatedBy || 'firestore_sync')
+        );
+      }
+
+      if (fsChatThemes && typeof fsChatThemes === 'object') {
+        setAppSetting(
+          'chat_themes_config',
+          JSON.stringify({
+            customThemes: Array.isArray(fsChatThemes.customThemes) ? fsChatThemes.customThemes.slice(0, 30) : [],
+            disabledThemeIds: Array.isArray(fsChatThemes.disabledThemeIds)
+              ? fsChatThemes.disabledThemeIds.filter((id: unknown) => typeof id === 'string' && id !== 'default')
+              : [],
+          }),
+          String(fsChatThemes.updatedBy || 'firestore_sync')
+        );
       }
 
       if (fsBannedWords.length > 0) {
@@ -5991,7 +6051,7 @@ async function hydrateAppConfigFromFirestoreIfNeeded(fbToken?: string | null): P
   await inFlightAppConfigHydrate;
 }
 
-// Public/User App Config (Maintenance mode, banned words, unread warnings, recent announcements)
+// Public/User App Config (Maintenance mode, banned words, unread warnings, recent announcements, update popup, chat themes)
 app.get('/api/app/config', async (req, res) => {
   try {
     const optionalUid = (req as any).authUserId || (await getOptionalAuthUserId(req));
@@ -6010,6 +6070,62 @@ app.get('/api/app/config', async (req, res) => {
     const words = db
       .prepare('SELECT id, word, match_mode as matchMode, action FROM banned_words ORDER BY word_lower ASC')
       .all();
+
+    let appUpdate = {
+      enabled: false,
+      title: 'New Update Available',
+      message: 'A newer version of LiveConnect is ready with performance improvements and bug fixes.',
+      latestVersion: '1.0.0',
+      forceUpdate: false,
+      downloadUrl: '',
+      buttonText: 'Update Now',
+    };
+    try {
+      const rawUpdate = getAppSetting('app_update_config', '');
+      if (rawUpdate) {
+        const parsed = JSON.parse(rawUpdate);
+        if (parsed && typeof parsed === 'object') {
+          const safeUrl = (() => {
+            const raw = String(parsed.downloadUrl || '').trim();
+            if (!raw) return '';
+            try {
+              const u = new URL(raw);
+              return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : '';
+            } catch {
+              return '';
+            }
+          })();
+          appUpdate = {
+            enabled: Boolean(parsed.enabled),
+            title: String(parsed.title || appUpdate.title).trim().slice(0, 100),
+            message: String(parsed.message || appUpdate.message).trim().slice(0, 600),
+            latestVersion: String(parsed.latestVersion || '').trim().slice(0, 40),
+            forceUpdate: Boolean(parsed.forceUpdate),
+            downloadUrl: safeUrl,
+            buttonText: String(parsed.buttonText || appUpdate.buttonText).trim().slice(0, 40),
+          };
+        }
+      }
+    } catch {}
+
+    let chatThemes: { customThemes: any[]; disabledThemeIds: string[] } = {
+      customThemes: [],
+      disabledThemeIds: [],
+    };
+    try {
+      const rawThemes = getAppSetting('chat_themes_config', '');
+      if (rawThemes) {
+        const parsed = JSON.parse(rawThemes);
+        if (parsed && typeof parsed === 'object') {
+          chatThemes = {
+            customThemes: Array.isArray(parsed.customThemes) ? parsed.customThemes.slice(0, 30) : [],
+            disabledThemeIds: Array.isArray(parsed.disabledThemeIds)
+              ? parsed.disabledThemeIds.filter((id: unknown) => typeof id === 'string' && id !== 'default')
+              : [],
+          };
+        }
+      }
+    } catch {}
 
     let unreadWarnings: any[] = [];
     let recentAnnouncements: any[] = [];
@@ -6044,6 +6160,8 @@ app.get('/api/app/config', async (req, res) => {
       officialChatModeratorsEnabled: getAppSetting('official_chat_moderators_enabled', 'false') === 'true',
       socialMediaHandles: getSocialMediaHandles(),
       bannedWords: words,
+      appUpdate,
+      chatThemes,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to load app config' });
@@ -6842,35 +6960,81 @@ async function hydrateFriendsFromFirestoreIfNeeded(
   if (!existingJob) {
     existingJob = (async () => {
       try {
-        const [fA, fB, reqIn, reqOut] = await Promise.all([
-          fsRestRunStructuredQuery(fbToken, 'friends', 'userA', viewerId, 500),
-          fsRestRunStructuredQuery(fbToken, 'friends', 'userB', viewerId, 500),
-          fsRestRunStructuredQuery(fbToken, 'friend_requests', 'targetId', viewerId, 200),
-          fsRestRunStructuredQuery(fbToken, 'friend_requests', 'requesterId', viewerId, 200),
+        const [friendsRes, reqInRes, reqOutRes] = await Promise.all([
+          fsRestRunStructuredQueryResult(fbToken, 'friends', 'userIds', viewerId, 500, 'ARRAY_CONTAINS'),
+          fsRestRunStructuredQueryResult(fbToken, 'friend_requests', 'targetId', viewerId, 200, 'EQUAL'),
+          fsRestRunStructuredQueryResult(fbToken, 'friend_requests', 'requesterId', viewerId, 200, 'EQUAL'),
         ]);
         const nowIso = new Date().toISOString();
         const insertFriend = db.prepare(
           'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at) VALUES (?, ?, ?, ?)'
         );
-        for (const docItem of [...fA, ...fB]) {
-          const d = docItem.data || {};
-          const uA = String(d.userA || '');
-          const uB = String(d.userB || '');
-          if (!uA || !uB || uA === uB) continue;
-          const [a, b] = getFriendPair(uA, uB);
-          insertFriend.run(a, b, String(d.createdBy || a), String(d.createdAt || nowIso));
+        const deletePairReq = db.prepare(
+          'DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
+        );
+        const liveFriendPeers = new Set<string>();
+        if (friendsRes.ok) {
+          for (const docItem of friendsRes.docs) {
+            const d = docItem.data || {};
+            const uA = String(d.userA || '');
+            const uB = String(d.userB || '');
+            if (!uA || !uB || uA === uB) continue;
+            const [a, b] = getFriendPair(uA, uB);
+            insertFriend.run(a, b, String(d.createdBy || a), String(d.createdAt || nowIso));
+            deletePairReq.run(a, b, b, a);
+            const peer = a === viewerId ? b : b === viewerId ? a : '';
+            if (peer) liveFriendPeers.add(peer);
+          }
         }
         const insertReq = db.prepare(
           "INSERT OR IGNORE INTO friend_requests (requester_id, target_id, status, created_at) VALUES (?, ?, 'pending', ?)"
         );
-        for (const docItem of [...reqIn, ...reqOut]) {
+        const liveIncomingIds = new Set<string>();
+        const liveOutgoingIds = new Set<string>();
+        for (const docItem of reqInRes.docs) {
           const d = docItem.data || {};
           const rId = String(d.requesterId || '');
           const tId = String(d.targetId || '');
           if (!rId || !tId || rId === tId) continue;
+          if (friendsRes.ok && liveFriendPeers.has(rId)) continue;
+          liveIncomingIds.add(rId);
           insertReq.run(rId, tId, String(d.createdAt || nowIso));
         }
-        userFriendsHydrateAt.set(viewerId, Date.now());
+        for (const docItem of reqOutRes.docs) {
+          const d = docItem.data || {};
+          const rId = String(d.requesterId || '');
+          const tId = String(d.targetId || '');
+          if (!rId || !tId || rId === tId) continue;
+          if (friendsRes.ok && liveFriendPeers.has(tId)) continue;
+          liveOutgoingIds.add(tId);
+          insertReq.run(rId, tId, String(d.createdAt || nowIso));
+        }
+        // Prune stale SQLite friend_requests when Firestore confirms the live pending set
+        if (friendsRes.ok && reqInRes.ok && reqInRes.docs.length < 200) {
+          const existingIn = db
+            .prepare("SELECT requester_id FROM friend_requests WHERE target_id = ? AND status = 'pending'")
+            .all(viewerId) as { requester_id: string }[];
+          const delIn = db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?');
+          for (const row of existingIn) {
+            if (!liveIncomingIds.has(row.requester_id)) {
+              delIn.run(row.requester_id, viewerId);
+            }
+          }
+        }
+        if (friendsRes.ok && reqOutRes.ok && reqOutRes.docs.length < 200) {
+          const existingOut = db
+            .prepare("SELECT target_id FROM friend_requests WHERE requester_id = ? AND status = 'pending'")
+            .all(viewerId) as { target_id: string }[];
+          const delOut = db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?');
+          for (const row of existingOut) {
+            if (!liveOutgoingIds.has(row.target_id)) {
+              delOut.run(viewerId, row.target_id);
+            }
+          }
+        }
+        if (friendsRes.ok) {
+          userFriendsHydrateAt.set(viewerId, Date.now());
+        }
       } finally {
         inFlightUserFriendsHydrate.delete(viewerId);
       }
@@ -7191,6 +7355,8 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
     db.prepare(
       "INSERT OR IGNORE INTO friend_requests (requester_id, target_id, status, created_at) VALUES (?, ?, 'pending', ?)"
     ).run(authUserId, targetUserId, nowIso);
+    userFriendsHydrateAt.delete(authUserId);
+    userFriendsHydrateAt.delete(targetUserId);
 
     const actorProf = getProfileCachedOrDb(authUserId);
     addNotification(
@@ -7233,6 +7399,8 @@ app.delete('/api/friends/request/:targetId', requireAuth, (req, res) => {
     const targetId = String(req.params.targetId || '').trim();
     if (!targetId) return res.status(400).json({ error: 'targetId is required' });
     db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(authUserId, targetId);
+    userFriendsHydrateAt.delete(authUserId);
+    userFriendsHydrateAt.delete(targetId);
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
     if (fbToken) {
       void fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${targetId}`).catch(() => {});
@@ -7255,6 +7423,8 @@ app.post('/api/friends/requests/:requesterId/respond', requireAuth, async (req, 
 
     if (action === 'reject') {
       db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, authUserId);
+      userFriendsHydrateAt.delete(authUserId);
+      userFriendsHydrateAt.delete(requesterId);
       if (fbToken) {
         void fsRestDeleteDoc(fbToken, `friend_requests/${requesterId}_${authUserId}`).catch(() => {});
       }
@@ -7276,6 +7446,8 @@ app.post('/api/friends/requests/:requesterId/respond', requireAuth, async (req, 
     ).run(a, b, authUserId, nowIso);
     db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, authUserId);
     db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(authUserId, requesterId);
+    userFriendsHydrateAt.delete(authUserId);
+    userFriendsHydrateAt.delete(requesterId);
 
     const convId = ensureDirectFriendConversationInSqlite(authUserId, requesterId, authUserId);
     const actorProf = getProfileCachedOrDb(authUserId);
@@ -7298,6 +7470,7 @@ app.post('/api/friends/requests/:requesterId/respond', requireAuth, async (req, 
         { serverTimestampKeys: ['createdAt'] }
       ).catch(() => {});
       void fsRestDeleteDoc(fbToken, `friend_requests/${requesterId}_${authUserId}`).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${requesterId}`).catch(() => {});
     }
 
     return res.json({ success: true, isFriend: true, conversationId: convId });
@@ -10568,8 +10741,16 @@ app.post('/api/b2/upload', async (req, res) => {
 app.post('/api/b2/delete', async (req, res) => {
   try {
     const { b2_file_id, cloudinary_public_id, resource_type } = req.body || {};
-    const publicId = cloudinary_public_id || b2_file_id;
-    if (!publicId) return res.status(400).json({ error: 'publicId is required' });
+    let publicId = cloudinary_public_id || b2_file_id;
+    if (!publicId || typeof publicId !== 'string') {
+      return res.status(400).json({ error: 'publicId is required' });
+    }
+    publicId = publicId.trim();
+    if (!cloudinary_public_id && b2_file_id && !isB2AssetRef(publicId) && publicId.includes('/')) {
+      const safeKey = extractB2KeyFromRef(publicId);
+      if (!safeKey) return res.status(400).json({ error: 'Invalid B2 file key' });
+      publicId = `b2:${safeKey}`;
+    }
     const success = await deleteAssetFromCloudinary(publicId, resource_type || 'image');
     return res.json({ success, publicId });
   } catch (err: any) {
@@ -10613,10 +10794,10 @@ app.post('/api/cloudinary/delete', async (req, res) => {
   }
 });
 
-app.get('/api/b2/file/*', (req, res) => {
+app.get('/api/b2/file/*', async (req, res) => {
   try {
-    const b2Key = decodeURIComponent(req.params[0] || '');
-    if (!b2Key || b2Key.includes('\0') || b2Key.includes('\\') || b2Key.split('/').includes('..')) {
+    const b2Key = extractB2KeyFromRef(req.params[0] || '');
+    if (!b2Key) {
       return res.status(400).send('Invalid file key');
     }
 
@@ -10628,15 +10809,30 @@ app.get('/api/b2/file/*', (req, res) => {
         return resolved.startsWith(dir + path.sep) ? resolved : null;
       })
       .find((p): p is string => Boolean(p && fs.existsSync(p)));
-    if (!localPath) return res.status(404).send('File not found');
+
+    if (!localPath) {
+      if (isB2Configured()) {
+        const streamStatus = await streamB2FileToResponse(b2Key, req.headers.range, res);
+        if (streamStatus === 'streamed') return;
+        if (streamStatus === 'not_found' || streamStatus === 'not_configured') {
+          return res.status(404).send('File not found');
+        }
+        return res.status(502).send('Failed to stream media from storage');
+      }
+      return res.status(404).send('File not found');
+    }
 
     const stat = fs.statSync(localPath);
     const fileSize = stat.size;
     const range = req.headers.range;
-    let mimeType = 'video/mp4';
-    if (b2Key.endsWith('.mp3')) mimeType = 'audio/mpeg';
+    let mimeType = 'application/octet-stream';
+    if (b2Key.endsWith('.mp4') || b2Key.endsWith('.m4a')) mimeType = 'video/mp4';
+    else if (b2Key.endsWith('.mp3')) mimeType = 'audio/mpeg';
     else if (b2Key.endsWith('.webm')) mimeType = 'video/webm';
+    else if (b2Key.endsWith('.ogg') || b2Key.endsWith('.opus')) mimeType = 'audio/ogg';
+    else if (b2Key.endsWith('.wav')) mimeType = 'audio/wav';
     else if (b2Key.endsWith('.png')) mimeType = 'image/png';
+    else if (b2Key.endsWith('.webp')) mimeType = 'image/webp';
     else if (b2Key.endsWith('.jpg') || b2Key.endsWith('.jpeg')) mimeType = 'image/jpeg';
     else if (b2Key.endsWith('.gif')) mimeType = 'image/gif';
 
@@ -10660,6 +10856,7 @@ app.get('/api/b2/file/*', (req, res) => {
         'Accept-Ranges': 'bytes',
         'Content-Length': chunksize,
         'Content-Type': mimeType,
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'public, max-age=31536000, immutable',
       });
       return fs.createReadStream(localPath, { start, end }).pipe(res);
@@ -10669,6 +10866,7 @@ app.get('/api/b2/file/*', (req, res) => {
       'Content-Length': fileSize,
       'Content-Type': mimeType,
       'Accept-Ranges': 'bytes',
+      'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'public, max-age=31536000, immutable',
     });
     return fs.createReadStream(localPath).pipe(res);
