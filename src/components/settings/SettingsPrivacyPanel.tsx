@@ -11,6 +11,7 @@ import {
   Shield,
   ShieldCheck,
   UserX,
+  Users,
   LifeBuoy,
   HelpCircle,
   Trash2,
@@ -112,6 +113,8 @@ interface SettingsPrivacyPanelProps {
   isPwaInstalled?: boolean;
   canPromptInstall?: boolean;
   onInstallApp?: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
+  friendsCount?: number;
+  onOpenMyFriends?: () => void;
   onSignOut: () => void | Promise<void>;
 }
 
@@ -143,6 +146,8 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
   isPwaInstalled = false,
   canPromptInstall = false,
   onInstallApp,
+  friendsCount = 0,
+  onOpenMyFriends,
   onSignOut,
 }) => {
   const { currentLanguage, t } = useLanguage();
@@ -532,6 +537,35 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                   </div>
                   <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
                 </button>
+
+                {/* Tab: My Friends */}
+                {onOpenMyFriends && (
+                  <button
+                    type="button"
+                    onClick={onOpenMyFriends}
+                    className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="p-2.5 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 shrink-0">
+                        <Users className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
+                            My Friends
+                          </h5>
+                          <span className="text-xs font-semibold text-neutral-500 dark:text-neutral-400 tabular-nums">
+                            · {friendsCount}
+                          </span>
+                        </div>
+                        <p className="text-xs text-neutral-500 truncate">
+                          View friends A to Z, open profile or remove
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                  </button>
+                )}
 
                 {/* Tab: Blocked Accounts */}
                 <button

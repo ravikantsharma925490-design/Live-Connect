@@ -6263,8 +6263,8 @@ app.get('/api/official-chat', requireAuth, (req, res) => {
         updatedAt: row.updated_at,
       }));
 
-    // If user cleared the whole chat and no newer message has arrived since clearedAt, keep hidden
-    const isHidden = Boolean(clearedAt) && visibleMessages.length === 0;
+    // Pinned Official Account remains permanently visible in Chats even when history is cleared
+    const isHidden = false;
     const unreadCount = visibleMessages.filter((m) => {
       const ms = Date.parse(m.createdAt);
       return !Number.isNaN(ms) ? ms > readMs : true;

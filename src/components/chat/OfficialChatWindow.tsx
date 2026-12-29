@@ -218,7 +218,7 @@ export const OfficialChatWindow: React.FC<OfficialChatWindowProps> = ({
     try {
       await onClearChatForMe();
       setConfirmClearChat(false);
-      onBack();
+      flashNotice('ok', 'Official chat history cleared on your side.');
     } finally {
       setBusyAction(false);
     }
@@ -366,11 +366,11 @@ export const OfficialChatWindow: React.FC<OfficialChatWindowProps> = ({
           <button
             type="button"
             onClick={() => setConfirmClearChat(true)}
-            title="Delete Official Chat for me"
+            title="Clear Official Chat history"
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-neutral-600 dark:text-neutral-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
           >
             <Trash2 className="w-4 h-4" />
-            <span className="hidden sm:inline">Delete Chat</span>
+            <span className="hidden sm:inline">Clear Chat</span>
           </button>
         </div>
       </header>
@@ -814,10 +814,10 @@ export const OfficialChatWindow: React.FC<OfficialChatWindowProps> = ({
             </div>
             <div className="text-center space-y-1.5">
               <h3 className="text-base font-bold text-neutral-900 dark:text-neutral-100">
-                Delete LiveConnect Official Chat?
+                Clear LiveConnect Official Chat?
               </h3>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                This clears all current official messages on your side only. If LiveConnect sends a new message later, the chat will reappear with that new message.
+                This clears all current official messages on your side only. LiveConnect Official Account stays pinned in your Chats and new messages will appear normally.
               </p>
             </div>
             <div className="grid grid-cols-2 gap-2 pt-1">
@@ -835,7 +835,7 @@ export const OfficialChatWindow: React.FC<OfficialChatWindowProps> = ({
                 onClick={handleConfirmClearChat}
                 className="py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-md shadow-rose-500/20 transition-all active:scale-95 disabled:opacity-60 cursor-pointer"
               >
-                {busyAction ? 'Deleting...' : 'Delete Chat'}
+                {busyAction ? 'Clearing...' : 'Clear Chat'}
               </button>
             </div>
           </div>

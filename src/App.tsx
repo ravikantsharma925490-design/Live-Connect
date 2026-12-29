@@ -32,6 +32,7 @@ import { QrScannerModal } from '@/src/components/profile/QrScannerModal';
 import { RequestVerificationModal } from '@/src/components/profile/RequestVerificationModal';
 import { SettingsModal } from '@/src/components/settings/SettingsModal';
 import { BlockedUsersModal } from '@/src/components/settings/BlockedUsersModal';
+import { MyFriendsModal } from '@/src/components/settings/MyFriendsModal';
 import { NotificationModal } from '@/src/components/notifications/NotificationModal';
 import { LanguageSelectorModal } from '@/src/components/language/LanguageSelectorModal';
 import { Toast } from '@/src/components/ui/Toast';
@@ -472,6 +473,7 @@ function LiveConnectApp() {
   const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
   const [showAddFriends, setShowAddFriends] = useState(false);
   const [addFriendsInitialRequests, setAddFriendsInitialRequests] = useState(false);
+  const [isMyFriendsOpen, setIsMyFriendsOpen] = useState(false);
   const [isAdSupportModalOpen, setIsAdSupportModalOpen] = useState(false);
 
   useEffect(() => {
@@ -501,12 +503,14 @@ function LiveConnectApp() {
     return conversations.filter((c) => !c.other_member?.id || !socialRelations.isBlocked(c.other_member.id));
   }, [conversations, socialRelations.isBlocked]);
 
+  const visibleFriendIds = useMemo(
+    () => Array.from(socialRelations.friendsSet).filter((id) => !socialRelations.isBlocked(id)),
+    [socialRelations.friendsSet, socialRelations.isBlocked]
+  );
+
   useEffect(() => {
     if (!activeConversationId) return;
     if (activeConversationId === OFFICIAL_CHAT_ID) {
-      if (!officialChat.loading && !officialChat.isVisible) {
-        setActiveConversationId(null);
-      }
       return;
     }
     const activeConv = conversations.find((c) => c.id === activeConversationId);
@@ -518,8 +522,6 @@ function LiveConnectApp() {
     conversations,
     socialRelations.isBlocked,
     setActiveConversationId,
-    officialChat.loading,
-    officialChat.isVisible,
   ]);
 
   const filteredSearchUsers = useCallback(
@@ -1434,6 +1436,8 @@ function LiveConnectApp() {
             onInstallApp={pwa.promptInstall}
             onRefreshProfile={handleRefreshProfile}
             isAdminStaff={isAdminStaff}
+            friendsCount={visibleFriendIds.length}
+            onOpenMyFriends={() => setIsMyFriendsOpen(true)}
           />
         )}
       </main>
@@ -1633,6 +1637,7 @@ function LiveConnectApp() {
         onStartChat={async (targetId, targetProfile) => {
           setIsProfileOpen(false);
           setViewingProfile(null);
+          setIsMyFriendsOpen(false);
           setActiveTab('messages');
           const convId = await safeStartConversation(targetId, targetProfile);
           if (convId) {
@@ -1642,11 +1647,13 @@ function LiveConnectApp() {
         onStartAudioCall={(peer) => {
           setIsProfileOpen(false);
           setViewingProfile(null);
+          setIsMyFriendsOpen(false);
           safeStartCall(peer, 'audio');
         }}
         onStartVideoCall={(peer) => {
           setIsProfileOpen(false);
           setViewingProfile(null);
+          setIsMyFriendsOpen(false);
           safeStartCall(peer, 'video');
         }}
         relationStatus={
@@ -1664,6 +1671,7 @@ function LiveConnectApp() {
         onRespondFriendRequest={socialRelations.respondFriendRequest}
         onRemoveFriend={socialRelations.removeFriend}
         onReportUser={(peer) => {
+          setIsMyFriendsOpen(false);
           setReportingTarget({ user: peer, source: 'profile' });
         }}
         onOpenQrScanner={() => setIsQrScannerOpen(true)}
@@ -1806,6 +1814,32 @@ function LiveConnectApp() {
         blockedUserIds={socialRelations.blockedByMeSet}
         onUnblock={socialRelations.unblockUser}
         currentUserId={profile?.id}
+      />
+
+      <MyFriendsModal
+        isOpen={isMyFriendsOpen}
+        onClose={() => setIsMyFriendsOpen(false)}
+        currentUserId={profile?.id}
+        friendIds={visibleFriendIds}
+        isUserOnline={isUserOnline}
+        onSelectUser={(friendProfile) => {
+          setViewingProfile(friendProfile);
+          setIsProfileOpen(true);
+        }}
+        onStartChat={async (targetId, targetProfile) => {
+          setIsMyFriendsOpen(false);
+          setActiveTab('messages');
+          const convId = await safeStartConversation(targetId, targetProfile);
+          if (convId) {
+            setActiveConversationId(convId);
+          }
+        }}
+        onRemoveFriend={socialRelations.removeFriend}
+        onOpenAddFriends={() => {
+          setIsMyFriendsOpen(false);
+          setAddFriendsInitialRequests(false);
+          setShowAddFriends(true);
+        }}
       />
 
       <AccountStatusModal

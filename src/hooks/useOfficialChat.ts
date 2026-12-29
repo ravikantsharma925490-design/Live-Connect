@@ -35,6 +35,10 @@ interface UseOfficialChatResult {
 
 export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
   const [rawMessages, setRawMessages] = useState<OfficialMessage[]>([]);
+  const [serverMessages, setServerMessages] = useState<OfficialMessage[]>([]);
+  const [hasFirestoreMessages, setHasFirestoreMessages] = useState<boolean>(false);
+  const [firestoreError, setFirestoreError] = useState<boolean>(false);
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [deletedIds, setDeletedIds] = useState<Set<string>>(new Set());
   const [clearedAt, setClearedAt] = useState<string | null>(null);
   const [lastReadAt, setLastReadAt] = useState<string | null>(null);
@@ -44,9 +48,21 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
   const lastReadTimestampRef = useRef<Timestamp | null>(null);
   const busRef = useRef<BroadcastChannel | null>(null);
 
+  useEffect(() => {
+    const unsub = auth.onAuthStateChanged((fbUser) => {
+      setFirebaseUid(fbUser?.uid || null);
+    });
+    return () => unsub();
+  }, []);
+
+  const firebaseActive = Boolean(currentUserId && firebaseUid && firebaseUid === currentUserId);
+
   const fetchFromServer = useCallback(async () => {
     if (!currentUserId) {
       setRawMessages([]);
+      setServerMessages([]);
+      setHasFirestoreMessages(false);
+      setFirestoreError(false);
       setDeletedIds(new Set());
       setClearedAt(null);
       setLastReadAt(null);
@@ -61,8 +77,10 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
       });
       if (!res.ok) return;
       const data = await res.json();
+      const nextMsgs: OfficialMessage[] = Array.isArray(data.messages) ? data.messages : [];
+      setServerMessages(nextMsgs);
       if (!isFirebaseSessionActive(currentUserId)) {
-        setRawMessages(Array.isArray(data.messages) ? data.messages : []);
+        setRawMessages(nextMsgs);
         setClearedAt(data.clearedAt || null);
         setLastReadAt(data.lastReadAt || null);
       }
@@ -78,9 +96,12 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
   useEffect(() => {
     clearedTimestampRef.current = null;
     lastReadTimestampRef.current = null;
+    setHasFirestoreMessages(false);
+    setFirestoreError(false);
 
     if (!currentUserId) {
       setRawMessages([]);
+      setServerMessages([]);
       setDeletedIds(new Set());
       setClearedAt(null);
       setLastReadAt(null);
@@ -88,9 +109,10 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
       return;
     }
 
-    if (isFirebaseSessionActive(currentUserId)) {
+    if (firebaseActive) {
       setLoading(true);
       let gotMessages = false;
+      void fetchFromServer();
 
       const messagesQuery = query(
         collection(db, 'official_messages'),
@@ -118,10 +140,13 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
             });
           });
           setRawMessages(list);
+          setHasFirestoreMessages(true);
+          setFirestoreError(false);
           gotMessages = true;
           setLoading(false);
         },
         (err) => {
+          setFirestoreError(true);
           if (auth.currentUser) {
             console.warn('Official chat messages snapshot error:', err?.message);
           }
@@ -210,11 +235,18 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
         busRef.current = null;
       }
     };
-  }, [currentUserId, fetchFromServer]);
+  }, [currentUserId, firebaseActive, fetchFromServer]);
+
+  const effectiveRawMessages = useMemo(() => {
+    if (!firebaseActive) return rawMessages;
+    if (firestoreError && serverMessages.length > 0) return serverMessages;
+    if (!hasFirestoreMessages && serverMessages.length > 0) return serverMessages;
+    return rawMessages;
+  }, [firebaseActive, firestoreError, hasFirestoreMessages, rawMessages, serverMessages]);
 
   const visibleMessages = useMemo(() => {
     const clearedMs = clearedAt ? Date.parse(clearedAt) : 0;
-    return rawMessages.filter((msg) => {
+    return effectiveRawMessages.filter((msg) => {
       if (deletedIds.has(msg.id)) return false;
       if (clearedMs > 0) {
         const msgMs = Date.parse(msg.createdAt);
@@ -222,11 +254,11 @@ export function useOfficialChat(currentUserId?: string): UseOfficialChatResult {
       }
       return true;
     });
-  }, [rawMessages, deletedIds, clearedAt]);
+  }, [effectiveRawMessages, deletedIds, clearedAt]);
 
-  // Visible by default (including brand-new users with 0 or past messages).
-  // Hidden ONLY if the user explicitly cleared the chat and no newer message has arrived since clearedAt.
-  const isVisible = Boolean(currentUserId) && (!clearedAt || visibleMessages.length > 0);
+  // Pinned LiveConnect Official Account stays permanently visible in Chats for both
+  // Admin IDs and all signed-in users, even if message history was cleared.
+  const isVisible = Boolean(currentUserId);
 
   const lastMessage = visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1] : null;
 

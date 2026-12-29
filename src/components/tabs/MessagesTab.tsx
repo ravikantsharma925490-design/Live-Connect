@@ -475,9 +475,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
     if (!officialChat) return;
     await officialChat.onClearChatForMe();
     setConfirmDeleteOfficial(false);
-    if (activeConversationId === OFFICIAL_CHAT_ID) {
-      onSelectConversation(null);
-    }
+    showToast('success', t('desc.chatCleared', 'Chat cleared'));
   };
 
   // Multi-select aggregate state for Pin & Mute buttons
@@ -687,10 +685,10 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
 
             <div className="text-center space-y-1.5">
               <h3 className="text-base font-bold text-neutral-900 dark:text-neutral-100">
-                Delete LiveConnect Official Chat?
+                Clear LiveConnect Official Chat?
               </h3>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                This clears the chat on your side only. If LiveConnect sends a new message later, it will appear again with only the new message.
+                This clears current official messages on your side only while keeping LiveConnect Official Account pinned in your Chats.
               </p>
             </div>
 
@@ -707,7 +705,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                 onClick={confirmOfficialDelete}
                 className="py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-md shadow-rose-500/20 transition-all active:scale-95 cursor-pointer"
               >
-                Delete for Me
+                Clear History
               </button>
             </div>
           </div>
@@ -1118,7 +1116,7 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
                         e.stopPropagation();
                         setConfirmDeleteOfficial(true);
                       }}
-                      title="Delete Official Chat for me"
+                      title="Clear Official Chat history"
                       className={cn(
                         'hidden sm:flex opacity-0 group-hover:opacity-100 p-1.5 rounded-xl transition-all shrink-0 cursor-pointer',
                         isOfficialActive
