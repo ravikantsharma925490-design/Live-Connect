@@ -5,7 +5,12 @@ import { Share } from '@capacitor/share';
 
 export const LIVECONNECT_INVITE_URL = (
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_APP_URL) ||
-  'https://live-connect.ravikantsharma925490.workers.dev'
+  (typeof window !== 'undefined' &&
+  window.location?.origin &&
+  /^https?:\/\//i.test(window.location.origin) &&
+  !window.location.hostname.endsWith('localhost')
+    ? window.location.origin
+    : 'https://live-connect-qh01.onrender.com')
 ).replace(/\/+$/, '');
 
 export interface DeviceContactEntry {

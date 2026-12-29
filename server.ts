@@ -588,6 +588,7 @@ const STATIC_ALLOWED_API_ORIGINS = new Set<string>([
   'https://localhost',
   'http://localhost',
   'capacitor://localhost',
+  'https://live-connect-qh01.onrender.com',
 ]);
 
 function getConfiguredServerOrigins(): Set<string> {
@@ -644,7 +645,7 @@ app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, x-device-id, x-session-token, x-firebase-token, x-device-name, x-device-platform, x-admin-session, X-Requested-With, Accept, Origin'
+      'Content-Type, Authorization, x-device-id, x-session-token, x-firebase-token, x-device-name, x-device-platform, x-admin-session, x-social-snapshot, X-Requested-With, Accept, Origin'
     );
     res.setHeader('Access-Control-Expose-Headers', 'X-Refreshed-Session-Token');
     res.setHeader('Access-Control-Max-Age', '86400');
@@ -6491,7 +6492,8 @@ app.post('/api/auth/truecaller/initiate', (req, res) => {
     const partnerName = encodeURIComponent('Live Connect APP');
     const publicSiteBase = (
       readEnvSetting('APP_URL') ||
-      'https://live-connect.ravikantsharma925490.workers.dev'
+      readEnvSetting('RENDER_EXTERNAL_URL') ||
+      'https://live-connect-qh01.onrender.com'
     ).replace(/\/+$/, '');
     const privacyUrl = encodeURIComponent(`${publicSiteBase}/privacy`);
     const termsUrl = encodeURIComponent(`${publicSiteBase}/terms`);
@@ -11972,18 +11974,27 @@ async function startServer() {
       express.static(distPath, {
         dotfiles: 'allow',
         setHeaders: (res, filePath) => {
-          if (filePath.endsWith('manifest.webmanifest')) {
+          if (filePath.endsWith(`${path.sep}index.html`) || filePath === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.endsWith('manifest.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'public, max-age=300');
           } else if (filePath.endsWith(`${path.sep}sw.js`)) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
             res.setHeader('Service-Worker-Allowed', '/');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       })
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+        return res.status(404).end();
+      }
       const indexPath = path.join(distPath, 'index.html');
       if (fs.existsSync(indexPath)) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.sendFile(indexPath);
       } else {
         res.status(404).send('App build not found. Please run npm run build.');
