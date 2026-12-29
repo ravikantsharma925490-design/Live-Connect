@@ -134,6 +134,22 @@ export const SettingsFriendsPanel: React.FC<SettingsFriendsPanelProps> = ({
               }
             }
           }
+          for (const fid of liveIds) {
+            if (!byId.has(fid)) {
+              const nowIso = new Date().toISOString();
+              byId.set(fid, {
+                id: fid,
+                username: 'user',
+                display_name: 'LiveConnect User',
+                avatar_url: null,
+                bio: null,
+                is_online: false,
+                last_seen: nowIso,
+                created_at: nowIso,
+                updated_at: nowIso,
+              });
+            }
+          }
         }
 
         let list: Profile[];

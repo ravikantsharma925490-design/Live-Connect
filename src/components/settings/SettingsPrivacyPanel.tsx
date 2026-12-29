@@ -516,28 +516,6 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                   </h4>
                 </div>
 
-                {/* Tab: Account Privacy (Location discovery; accounts remain private automatically) */}
-                <button
-                  type="button"
-                  onClick={() => setSubView('account_privacy')}
-                  className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
-                >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
-                      <MapPin className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
-                        Account Privacy
-                      </h5>
-                      <p className="text-xs text-neutral-500">
-                        Manage location discovery
-                      </p>
-                    </div>
-                  </div>
-                  <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
-                </button>
-
                 {/* Tab: My Friends */}
                 {onOpenMyFriends && (
                   <button
@@ -566,6 +544,28 @@ export const SettingsPrivacyPanel: React.FC<SettingsPrivacyPanelProps> = ({
                     <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
                   </button>
                 )}
+
+                {/* Tab: Account Privacy (Location discovery; accounts remain private automatically) */}
+                <button
+                  type="button"
+                  onClick={() => setSubView('account_privacy')}
+                  className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/70 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="p-2.5 rounded-2xl shrink-0 bg-blue-500/10 text-blue-600 dark:text-blue-400">
+                      <MapPin className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-blue-600 transition-colors">
+                        Account Privacy
+                      </h5>
+                      <p className="text-xs text-neutral-500">
+                        Manage location discovery
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                </button>
 
                 {/* Tab: Blocked Accounts */}
                 <button
