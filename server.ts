@@ -53,6 +53,13 @@ import {
   findMatchedBannedWords,
   resolveEffectiveAdminRole,
   recordActivityEvent,
+  SERVER_BOOT_ID,
+  getSnapshotPeerHint,
+  recordFriendResolution,
+  clearFriendResolution,
+  isRequestStaleByResolution,
+  buildSignedSocialSnapshotToken,
+  hydrateSocialSnapshotFromToken,
   SUPER_ADMIN_EMAIL,
   DbUserRow,
   DbProfileRow,
@@ -73,7 +80,7 @@ import {
   dispatchEmailLinkChallenge,
   TwoStepMethod,
 } from './server/securityService';
-import { createSecurityRouter, cacheUserFirebaseToken } from './server/securityRoutes';
+import { createSecurityRouter, cacheUserFirebaseToken, getCachedUserFirebaseToken } from './server/securityRoutes';
 import { isValidBubbleId } from './src/lib/chatBubbles';
 import { CHAT_THEME_IDS, isValidChatThemeId } from './src/lib/chatThemes';
 import {
@@ -6967,7 +6974,10 @@ async function hydrateFriendsFromFirestoreIfNeeded(
         ]);
         const nowIso = new Date().toISOString();
         const insertFriend = db.prepare(
-          'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at) VALUES (?, ?, ?, ?)'
+          'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at, firestore_synced) VALUES (?, ?, ?, ?, 1)'
+        );
+        const markFriendSynced = db.prepare(
+          'UPDATE friendships SET firestore_synced = 1 WHERE user_a = ? AND user_b = ? AND firestore_synced = 0'
         );
         const deletePairReq = db.prepare(
           'DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
@@ -6980,65 +6990,173 @@ async function hydrateFriendsFromFirestoreIfNeeded(
             const uB = String(d.userB || '');
             if (!uA || !uB || uA === uB) continue;
             const [a, b] = getFriendPair(uA, uB);
-            insertFriend.run(a, b, String(d.createdBy || a), String(d.createdAt || nowIso));
+            const createdIso = String(d.createdAt || nowIso);
+            insertFriend.run(a, b, String(d.createdBy || a), createdIso);
+            markFriendSynced.run(a, b);
             deletePairReq.run(a, b, b, a);
             const peer = a === viewerId ? b : b === viewerId ? a : '';
-            if (peer) liveFriendPeers.add(peer);
+            if (peer) {
+              liveFriendPeers.add(peer);
+              recordFriendResolution(viewerId, peer, 'accepted', createdIso);
+              recordFriendResolution(peer, viewerId, 'accepted', createdIso);
+            }
+          }
+
+          // If a Firestore-synced friendship (>15s old) was explicitly deleted from Firestore, sync removal to SQLite
+          if (friendsRes.docs.length < 500) {
+            const syncedLocalFriends = db
+              .prepare(
+                'SELECT user_a, user_b, created_at FROM friendships WHERE (user_a = ? OR user_b = ?) AND firestore_synced = 1'
+              )
+              .all(viewerId, viewerId) as Array<{ user_a: string; user_b: string; created_at: string }>;
+            for (const row of syncedLocalFriends) {
+              const peer = row.user_a === viewerId ? row.user_b : row.user_a;
+              if (!peer || liveFriendPeers.has(peer)) continue;
+              const ageMs = now - (Date.parse(row.created_at) || 0);
+              if (ageMs > 15_000) {
+                db.prepare('DELETE FROM friendships WHERE user_a = ? AND user_b = ?').run(row.user_a, row.user_b);
+                recordFriendResolution(viewerId, peer, 'removed', nowIso);
+                recordFriendResolution(peer, viewerId, 'removed', nowIso);
+              }
+            }
           }
         }
+
         const insertReq = db.prepare(
-          "INSERT OR IGNORE INTO friend_requests (requester_id, target_id, status, created_at) VALUES (?, ?, 'pending', ?)"
+          `INSERT INTO friend_requests (requester_id, target_id, status, created_at, firestore_synced)
+           VALUES (?, ?, 'pending', ?, 1)
+           ON CONFLICT(requester_id, target_id) DO UPDATE SET firestore_synced = 1`
         );
         const liveIncomingIds = new Set<string>();
         const liveOutgoingIds = new Set<string>();
+
         for (const docItem of reqInRes.docs) {
           const d = docItem.data || {};
           const rId = String(d.requesterId || '');
           const tId = String(d.targetId || '');
           if (!rId || !tId || rId === tId) continue;
-          if (friendsRes.ok && liveFriendPeers.has(rId)) continue;
+          const reqCreatedIso = String(d.createdAt || nowIso);
+
+          if (friendsRes.ok && liveFriendPeers.has(rId)) {
+            void fsRestDeleteDoc(fbToken, `friend_requests/${rId}_${tId}`).catch(() => {});
+            continue;
+          }
           // If SQLite already accepted this pair while Firestore still has the incoming request, heal Firestore now
           if (friendsRes.ok && isFriend(viewerId, rId)) {
             await syncAcceptedFriendToFirestore(fbToken, viewerId, rId).catch(() => {});
             liveFriendPeers.add(rId);
             continue;
           }
+          // If this request was already accepted/rejected/cancelled/removed at or after createdAt, purge stale Firestore doc
+          const staleIn = isRequestStaleByResolution(viewerId, rId, reqCreatedIso);
+          if (staleIn.stale) {
+            void fsRestDeleteDoc(fbToken, `friend_requests/${rId}_${tId}`).catch(() => {});
+            continue;
+          }
           liveIncomingIds.add(rId);
-          insertReq.run(rId, tId, String(d.createdAt || nowIso));
+          insertReq.run(rId, tId, reqCreatedIso);
         }
+
         for (const docItem of reqOutRes.docs) {
           const d = docItem.data || {};
           const rId = String(d.requesterId || '');
           const tId = String(d.targetId || '');
           if (!rId || !tId || rId === tId) continue;
-          if (friendsRes.ok && liveFriendPeers.has(tId)) continue;
-          if (isFriend(rId, tId)) continue;
+          const reqCreatedIso = String(d.createdAt || nowIso);
+
+          if ((friendsRes.ok && liveFriendPeers.has(tId)) || isFriend(rId, tId)) {
+            // Pair is already friends (either in Firestore or SQLite): purge stale outgoing Firestore request
+            void fsRestDeleteDoc(fbToken, `friend_requests/${rId}_${tId}`).catch(() => {});
+            continue;
+          }
+          const staleOut = isRequestStaleByResolution(viewerId, tId, reqCreatedIso);
+          if (staleOut.stale) {
+            void fsRestDeleteDoc(fbToken, `friend_requests/${rId}_${tId}`).catch(() => {});
+            continue;
+          }
           liveOutgoingIds.add(tId);
-          insertReq.run(rId, tId, String(d.createdAt || nowIso));
+          insertReq.run(rId, tId, reqCreatedIso);
         }
-        // NOTE: Do NOT auto-delete SQLite friendships missing from Firestore here, because users signed in
-        // via Passkey / 2-Step / local password accept requests in SQLite without a Firebase token; deleting
-        // their SQLite friendship when the Firebase peer polls would revert an accepted request back to "Requested".
-        // Prune stale SQLite friend_requests when Firestore confirms the live pending set
+
+        // Only prune SQLite friend_requests that were ALREADY confirmed synced to Firestore (>12s old)
+        // Never delete firestore_synced = 0 requests created by Passkey/2-Step users or when target lacked public_profiles!
         if (friendsRes.ok && reqInRes.ok && reqInRes.docs.length < 200) {
           const existingIn = db
-            .prepare("SELECT requester_id FROM friend_requests WHERE target_id = ? AND status = 'pending'")
-            .all(viewerId) as { requester_id: string }[];
+            .prepare(
+              "SELECT requester_id, created_at, firestore_synced FROM friend_requests WHERE target_id = ? AND status = 'pending'"
+            )
+            .all(viewerId) as { requester_id: string; created_at: string; firestore_synced?: number }[];
           const delIn = db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?');
           for (const row of existingIn) {
-            if (!liveIncomingIds.has(row.requester_id)) {
+            if (liveFriendPeers.has(row.requester_id) || isFriend(viewerId, row.requester_id)) {
               delIn.run(row.requester_id, viewerId);
+              continue;
+            }
+            if (!liveIncomingIds.has(row.requester_id) && Number(row.firestore_synced || 0) === 1) {
+              const ageMs = now - (Date.parse(row.created_at) || 0);
+              if (ageMs > 12_000) {
+                delIn.run(row.requester_id, viewerId);
+                recordFriendResolution(viewerId, row.requester_id, 'cancelled', nowIso);
+              }
             }
           }
         }
+
         if (friendsRes.ok && reqOutRes.ok && reqOutRes.docs.length < 200) {
           const existingOut = db
-            .prepare("SELECT target_id FROM friend_requests WHERE requester_id = ? AND status = 'pending'")
-            .all(viewerId) as { target_id: string }[];
+            .prepare(
+              "SELECT target_id, created_at, firestore_synced FROM friend_requests WHERE requester_id = ? AND status = 'pending'"
+            )
+            .all(viewerId) as { target_id: string; created_at: string; firestore_synced?: number }[];
           const delOut = db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?');
+          const actorProf = getProfileCachedOrDb(viewerId);
           for (const row of existingOut) {
-            if (!liveOutgoingIds.has(row.target_id)) {
+            if (liveFriendPeers.has(row.target_id) || isFriend(viewerId, row.target_id)) {
               delOut.run(viewerId, row.target_id);
+              continue;
+            }
+            if (!liveOutgoingIds.has(row.target_id)) {
+              if (Number(row.firestore_synced || 0) === 1) {
+                const ageMs = now - (Date.parse(row.created_at) || 0);
+                if (ageMs > 12_000) {
+                  delOut.run(viewerId, row.target_id);
+                  recordFriendResolution(viewerId, row.target_id, 'rejected', nowIso);
+                }
+              } else if (!isBlocked(viewerId, row.target_id) && !isTargetUserHidden(row.target_id)) {
+                // Promote unsynced SQLite outgoing request to Firestore if target now has public_profiles
+                const reqId = `${viewerId}_${row.target_id}`;
+                const [existingReq, targetPub] = await Promise.all([
+                  fsRestGetDocWithStatus(fbToken, `friend_requests/${reqId}`),
+                  fsRestGetDocWithStatus(fbToken, `public_profiles/${row.target_id}`),
+                ]);
+                if (existingReq.ok && !existingReq.notFound) {
+                  db.prepare('UPDATE friend_requests SET firestore_synced = 1 WHERE requester_id = ? AND target_id = ?').run(
+                    viewerId,
+                    row.target_id
+                  );
+                } else if (existingReq.notFound && targetPub.ok && !targetPub.notFound) {
+                  const promoted = await fsRestSetOrPatchDoc(
+                    fbToken,
+                    `friend_requests/${reqId}`,
+                    {
+                      id: reqId,
+                      requesterId: viewerId,
+                      targetId: row.target_id,
+                      status: 'pending',
+                      requesterDisplayName: sanitizeFsOptionalStr(actorProf?.display_name, 80),
+                      requesterUsername: sanitizeFsOptionalStr(actorProf?.username, 32),
+                      requesterAvatarUrl: sanitizeFsOptionalStr(actorProf?.avatar_url, 1024, true),
+                    },
+                    { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
+                  ).catch(() => false);
+                  if (promoted) {
+                    db.prepare('UPDATE friend_requests SET firestore_synced = 1 WHERE requester_id = ? AND target_id = ?').run(
+                      viewerId,
+                      row.target_id
+                    );
+                  }
+                }
+              }
             }
           }
         }
@@ -7069,12 +7187,16 @@ async function ensureFriendConfirmedFromFirestore(
   if (res.ok && !res.notFound && res.data) {
     const [a, b] = getFriendPair(userA, userB);
     const nowIso = new Date().toISOString();
+    const createdAtIso = String(res.data.createdAt || nowIso);
     db.prepare(
-      'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at) VALUES (?, ?, ?, ?)'
-    ).run(a, b, String(res.data.createdBy || a), String(res.data.createdAt || nowIso));
+      'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at, firestore_synced) VALUES (?, ?, ?, ?, 1)'
+    ).run(a, b, String(res.data.createdBy || a), createdAtIso);
+    db.prepare('UPDATE friendships SET firestore_synced = 1 WHERE user_a = ? AND user_b = ?').run(a, b);
     db.prepare(
       'DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
     ).run(a, b, b, a);
+    recordFriendResolution(a, b, 'accepted', createdAtIso);
+    recordFriendResolution(b, a, 'accepted', createdAtIso);
     userFriendsHydrateAt.delete(userA);
     userFriendsHydrateAt.delete(userB);
     return true;
@@ -7094,8 +7216,8 @@ async function syncAcceptedFriendToFirestore(
   fbToken: string | null | undefined,
   authUserId: string,
   peerUserId: string
-): Promise<void> {
-  if (!fbToken || fbToken.split('.').length !== 3) return;
+): Promise<boolean> {
+  if (!fbToken || fbToken.split('.').length !== 3) return false;
   const [a, b] = getFriendPair(authUserId, peerUserId);
   const pairId = `${a}_${b}`;
 
@@ -7118,11 +7240,15 @@ async function syncAcceptedFriendToFirestore(
   }
 
   if (friendReady) {
+    try {
+      db.prepare('UPDATE friendships SET firestore_synced = 1 WHERE user_a = ? AND user_b = ?').run(a, b);
+    } catch {}
     await Promise.all([
       fsRestDeleteDoc(fbToken, `friend_requests/${peerUserId}_${authUserId}`).catch(() => {}),
       fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${peerUserId}`).catch(() => {}),
     ]);
   }
+  return friendReady;
 }
 
 function ensureDirectFriendConversationInSqlite(userA: string, userB: string, actorId: string) {
@@ -7261,7 +7387,13 @@ app.post('/api/relations/status', async (req, res) => {
       });
     }
 
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const explicitFbToken = (req as any).firebaseAuthToken as string | undefined;
+    const cachedFb = getCachedUserFirebaseToken(verifiedUid || userId);
+    const fbToken = explicitFbToken || (cachedFb && cachedFb.uid === (verifiedUid || userId) ? cachedFb.idToken : undefined);
+    const snapshotHeader = typeof req.headers['x-social-snapshot'] === 'string' ? req.headers['x-social-snapshot'] : '';
+    if (verifiedUid && snapshotHeader) {
+      hydrateSocialSnapshotFromToken(snapshotHeader, verifiedUid);
+    }
     await Promise.all([
       hydrateBlocksFromFirestoreIfNeeded(fbToken, verifiedUid || userId),
       hydrateFriendsFromFirestoreIfNeeded(fbToken, verifiedUid || userId),
@@ -7320,55 +7452,124 @@ app.post('/api/relations/unfollow', (_req, res) => {
 // FRIENDS SYSTEM ENDPOINTS (Private — Never exposes friend counts!)
 // ====================================================================
 
-app.get('/api/friends/requests', requireAuth, async (req, res) => {
+function resolveEffectiveFbToken(req: express.Request, authUserId: string): string | undefined {
+  const explicitFbToken = (req as any).firebaseAuthToken as string | undefined;
+  if (explicitFbToken && explicitFbToken.split('.').length === 3) {
+    return explicitFbToken;
+  }
+  const cached = getCachedUserFirebaseToken(authUserId);
+  if (cached && cached.uid === authUserId && cached.idToken.split('.').length === 3) {
+    return cached.idToken;
+  }
+  return undefined;
+}
+
+function buildFallbackPeerProfile(peerId: string, createdAtIso?: string) {
+  const hint = getSnapshotPeerHint(peerId);
+  const nowIso = createdAtIso || new Date().toISOString();
+  return {
+    id: peerId,
+    username: hint?.username || 'user',
+    display_name: hint?.display_name || hint?.username || 'LiveConnect User',
+    avatar_url: hint?.avatar_url ?? null,
+    bio: null,
+    is_private: true,
+    is_online: false,
+    is_verified: false,
+    last_seen: nowIso,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+}
+
+function buildFriendRequestsSnapshotPayload(authUserId: string) {
+  const incomingRows = db
+    .prepare(
+      "SELECT requester_id, target_id, status, created_at FROM friend_requests WHERE target_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 200"
+    )
+    .all(authUserId) as { requester_id: string; target_id: string; status: string; created_at: string }[];
+
+  const incoming = incomingRows
+    .filter((r) => !isBlocked(authUserId, r.requester_id) && !isFriend(authUserId, r.requester_id) && !isTargetUserHidden(r.requester_id))
+    .map((r) => {
+      const prof = getProfileCachedOrDb(r.requester_id) || buildFallbackPeerProfile(r.requester_id, r.created_at);
+      return {
+        id: `${r.requester_id}_${r.target_id}`,
+        requesterId: r.requester_id,
+        targetId: r.target_id,
+        status: 'pending' as const,
+        createdAt: r.created_at,
+        profile: prof,
+      };
+    });
+
+  const outgoingRows = db
+    .prepare(
+      "SELECT target_id FROM friend_requests WHERE requester_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 200"
+    )
+    .all(authUserId) as { target_id: string }[];
+  const outgoingIds = outgoingRows
+    .map((r) => r.target_id)
+    .filter((tid) => !isBlocked(authUserId, tid) && !isFriend(authUserId, tid) && !isTargetUserHidden(tid));
+
+  const friendRows = db
+    .prepare('SELECT user_a, user_b FROM friendships WHERE user_a = ? OR user_b = ?')
+    .all(authUserId, authUserId) as { user_a: string; user_b: string }[];
+  const friendIds = Array.from(
+    new Set(
+      friendRows
+        .map((r) => (r.user_a === authUserId ? r.user_b : r.user_a))
+        .filter((fid) => fid && fid !== authUserId && !isBlocked(authUserId, fid) && !isTargetUserHidden(fid))
+    )
+  );
+
+  return {
+    incoming,
+    outgoingIds,
+    friendIds,
+    serverBootId: SERVER_BOOT_ID,
+    socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+  };
+}
+
+app.post('/api/friends/sync-snapshot', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
-    const force = req.query?.force === '1' || req.query?.force === 'true';
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
+    const snapshotToken = typeof req.body?.snapshot === 'string' ? req.body.snapshot : '';
+    const force = Boolean(req.body?.force);
+
+    if (snapshotToken) {
+      hydrateSocialSnapshotFromToken(snapshotToken, authUserId);
+    }
+
     await Promise.all([
       hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId, force),
       hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId, force),
     ]);
 
-    const incomingRows = db
-      .prepare(
-        "SELECT requester_id, target_id, status, created_at FROM friend_requests WHERE target_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 200"
-      )
-      .all(authUserId) as { requester_id: string; target_id: string; status: string; created_at: string }[];
+    return res.json(buildFriendRequestsSnapshotPayload(authUserId));
+  } catch {
+    return res.status(500).json({ error: 'Failed to sync social snapshot' });
+  }
+});
 
-    const incoming = incomingRows
-      .filter((r) => !isBlocked(authUserId, r.requester_id) && !isFriend(authUserId, r.requester_id))
-      .map((r) => {
-        const prof = getProfileCachedOrDb(r.requester_id);
-        if (!prof) return null;
-        return {
-          id: `${r.requester_id}_${r.target_id}`,
-          requesterId: r.requester_id,
-          targetId: r.target_id,
-          status: 'pending' as const,
-          createdAt: r.created_at,
-          profile: prof,
-        };
-      })
-      .filter(Boolean);
+app.get('/api/friends/requests', requireAuth, async (req, res) => {
+  try {
+    const authUserId = (req as any).authUserId as string;
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
+    const force = req.query?.force === '1' || req.query?.force === 'true';
+    const snapshotHeader = typeof req.headers['x-social-snapshot'] === 'string' ? req.headers['x-social-snapshot'] : '';
+    if (snapshotHeader) {
+      hydrateSocialSnapshotFromToken(snapshotHeader, authUserId);
+    }
 
-    const outgoingRows = db
-      .prepare(
-        "SELECT target_id FROM friend_requests WHERE requester_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 200"
-      )
-      .all(authUserId) as { target_id: string }[];
-    const outgoingIds = outgoingRows
-      .map((r) => r.target_id)
-      .filter((tid) => !isBlocked(authUserId, tid) && !isFriend(authUserId, tid));
+    await Promise.all([
+      hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId, force),
+      hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId, force),
+    ]);
 
-    const friendRows = db
-      .prepare('SELECT user_a, user_b FROM friendships WHERE user_a = ? OR user_b = ?')
-      .all(authUserId, authUserId) as { user_a: string; user_b: string }[];
-    const friendIds = friendRows
-      .map((r) => (r.user_a === authUserId ? r.user_b : r.user_a))
-      .filter((fid) => fid && !isBlocked(authUserId, fid));
-
-    return res.json({ incoming, outgoingIds, friendIds });
+    return res.json(buildFriendRequestsSnapshotPayload(authUserId));
   } catch {
     return res.status(500).json({ error: 'Failed to load friend requests' });
   }
@@ -7377,7 +7578,7 @@ app.get('/api/friends/requests', requireAuth, async (req, res) => {
 app.get('/api/friends/list', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
     await Promise.all([
       hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId),
       hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId),
@@ -7387,10 +7588,17 @@ app.get('/api/friends/list', requireAuth, async (req, res) => {
       .prepare('SELECT user_a, user_b, created_at FROM friendships WHERE user_a = ? OR user_b = ? ORDER BY created_at DESC')
       .all(authUserId, authUserId) as { user_a: string; user_b: string; created_at: string }[];
 
+    const createdAtMap = new Map<string, string>();
     const peerIds = Array.from(
       new Set(
         friendRows
-          .map((r) => (r.user_a === authUserId ? r.user_b : r.user_a))
+          .map((r) => {
+            const fid = r.user_a === authUserId ? r.user_b : r.user_a;
+            if (fid && !createdAtMap.has(fid)) {
+              createdAtMap.set(fid, r.created_at);
+            }
+            return fid;
+          })
           .filter((fid) => fid && fid !== authUserId && !isBlocked(authUserId, fid) && !isTargetUserHidden(fid))
       )
     );
@@ -7415,9 +7623,10 @@ app.get('/api/friends/list', requireAuth, async (req, res) => {
           };
         }
       }
-      if (prof) {
-        profiles.push(prof);
+      if (!prof) {
+        prof = buildFallbackPeerProfile(fid, createdAtMap.get(fid));
       }
+      profiles.push(prof);
     }
 
     profiles.sort((a, b) => {
@@ -7431,7 +7640,11 @@ app.get('/api/friends/list', requireAuth, async (req, res) => {
       );
     });
 
-    return res.json({ friends: profiles });
+    return res.json({
+      friends: profiles,
+      serverBootId: SERVER_BOOT_ID,
+      socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+    });
   } catch {
     return res.status(500).json({ error: 'Failed to load friends list' });
   }
@@ -7441,6 +7654,7 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
     const targetUserId = String(req.body?.targetUserId || '').trim();
+    const clientFirestoreSynced = req.body?.firestoreSynced === true ? 1 : 0;
     if (!targetUserId) {
       return res.status(400).json({ error: 'targetUserId is required' });
     }
@@ -7450,7 +7664,7 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
     if (isTargetUserHidden(targetUserId)) {
       return res.status(404).json({ error: 'User not found' });
     }
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
     await Promise.all([
       hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId),
       hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId),
@@ -7460,7 +7674,14 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
     }
     if (isFriend(authUserId, targetUserId) || (fbToken && (await ensureFriendConfirmedFromFirestore(fbToken, authUserId, targetUserId)))) {
       const convId = ensureDirectFriendConversationInSqlite(authUserId, targetUserId, authUserId);
-      return res.json({ success: true, isFriend: true, requested: false, conversationId: convId });
+      return res.json({
+        success: true,
+        isFriend: true,
+        requested: false,
+        conversationId: convId,
+        serverBootId: SERVER_BOOT_ID,
+        socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+      });
     }
 
     const nowIso = new Date().toISOString();
@@ -7473,10 +7694,14 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
     if (hasReverseReq) {
       const [a, b] = getFriendPair(authUserId, targetUserId);
       db.prepare(
-        'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at) VALUES (?, ?, ?, ?)'
+        'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at, firestore_synced) VALUES (?, ?, ?, ?, 0)'
       ).run(a, b, authUserId, nowIso);
       db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(targetUserId, authUserId);
       db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(authUserId, targetUserId);
+      recordFriendResolution(authUserId, targetUserId, 'accepted', nowIso);
+      recordFriendResolution(targetUserId, authUserId, 'accepted', nowIso);
+      userFriendsHydrateAt.delete(authUserId);
+      userFriendsHydrateAt.delete(targetUserId);
       const convId = ensureDirectFriendConversationInSqlite(authUserId, targetUserId, authUserId);
       const actorProf = getProfileCachedOrDb(authUserId);
       addNotification(
@@ -7491,12 +7716,28 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
       if (fbToken) {
         await syncAcceptedFriendToFirestore(fbToken, authUserId, targetUserId).catch(() => {});
       }
-      return res.json({ success: true, isFriend: true, requested: false, accepted: true, conversationId: convId });
+      return res.json({
+        success: true,
+        isFriend: true,
+        requested: false,
+        accepted: true,
+        conversationId: convId,
+        serverBootId: SERVER_BOOT_ID,
+        socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+      });
     }
 
+    clearFriendResolution(authUserId, targetUserId);
+    clearFriendResolution(targetUserId, authUserId);
+
     db.prepare(
-      "INSERT OR IGNORE INTO friend_requests (requester_id, target_id, status, created_at) VALUES (?, ?, 'pending', ?)"
-    ).run(authUserId, targetUserId, nowIso);
+      `INSERT INTO friend_requests (requester_id, target_id, status, created_at, firestore_synced)
+       VALUES (?, ?, 'pending', ?, ?)
+       ON CONFLICT(requester_id, target_id) DO UPDATE SET
+         status = 'pending',
+         created_at = excluded.created_at,
+         firestore_synced = MAX(friend_requests.firestore_synced, excluded.firestore_synced)`
+    ).run(authUserId, targetUserId, nowIso, clientFirestoreSynced);
     userFriendsHydrateAt.delete(authUserId);
     userFriendsHydrateAt.delete(targetUserId);
 
@@ -7511,35 +7752,53 @@ app.post('/api/friends/request', requireAuth, async (req, res) => {
       actorProf
     );
 
-    if (fbToken) {
+    if (fbToken && !clientFirestoreSynced) {
       const reqId = `${authUserId}_${targetUserId}`;
       void (async () => {
         const [existingReq, targetPub] = await Promise.all([
           fsRestGetDocWithStatus(fbToken, `friend_requests/${reqId}`),
           fsRestGetDocWithStatus(fbToken, `public_profiles/${targetUserId}`),
         ]);
-        // Skip if client already created it (allow update: if false) or target public_profile doesn't exist
-        if ((existingReq.ok && !existingReq.notFound) || targetPub.notFound) {
+        if (existingReq.ok && !existingReq.notFound) {
+          db.prepare('UPDATE friend_requests SET firestore_synced = 1 WHERE requester_id = ? AND target_id = ?').run(
+            authUserId,
+            targetUserId
+          );
           return;
         }
-        await fsRestSetOrPatchDoc(
-          fbToken,
-          `friend_requests/${reqId}`,
-          {
-            id: reqId,
-            requesterId: authUserId,
-            targetId: targetUserId,
-            status: 'pending',
-            requesterDisplayName: sanitizeFsOptionalStr(actorProf?.display_name, 80),
-            requesterUsername: sanitizeFsOptionalStr(actorProf?.username, 32),
-            requesterAvatarUrl: sanitizeFsOptionalStr(actorProf?.avatar_url, 1024, true),
-          },
-          { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
-        );
+        // Only write to Firestore when we are sure target public_profile exists and doc does not exist
+        if (existingReq.notFound && targetPub.ok && !targetPub.notFound) {
+          const ok = await fsRestSetOrPatchDoc(
+            fbToken,
+            `friend_requests/${reqId}`,
+            {
+              id: reqId,
+              requesterId: authUserId,
+              targetId: targetUserId,
+              status: 'pending',
+              requesterDisplayName: sanitizeFsOptionalStr(actorProf?.display_name, 80),
+              requesterUsername: sanitizeFsOptionalStr(actorProf?.username, 32),
+              requesterAvatarUrl: sanitizeFsOptionalStr(actorProf?.avatar_url, 1024, true),
+            },
+            { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
+          );
+          if (ok) {
+            db.prepare('UPDATE friend_requests SET firestore_synced = 1 WHERE requester_id = ? AND target_id = ?').run(
+              authUserId,
+              targetUserId
+            );
+          }
+        }
       })().catch(() => {});
     }
 
-    return res.json({ success: true, isFriend: false, requested: true });
+    return res.json({
+      success: true,
+      isFriend: false,
+      requested: true,
+      serverBootId: SERVER_BOOT_ID,
+      socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+    });
   } catch {
     return res.status(500).json({ error: 'Failed to send friend request' });
   }
@@ -7550,14 +7809,21 @@ app.delete('/api/friends/request/:targetId', requireAuth, (req, res) => {
     const authUserId = (req as any).authUserId as string;
     const targetId = String(req.params.targetId || '').trim();
     if (!targetId) return res.status(400).json({ error: 'targetId is required' });
+    const nowIso = new Date().toISOString();
     db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(authUserId, targetId);
+    recordFriendResolution(authUserId, targetId, 'cancelled', nowIso);
+    recordFriendResolution(targetId, authUserId, 'cancelled', nowIso);
     userFriendsHydrateAt.delete(authUserId);
     userFriendsHydrateAt.delete(targetId);
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
     if (fbToken) {
       void fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${targetId}`).catch(() => {});
     }
-    return res.json({ success: true });
+    return res.json({
+      success: true,
+      serverBootId: SERVER_BOOT_ID,
+      socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+    });
   } catch {
     return res.status(500).json({ error: 'Failed to cancel friend request' });
   }
@@ -7571,16 +7837,31 @@ app.post('/api/friends/requests/:requesterId/respond', requireAuth, async (req, 
     if (!requesterId || requesterId === authUserId) {
       return res.status(400).json({ error: 'Valid requesterId is required' });
     }
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
+    const nowIso = new Date().toISOString();
 
     if (action === 'reject') {
-      db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, authUserId);
+      db.prepare('DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)').run(
+        requesterId,
+        authUserId,
+        authUserId,
+        requesterId
+      );
+      recordFriendResolution(authUserId, requesterId, 'rejected', nowIso);
+      recordFriendResolution(requesterId, authUserId, 'rejected', nowIso);
       userFriendsHydrateAt.delete(authUserId);
       userFriendsHydrateAt.delete(requesterId);
       if (fbToken) {
         void fsRestDeleteDoc(fbToken, `friend_requests/${requesterId}_${authUserId}`).catch(() => {});
+        void fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${requesterId}`).catch(() => {});
       }
-      return res.json({ success: true, isFriend: false, conversationId: null });
+      return res.json({
+        success: true,
+        isFriend: false,
+        conversationId: null,
+        serverBootId: SERVER_BOOT_ID,
+        socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+      });
     }
 
     await Promise.all([
@@ -7591,13 +7872,18 @@ app.post('/api/friends/requests/:requesterId/respond', requireAuth, async (req, 
       return res.status(403).json({ error: 'Cannot accept request from blocked user' });
     }
 
-    const nowIso = new Date().toISOString();
     const [a, b] = getFriendPair(authUserId, requesterId);
     db.prepare(
-      'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at) VALUES (?, ?, ?, ?)'
+      'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at, firestore_synced) VALUES (?, ?, ?, ?, 0)'
     ).run(a, b, authUserId, nowIso);
-    db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, authUserId);
-    db.prepare('DELETE FROM friend_requests WHERE requester_id = ? AND target_id = ?').run(authUserId, requesterId);
+    db.prepare('DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)').run(
+      requesterId,
+      authUserId,
+      authUserId,
+      requesterId
+    );
+    recordFriendResolution(authUserId, requesterId, 'accepted', nowIso);
+    recordFriendResolution(requesterId, authUserId, 'accepted', nowIso);
     userFriendsHydrateAt.delete(authUserId);
     userFriendsHydrateAt.delete(requesterId);
 
@@ -7617,7 +7903,13 @@ app.post('/api/friends/requests/:requesterId/respond', requireAuth, async (req, 
       await syncAcceptedFriendToFirestore(fbToken, authUserId, requesterId).catch(() => {});
     }
 
-    return res.json({ success: true, isFriend: true, conversationId: convId });
+    return res.json({
+      success: true,
+      isFriend: true,
+      conversationId: convId,
+      serverBootId: SERVER_BOOT_ID,
+      socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+    });
   } catch {
     return res.status(500).json({ error: 'Failed to respond to friend request' });
   }
@@ -7628,6 +7920,7 @@ app.delete('/api/friends/:targetUserId', requireAuth, (req, res) => {
     const authUserId = (req as any).authUserId as string;
     const targetUserId = String(req.params.targetUserId || '').trim();
     if (!targetUserId) return res.status(400).json({ error: 'targetUserId is required' });
+    const nowIso = new Date().toISOString();
     const [a, b] = getFriendPair(authUserId, targetUserId);
     db.prepare('DELETE FROM friendships WHERE user_a = ? AND user_b = ?').run(a, b);
     db.prepare('DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)').run(
@@ -7636,11 +7929,22 @@ app.delete('/api/friends/:targetUserId', requireAuth, (req, res) => {
       targetUserId,
       authUserId
     );
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    recordFriendResolution(authUserId, targetUserId, 'removed', nowIso);
+    recordFriendResolution(targetUserId, authUserId, 'removed', nowIso);
+    userFriendsHydrateAt.delete(authUserId);
+    userFriendsHydrateAt.delete(targetUserId);
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
     if (fbToken) {
       void fsRestDeleteDoc(fbToken, `friends/${a}_${b}`).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `friend_requests/${authUserId}_${targetUserId}`).catch(() => {});
+      void fsRestDeleteDoc(fbToken, `friend_requests/${targetUserId}_${authUserId}`).catch(() => {});
     }
-    return res.json({ success: true, isFriend: false });
+    return res.json({
+      success: true,
+      isFriend: false,
+      serverBootId: SERVER_BOOT_ID,
+      socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
+    });
   } catch {
     return res.status(500).json({ error: 'Failed to remove friend' });
   }
@@ -7674,8 +7978,12 @@ function handleBlockUser(req: express.Request, res: express.Response) {
     db.prepare(
       'DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
     ).run(authUserId, targetUserId, targetUserId, authUserId);
+    recordFriendResolution(authUserId, targetUserId, 'removed', nowIso);
+    recordFriendResolution(targetUserId, authUserId, 'removed', nowIso);
+    userFriendsHydrateAt.delete(authUserId);
+    userFriendsHydrateAt.delete(targetUserId);
 
-    const fbToken = (req as any).firebaseAuthToken as string | undefined;
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
     if (fbToken) {
       const blockDocId = `${authUserId}_${targetUserId}`;
       void (async () => {
@@ -7683,7 +7991,7 @@ function handleBlockUser(req: express.Request, res: express.Response) {
           fsRestGetDocWithStatus(fbToken, `blocks/${blockDocId}`),
           fsRestGetDocWithStatus(fbToken, `public_profiles/${targetUserId}`),
         ]);
-        if (!(existingBlock.ok && !existingBlock.notFound) && !targetPub.notFound) {
+        if (!(existingBlock.ok && !existingBlock.notFound) && targetPub.ok && !targetPub.notFound) {
           await fsRestSetOrPatchDoc(
             fbToken,
             `blocks/${blockDocId}`,
@@ -7703,6 +8011,8 @@ function handleBlockUser(req: express.Request, res: express.Response) {
       isBlockedByMe: true,
       isBlocked: true,
       isFriend: false,
+      serverBootId: SERVER_BOOT_ID,
+      socialSnapshot: buildSignedSocialSnapshotToken(authUserId),
     });
   } catch {
     return res.status(500).json({ error: 'Failed to block user' });

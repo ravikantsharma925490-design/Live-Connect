@@ -626,6 +626,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   hasSentFriendRequest: false,
                   hasReceivedFriendRequest: false,
                 };
+              } else if (apiData?.hasSentFriendRequest || apiData?.hasReceivedFriendRequest) {
+                data = {
+                  ...data,
+                  hasSentFriendRequest: Boolean(data.hasSentFriendRequest || apiData.hasSentFriendRequest),
+                  hasReceivedFriendRequest: Boolean(data.hasReceivedFriendRequest || apiData.hasReceivedFriendRequest),
+                };
               }
             }
           } catch {

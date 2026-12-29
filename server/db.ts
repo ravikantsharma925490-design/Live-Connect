@@ -596,6 +596,15 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_friend_requests_target ON friend_requests(target_id, status);
   CREATE INDEX IF NOT EXISTS idx_friend_requests_requester ON friend_requests(requester_id, status);
 
+  CREATE TABLE IF NOT EXISTS friend_request_resolutions (
+    user_id TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resolved_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, peer_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_friend_resolutions_user ON friend_request_resolutions(user_id, resolved_at);
+
   CREATE TABLE IF NOT EXISTS dismissed_suggestions (
     user_id TEXT NOT NULL,
     target_id TEXT NOT NULL,
@@ -812,6 +821,9 @@ ensureColumn('user_reports', 'reported_message_id', 'TEXT');
 ensureColumn('user_reports', 'reported_message_content', 'TEXT');
 ensureColumn('user_reports', 'reported_message_media_url', 'TEXT');
 ensureColumn('user_reports', 'target_type', "TEXT NOT NULL DEFAULT 'user'");
+
+ensureColumn('friendships', 'firestore_synced', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('friend_requests', 'firestore_synced', 'INTEGER NOT NULL DEFAULT 0');
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
@@ -3007,4 +3019,380 @@ export function recordActivityEvent(
       new Date().toISOString()
     );
   } catch {}
+}
+
+export const SERVER_BOOT_ID = crypto.randomBytes(8).toString('hex');
+
+export type FriendResolutionAction = 'accepted' | 'rejected' | 'cancelled' | 'removed';
+
+interface SignedSocialFriendEntry {
+  p: string;
+  cb: string;
+  ca: string;
+  fs?: 1;
+  un?: string;
+  dn?: string;
+  av?: string | null;
+}
+
+interface SignedSocialRequestEntry {
+  p: string;
+  ca: string;
+  fs?: 1;
+  un?: string;
+  dn?: string;
+  av?: string | null;
+}
+
+interface SignedSocialResolutionEntry {
+  p: string;
+  a: FriendResolutionAction;
+  at: string;
+}
+
+interface SignedSocialSnapshotPayload {
+  v: 1;
+  uid: string;
+  iat: number;
+  fr: SignedSocialFriendEntry[];
+  out: SignedSocialRequestEntry[];
+  inc: SignedSocialRequestEntry[];
+  res: SignedSocialResolutionEntry[];
+}
+
+const snapshotPeerHints = new Map<
+  string,
+  { id: string; username: string; display_name: string; avatar_url: string | null }
+>();
+
+export function getSnapshotPeerHint(peerId: string) {
+  return snapshotPeerHints.get(peerId) || null;
+}
+
+function getSocialSnapshotSigningSecret(): string {
+  return getDeterministicProjectSecret('liveconnect-social-snapshot-v1');
+}
+
+function orderedFriendPair(u1: string, u2: string): [string, string] {
+  return u1 < u2 ? [u1, u2] : [u2, u1];
+}
+
+export function recordFriendResolution(
+  userId: string,
+  peerId: string,
+  action: FriendResolutionAction,
+  resolvedAtIso?: string
+): void {
+  if (!userId || !peerId || userId === peerId) return;
+  const at = resolvedAtIso || new Date().toISOString();
+  try {
+    const existing = db
+      .prepare('SELECT resolved_at FROM friend_request_resolutions WHERE user_id = ? AND peer_id = ? LIMIT 1')
+      .get(userId, peerId) as { resolved_at?: string } | undefined;
+    if (existing?.resolved_at && Date.parse(existing.resolved_at) > Date.parse(at)) {
+      return;
+    }
+    db.prepare(
+      `INSERT INTO friend_request_resolutions (user_id, peer_id, action, resolved_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id, peer_id) DO UPDATE SET action = excluded.action, resolved_at = excluded.resolved_at`
+    ).run(userId, peerId, action, at);
+  } catch {}
+}
+
+export function clearFriendResolution(userId: string, peerId: string): void {
+  if (!userId || !peerId) return;
+  try {
+    db.prepare('DELETE FROM friend_request_resolutions WHERE user_id = ? AND peer_id = ?').run(userId, peerId);
+  } catch {}
+}
+
+export function getFriendResolution(
+  userId: string,
+  peerId: string
+): { action: FriendResolutionAction; resolved_at: string } | null {
+  if (!userId || !peerId) return null;
+  try {
+    const row = db
+      .prepare('SELECT action, resolved_at FROM friend_request_resolutions WHERE user_id = ? AND peer_id = ? LIMIT 1')
+      .get(userId, peerId) as { action: FriendResolutionAction; resolved_at: string } | undefined;
+    return row || null;
+  } catch {
+    return null;
+  }
+}
+
+export function isRequestStaleByResolution(
+  userId: string,
+  peerId: string,
+  reqCreatedAtIso?: string | null
+): { stale: boolean; action?: FriendResolutionAction; resolvedAt?: string } {
+  const r1 = getFriendResolution(userId, peerId);
+  const r2 = getFriendResolution(peerId, userId);
+  const candidates = [r1, r2].filter(Boolean) as Array<{ action: FriendResolutionAction; resolved_at: string }>;
+  if (candidates.length === 0) return { stale: false };
+  candidates.sort((a, b) => Date.parse(b.resolved_at) - Date.parse(a.resolved_at));
+  const latest = candidates[0];
+  const resolvedMs = Date.parse(latest.resolved_at);
+  const reqMs = reqCreatedAtIso ? Date.parse(reqCreatedAtIso) : 0;
+  // Note: if createdAt is missing or <= resolvedAt (+2s clock slack tolerance only when same second, actually strict >= is safe when both ISO are from server/now)
+  if (!reqCreatedAtIso || !Number.isFinite(reqMs) || resolvedMs >= reqMs) {
+    return { stale: true, action: latest.action, resolvedAt: latest.resolved_at };
+  }
+  return { stale: false };
+}
+
+function getPeerProfileBrief(peerId: string): { un?: string; dn?: string; av?: string | null } {
+  try {
+    const row = db
+      .prepare('SELECT username, display_name, avatar_url FROM profiles WHERE id = ? LIMIT 1')
+      .get(peerId) as { username?: string; display_name?: string; avatar_url?: string | null } | undefined;
+    if (row?.username) {
+      return {
+        un: String(row.username).slice(0, 32),
+        dn: String(row.display_name || row.username).slice(0, 80),
+        av: row.avatar_url && String(row.avatar_url).length <= 512 ? String(row.avatar_url) : undefined,
+      };
+    }
+  } catch {}
+  const hint = snapshotPeerHints.get(peerId);
+  if (hint?.username) {
+    return {
+      un: hint.username.slice(0, 32),
+      dn: hint.display_name.slice(0, 80),
+      av: hint.avatar_url && hint.avatar_url.length <= 512 ? hint.avatar_url : undefined,
+    };
+  }
+  return {};
+}
+
+export function buildSignedSocialSnapshotToken(userId: string): string {
+  const frRows = db
+    .prepare(
+      'SELECT user_a, user_b, created_by, created_at, firestore_synced FROM friendships WHERE user_a = ? OR user_b = ? ORDER BY created_at DESC LIMIT 300'
+    )
+    .all(userId, userId) as Array<{
+      user_a: string;
+      user_b: string;
+      created_by: string;
+      created_at: string;
+      firestore_synced?: number;
+    }>;
+
+  const fr: SignedSocialFriendEntry[] = frRows
+    .map((r) => {
+      const peerId = r.user_a === userId ? r.user_b : r.user_a;
+      if (!peerId || peerId === userId) return null;
+      const brief = getPeerProfileBrief(peerId);
+      const entry: SignedSocialFriendEntry = {
+        p: peerId,
+        cb: String(r.created_by || userId),
+        ca: String(r.created_at || new Date().toISOString()),
+        ...(r.firestore_synced ? { fs: 1 as const } : {}),
+        ...brief,
+      };
+      return entry;
+    })
+    .filter(Boolean) as SignedSocialFriendEntry[];
+
+  const outRows = db
+    .prepare(
+      "SELECT target_id, created_at, firestore_synced FROM friend_requests WHERE requester_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 150"
+    )
+    .all(userId) as Array<{ target_id: string; created_at: string; firestore_synced?: number }>;
+
+  const out: SignedSocialRequestEntry[] = outRows
+    .filter((r) => r.target_id && r.target_id !== userId)
+    .map((r) => ({
+      p: r.target_id,
+      ca: String(r.created_at || new Date().toISOString()),
+      ...(r.firestore_synced ? { fs: 1 as const } : {}),
+    }));
+
+  const incRows = db
+    .prepare(
+      "SELECT requester_id, created_at, firestore_synced FROM friend_requests WHERE target_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 150"
+    )
+    .all(userId) as Array<{ requester_id: string; created_at: string; firestore_synced?: number }>;
+
+  const inc: SignedSocialRequestEntry[] = incRows
+    .filter((r) => r.requester_id && r.requester_id !== userId)
+    .map((r) => {
+      const brief = getPeerProfileBrief(r.requester_id);
+      return {
+        p: r.requester_id,
+        ca: String(r.created_at || new Date().toISOString()),
+        ...(r.firestore_synced ? { fs: 1 as const } : {}),
+        ...brief,
+      };
+    });
+
+  const resRows = db
+    .prepare(
+      'SELECT peer_id, action, resolved_at FROM friend_request_resolutions WHERE user_id = ? ORDER BY resolved_at DESC LIMIT 150'
+    )
+    .all(userId) as Array<{ peer_id: string; action: FriendResolutionAction; resolved_at: string }>;
+
+  const res: SignedSocialResolutionEntry[] = resRows
+    .filter((r) => r.peer_id && r.action && r.resolved_at)
+    .map((r) => ({
+      p: r.peer_id,
+      a: r.action,
+      at: r.resolved_at,
+    }));
+
+  const payload: SignedSocialSnapshotPayload = {
+    v: 1,
+    uid: userId,
+    iat: Math.floor(Date.now() / 1000),
+    fr,
+    out,
+    inc,
+    res,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSocialSnapshotSigningSecret())
+    .update(`lcsoc1:${payloadB64}`)
+    .digest('base64url');
+  return `lcsoc1.${payloadB64}.${sig}`;
+}
+
+export function hydrateSocialSnapshotFromToken(
+  token: string | null | undefined,
+  expectedUserId: string
+): boolean {
+  if (!token || typeof token !== 'string' || !token.startsWith('lcsoc1.') || !expectedUserId) {
+    return false;
+  }
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return false;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSocialSnapshotSigningSecret())
+    .update(`lcsoc1:${payloadB64}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sigB64);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return false;
+  }
+
+  let parsed: SignedSocialSnapshotPayload;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return false;
+  }
+  if (!parsed || parsed.v !== 1 || parsed.uid !== expectedUserId) {
+    return false;
+  }
+
+  const isPairBlocked = (peerId: string): boolean => {
+    try {
+      return Boolean(
+        db
+          .prepare(
+            'SELECT 1 FROM blocked_users WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?) LIMIT 1'
+          )
+          .get(expectedUserId, peerId, peerId, expectedUserId)
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const cacheHint = (entry: { p: string; un?: string; dn?: string; av?: string | null }) => {
+    if (entry.p && entry.un) {
+      snapshotPeerHints.set(entry.p, {
+        id: entry.p,
+        username: entry.un,
+        display_name: entry.dn || entry.un,
+        avatar_url: entry.av || null,
+      });
+    }
+  };
+
+  // 1. Restore explicit resolutions (newest timestamp wins)
+  if (Array.isArray(parsed.res)) {
+    for (const r of parsed.res) {
+      if (!r?.p || r.p === expectedUserId || !r.a || !r.at) continue;
+      if (!['accepted', 'rejected', 'cancelled', 'removed'].includes(r.a)) continue;
+      recordFriendResolution(expectedUserId, r.p, r.a, r.at);
+    }
+  }
+
+  const insertFriend = db.prepare(
+    'INSERT OR IGNORE INTO friendships (user_a, user_b, created_by, created_at, firestore_synced) VALUES (?, ?, ?, ?, ?)'
+  );
+  const deletePairReq = db.prepare(
+    'DELETE FROM friend_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
+  );
+  const insertReq = db.prepare(
+    "INSERT OR IGNORE INTO friend_requests (requester_id, target_id, status, created_at, firestore_synced) VALUES (?, ?, 'pending', ?, ?)"
+  );
+
+  // 2. Restore confirmed friendships unless explicitly removed AFTER createdAt
+  if (Array.isArray(parsed.fr)) {
+    for (const f of parsed.fr) {
+      if (!f?.p || f.p === expectedUserId) continue;
+      cacheHint(f);
+      if (isPairBlocked(f.p)) continue;
+
+      const r1 = getFriendResolution(expectedUserId, f.p);
+      const r2 = getFriendResolution(f.p, expectedUserId);
+      const friendMs = Date.parse(f.ca || '') || 0;
+      const wasRemovedAfter = [r1, r2].some(
+        (res) => res?.action === 'removed' && Date.parse(res.resolved_at) > friendMs
+      );
+      if (wasRemovedAfter) continue;
+
+      const [a, b] = orderedFriendPair(expectedUserId, f.p);
+      insertFriend.run(a, b, f.cb || expectedUserId, f.ca || new Date().toISOString(), f.fs ? 1 : 0);
+      deletePairReq.run(a, b, b, a);
+    }
+  }
+
+  // 3. Enforce resolutions over any SQLite friend_requests
+  const activeResRows = db
+    .prepare('SELECT peer_id, resolved_at FROM friend_request_resolutions WHERE user_id = ?')
+    .all(expectedUserId) as Array<{ peer_id: string; resolved_at: string }>;
+  for (const resRow of activeResRows) {
+    db.prepare(
+      'DELETE FROM friend_requests WHERE ((requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)) AND created_at <= ?'
+    ).run(expectedUserId, resRow.peer_id, resRow.peer_id, expectedUserId, resRow.resolved_at);
+  }
+
+  // 4. Restore outgoing requests unless already friends or resolved after req.createdAt
+  if (Array.isArray(parsed.out)) {
+    for (const o of parsed.out) {
+      if (!o?.p || o.p === expectedUserId) continue;
+      if (isPairBlocked(o.p)) continue;
+      const [a, b] = orderedFriendPair(expectedUserId, o.p);
+      const alreadyFr = db.prepare('SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ? LIMIT 1').get(a, b);
+      if (alreadyFr) continue;
+      const stale = isRequestStaleByResolution(expectedUserId, o.p, o.ca);
+      if (stale.stale) continue;
+      insertReq.run(expectedUserId, o.p, o.ca || new Date().toISOString(), o.fs ? 1 : 0);
+    }
+  }
+
+  // 5. Restore incoming requests unless already friends or resolved after req.createdAt
+  if (Array.isArray(parsed.inc)) {
+    for (const incItem of parsed.inc) {
+      if (!incItem?.p || incItem.p === expectedUserId) continue;
+      cacheHint(incItem);
+      if (isPairBlocked(incItem.p)) continue;
+      const [a, b] = orderedFriendPair(expectedUserId, incItem.p);
+      const alreadyFr = db.prepare('SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ? LIMIT 1').get(a, b);
+      if (alreadyFr) continue;
+      const stale = isRequestStaleByResolution(expectedUserId, incItem.p, incItem.ca);
+      if (stale.stale) continue;
+      insertReq.run(incItem.p, expectedUserId, incItem.ca || new Date().toISOString(), incItem.fs ? 1 : 0);
+    }
+  }
+
+  return true;
 }

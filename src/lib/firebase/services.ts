@@ -1392,6 +1392,21 @@ export async function fetchRelationStatusFs(userId: string, targetUserId: string
   }
 }
 
+export async function purgeStaleFriendRequestFs(userId: string, peerId: string): Promise<void> {
+  if (!userId || !peerId || userId === peerId) return;
+  const fwdId = `${userId}_${peerId}`;
+  const revId = `${peerId}_${userId}`;
+  const deleteOne = async (docId: string) => {
+    const reqPath = `friend_requests/${docId}`;
+    try {
+      await withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', docId)), 4500);
+    } catch {
+      await restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {});
+    }
+  };
+  await Promise.all([deleteOne(fwdId), deleteOne(revId)]);
+}
+
 /**
  * Verifies mutual friendship in Firestore (server -> REST -> cache) and, if a peer's
  * incoming friend_request doc is still pending in Firestore (e.g. after SQLite-side accept),
@@ -1408,17 +1423,22 @@ export async function confirmOrRepairFriendshipFs(
     return { isBlocked: true, isFriend: false };
   }
   if (rel.isFriend) {
+    if (rel.hasSentFriendRequest || rel.hasReceivedFriendRequest) {
+      void purgeStaleFriendRequestFs(userId, targetUserId);
+    }
     return { isBlocked: false, isFriend: true };
   }
 
   const pairId = getFriendDocIdFs(userId, targetUserId);
-  const cachedFriend = await getDoc(doc(db, 'friends', pairId)).catch(() => null);
-  if (cachedFriend?.exists()) {
+  const restFriend = await restGetDocument(`friends/${pairId}`).catch(() => null);
+  if (restFriend?.exists) {
+    void purgeStaleFriendRequestFs(userId, targetUserId);
     return { isBlocked: false, isFriend: true };
   }
 
-  const restFriend = await restGetDocument(`friends/${pairId}`).catch(() => null);
-  if (restFriend?.exists) {
+  const cachedFriend = await getDoc(doc(db, 'friends', pairId)).catch(() => null);
+  if (cachedFriend?.exists()) {
+    void purgeStaleFriendRequestFs(userId, targetUserId);
     return { isBlocked: false, isFriend: true };
   }
 
@@ -1481,6 +1501,9 @@ export async function sendFriendRequestFs(
   }
 
   if (fr?.exists) {
+    if (reqIn?.exists || reqOut?.exists) {
+      void purgeStaleFriendRequestFs(userId, targetUserId);
+    }
     return {
       isFriend: true,
       requested: false,
@@ -1576,15 +1599,17 @@ export async function cancelFriendRequestFs(requesterId: string, targetUserId: s
   try {
     await withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 6000);
   } catch (err) {
-    if (isOfflineOrUnavailableError(err)) {
-      await restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {});
-    } else {
-      const existing = await getDocDataFromServerWithRestFallback(reqPath, 'friend_requests', reqId).catch(() => ({
-        exists: false,
-      }));
-      if (existing.exists) {
-        handleFirestoreError(err, OperationType.DELETE, reqPath);
-      }
+    try {
+      await restCommitWrites([{ type: 'delete', path: reqPath }]);
+      return;
+    } catch {
+      // Check if doc still exists before propagating error
+    }
+    const existing = await getDocDataFromServerWithRestFallback(reqPath, 'friend_requests', reqId).catch(() => ({
+      exists: false,
+    }));
+    if (existing.exists) {
+      handleFirestoreError(err, OperationType.DELETE, reqPath);
     }
   }
 }
@@ -1602,20 +1627,12 @@ export async function respondFriendRequestFs(
 }> {
   const reqId = `${requesterId}_${targetId}`;
   const reqPath = `friend_requests/${reqId}`;
-  const reverseReqId = `${targetId}_${requesterId}`;
   const friendId = getFriendDocIdFs(targetId, requesterId);
   const friendPath = `friends/${friendId}`;
   const [userA, userB] = targetId < requesterId ? [targetId, requesterId] : [requesterId, targetId];
 
   if (action === 'reject') {
-    await Promise.all([
-      withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 4500).catch(() =>
-        restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {})
-      ),
-      withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reverseReqId)), 4500).catch(() =>
-        restCommitWrites([{ type: 'delete', path: `friend_requests/${reverseReqId}` }]).catch(() => {})
-      ),
-    ]);
+    await purgeStaleFriendRequestFs(targetId, requesterId);
     return { isFriend: false, conversationId: null, conversation: null };
   }
 
@@ -1673,15 +1690,8 @@ export async function respondFriendRequestFs(
     }
   }
 
-  // Delete incoming request (and any reverse request if both sent simultaneously)
-  await Promise.all([
-    withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reqId)), 4500).catch(() =>
-      restCommitWrites([{ type: 'delete', path: reqPath }]).catch(() => {})
-    ),
-    withFirestoreTimeout(deleteDoc(doc(db, 'friend_requests', reverseReqId)), 4500).catch(() =>
-      restCommitWrites([{ type: 'delete', path: `friend_requests/${reverseReqId}` }]).catch(() => {})
-    ),
-  ]);
+  // Delete incoming request (and any reverse request if both sent simultaneously) reliably
+  await purgeStaleFriendRequestFs(targetId, requesterId);
 
   const actorName = targetProfile?.display_name || targetProfile?.username || 'Someone';
   const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;

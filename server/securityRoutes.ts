@@ -180,6 +180,10 @@ function getCachedGoogleStepUpToken(userId: string): { idToken: string; uid: str
   return { idToken: entry.idToken, uid: entry.uid };
 }
 
+export function getCachedUserFirebaseToken(userId: string): { idToken: string; uid: string } | null {
+  return getCachedGoogleStepUpToken(userId);
+}
+
 export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
   const router = express.Router();
 
