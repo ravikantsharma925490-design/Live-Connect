@@ -54,7 +54,9 @@ export interface AppConfigSnapshot {
   maintenanceMode: boolean;
   maintenanceMessage: string;
   bannedWords: BannedWordRule[];
+  isAdminStaff?: boolean;
   adminRole: 'none' | 'super_admin' | 'moderator' | 'support';
+  officialChatModeratorsEnabled?: boolean;
   unreadWarnings: UnreadWarningItem[];
   unreadAnnouncements: Array<{
     id: string;
@@ -156,7 +158,9 @@ export async function fetchAppConfigSnapshot(includeAuth = true): Promise<AppCon
       maintenanceMode: Boolean(data.maintenanceMode),
       maintenanceMessage: String(data.maintenanceMessage || ''),
       bannedWords: Array.isArray(data.bannedWords) ? data.bannedWords : [],
+      isAdminStaff: Boolean(data.isAdminStaff),
       adminRole: data.adminRole || (data.isAdminStaff ? 'moderator' : 'none'),
+      officialChatModeratorsEnabled: Boolean(data.officialChatModeratorsEnabled),
       unreadWarnings: Array.isArray(data.unreadWarnings) ? data.unreadWarnings : [],
       unreadAnnouncements: Array.isArray(data.unreadAnnouncements)
         ? data.unreadAnnouncements

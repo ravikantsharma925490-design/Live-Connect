@@ -47,9 +47,11 @@ export interface OfficialChatTabState {
   unreadCount: number;
   isVisible: boolean;
   loading: boolean;
+  canManageOfficialChat?: boolean;
   onMarkAsRead: () => Promise<void>;
   onDeleteMessageForMe: (messageId: string) => Promise<void>;
   onClearChatForMe: () => Promise<void>;
+  onRefresh?: () => Promise<void>;
 }
 
 interface MessagesTabProps extends FriendActionHandlers {
@@ -1191,10 +1193,12 @@ export const MessagesTab: React.FC<MessagesTabProps> = ({
             messages={officialChat.messages}
             unreadCount={officialChat.unreadCount}
             loading={officialChat.loading}
+            canManageOfficialChat={Boolean(officialChat.canManageOfficialChat)}
             onBack={() => onSelectConversation(null)}
             onMarkAsRead={officialChat.onMarkAsRead}
             onDeleteMessageForMe={officialChat.onDeleteMessageForMe}
             onClearChatForMe={officialChat.onClearChatForMe}
+            onRefreshOfficialChat={officialChat.onRefresh}
           />
         ) : (
           <ChatWindow

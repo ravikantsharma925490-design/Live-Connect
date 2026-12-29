@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { onAuthStateChanged, signOut as fbSignOut, User as FirebaseUser } from 'firebase/auth';
 import { isGoogleCancelError, signInWithGoogleAuto } from '@/src/lib/googleAuthClient';
 import {
+  ArrowLeft,
   LayoutDashboard,
   Users,
   Flag,
@@ -125,8 +126,16 @@ export const AdminRoot: React.FC = () => {
   // Lockout timer countdown
   const [lockSecondsLeft, setLockSecondsLeft] = useState(0);
 
-  // Navigation
-  const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
+  // Navigation (supports /admin?tab=official_chat deep-link)
+  const [activeTab, setActiveTab] = useState<AdminTab>(() => {
+    if (typeof window !== 'undefined') {
+      const param = new URLSearchParams(window.location.search).get('tab');
+      if (param && NAV_ITEMS.some((item) => item.id === param)) {
+        return param as AdminTab;
+      }
+    }
+    return 'dashboard';
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const lastActivityRef = useRef<number>(Date.now());
@@ -791,6 +800,16 @@ export const AdminRoot: React.FC = () => {
             </p>
             <p className="text-[11px] text-neutral-500">Auto-lock: 15m idle</p>
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              window.location.href = '/';
+            }}
+            className="w-full px-3 py-2 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-950/50 text-xs font-semibold text-blue-700 dark:text-blue-300 flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to Chat App</span>
+          </button>
           <button
             type="button"
             onClick={() => void handleSignOutAll()}

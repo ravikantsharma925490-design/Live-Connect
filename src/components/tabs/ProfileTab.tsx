@@ -68,6 +68,7 @@ interface ProfileTabProps {
   canPromptInstall?: boolean;
   onInstallApp?: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
   onRefreshProfile?: () => Promise<void> | void;
+  isAdminStaff?: boolean;
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({
@@ -93,6 +94,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   canPromptInstall = false,
   onInstallApp,
   onRefreshProfile,
+  isAdminStaff = false,
 }) => {
   const { currentLanguage, openLanguageModal, t } = useLanguage();
   // Theme state
@@ -596,6 +598,32 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                     <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-[#0095F6] transition-colors">
                       {t('title.accountStatus', 'Account Status & Strikes')}
                     </h5>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 rtl:rotate-180 transition-transform" />
+              </button>
+            )}
+
+            {/* 4b1. Admin Console (strictly visible to admin staff IDs) */}
+            {isAdminStaff && (
+              <button
+                type="button"
+                onClick={() => {
+                  window.location.href = '/admin';
+                }}
+                className="w-full p-4 md:px-6 flex items-center justify-between hover:bg-neutral-50/50 dark:hover:bg-neutral-800/40 transition-colors text-start group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5">
+                  <div className="p-2.5 rounded-2xl bg-sky-500/10 text-sky-600 dark:text-sky-400">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h5 className="text-sm font-bold text-neutral-900 dark:text-neutral-100 group-hover:text-sky-600 transition-colors">
+                      Admin Console
+                    </h5>
+                    <p className="text-xs text-neutral-500">
+                      Manage Official Chat, users, reports &amp; app controls
+                    </p>
                   </div>
                 </div>
                 <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 rtl:rotate-180 transition-transform" />

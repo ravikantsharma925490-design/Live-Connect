@@ -1209,6 +1209,21 @@ function LiveConnectApp() {
     );
   }
 
+  const effectiveAdminRole =
+    appConfig?.adminRole && appConfig.adminRole !== 'none'
+      ? appConfig.adminRole
+      : profile?.admin_role && profile.admin_role !== 'none'
+        ? profile.admin_role
+        : user?.admin_role || 'none';
+  const canManageOfficialChat =
+    effectiveAdminRole === 'super_admin' ||
+    (effectiveAdminRole === 'moderator' && Boolean(appConfig?.officialChatModeratorsEnabled));
+  const isAdminStaff =
+    Boolean(appConfig?.isAdminStaff) ||
+    effectiveAdminRole === 'super_admin' ||
+    effectiveAdminRole === 'moderator' ||
+    effectiveAdminRole === 'support';
+
   const isCallActive = Boolean(activeCallState || incomingCall);
   const hideBottomChrome =
     isCallActive ||
@@ -1256,9 +1271,11 @@ function LiveConnectApp() {
               unreadCount: officialChat.unreadCount,
               isVisible: officialChat.isVisible,
               loading: officialChat.loading,
+              canManageOfficialChat,
               onMarkAsRead: officialChat.markAsRead,
               onDeleteMessageForMe: officialChat.deleteMessageForMe,
               onClearChatForMe: officialChat.clearChatForMe,
+              onRefresh: officialChat.refreshOfficialChat,
             }}
             onSelectConversation={(id) => setActiveConversationId(id)}
             onOpenSearch={() => setIsSearchOpen(true)}
@@ -1416,6 +1433,7 @@ function LiveConnectApp() {
             canPromptInstall={pwa.canPromptInstall}
             onInstallApp={pwa.promptInstall}
             onRefreshProfile={handleRefreshProfile}
+            isAdminStaff={isAdminStaff}
           />
         )}
       </main>
