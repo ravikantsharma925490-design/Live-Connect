@@ -242,6 +242,17 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS media_assets (
+    asset_key TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    provider TEXT,
+    category TEXT,
+    resource_type TEXT,
+    url TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_media_assets_owner ON media_assets(owner_user_id);
+
   CREATE TABLE IF NOT EXISTS bans (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -902,7 +913,7 @@ db.exec(`
   UPDATE users SET status = 'suspended', ban_until = COALESCE(ban_until, banned_until)
     WHERE banned_until IS NOT NULL AND banned_until != '' AND status = 'active';
   UPDATE users SET role = 'admin', admin_role = 'super_admin'
-    WHERE LOWER(email) = 'ravikantsharma92547@gmail.com';
+    WHERE LOWER(email) = 'ravikantsharma92547@gmail.com' AND email_confirmed = 1;
 `);
 
 // Enforce 1 phone number = 1 account in SQLite (safe dedupe on legacy rows first)
@@ -1183,7 +1194,7 @@ export function verifyPassword(password: string, storedHash: string | null | und
 
 export function resolveEffectiveAdminRole(row?: Partial<DbUserRow> | null): AdminPanelRole {
   if (!row) return 'none';
-  if (String(row.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL) {
+  if (String(row.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL && Boolean(row.email_confirmed)) {
     return 'super_admin';
   }
   const ar = String(row.admin_role || '').toLowerCase();
@@ -1257,11 +1268,11 @@ export function formatProfile(
     bio: viewerCanSeeFull ? (row.bio ?? 'Hey there! I am using LiveConnect.') : null,
     gender: viewerCanSeeFull ? (row.gender || null) : null,
     country: viewerCanSeeFull ? (row.country || null) : null,
-    cloudinary_public_id: row.cloudinary_public_id || undefined,
-    b2_file_id: row.b2_file_id || undefined,
-    b2_file_name: row.b2_file_name || undefined,
+    cloudinary_public_id: viewerCanSeeFull ? (row.cloudinary_public_id || undefined) : undefined,
+    b2_file_id: viewerCanSeeFull ? (row.b2_file_id || undefined) : undefined,
+    b2_file_name: viewerCanSeeFull ? (row.b2_file_name || undefined) : undefined,
     status: (userRow?.status || 'active') as 'active' | 'restricted' | 'suspended' | 'disabled' | 'deactivated',
-    strike_count: Number(userRow?.strike_count || 0),
+    strike_count: viewerCanSeeFull ? Number(userRow?.strike_count || 0) : 0,
     role: (adminRole === 'super_admin' ? 'admin' : userRow?.role || 'user') as 'user' | 'moderator' | 'admin',
     admin_role: adminRole,
     is_verified: Boolean(userRow?.is_verified || row.is_verified),
@@ -1275,6 +1286,64 @@ export function formatProfile(
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+}
+
+export function recordMediaAssetOwner(params: {
+  keys: Array<string | null | undefined>;
+  ownerUserId: string;
+  provider?: string | null;
+  category?: string | null;
+  resourceType?: string | null;
+  url?: string | null;
+}): void {
+  const ownerId = String(params.ownerUserId || '').trim();
+  if (!ownerId) return;
+  const nowIso = new Date().toISOString();
+  const keySet = new Set<string>();
+  for (const raw of params.keys) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    keySet.add(trimmed);
+    const withoutB2 = trimmed.replace(/^b2:/i, '');
+    if (withoutB2) {
+      keySet.add(withoutB2);
+      if (params.provider === 'b2' || /^b2:/i.test(trimmed)) {
+        keySet.add(`b2:${withoutB2}`);
+      }
+    }
+  }
+  const stmt = db.prepare(`
+    INSERT INTO media_assets (asset_key, owner_user_id, provider, category, resource_type, url, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(asset_key) DO NOTHING
+  `);
+  for (const k of keySet) {
+    stmt.run(
+      k,
+      ownerId,
+      params.provider || null,
+      params.category || null,
+      params.resourceType || null,
+      params.url || null,
+      nowIso
+    );
+  }
+}
+
+export function getMediaAssetOwner(rawRef: string): { found: boolean; ownerUserId: string | null } {
+  const trimmed = String(rawRef || '').trim();
+  if (!trimmed) return { found: false, ownerUserId: null };
+  const withoutB2 = trimmed.replace(/^b2:/i, '');
+  const withB2 = `b2:${withoutB2}`;
+  const row = db
+    .prepare(
+      `SELECT owner_user_id FROM media_assets
+       WHERE asset_key IN (?, ?, ?) OR (url IS NOT NULL AND url = ?)
+       LIMIT 1`
+    )
+    .get(trimmed, withoutB2, withB2, trimmed) as { owner_user_id: string } | undefined;
+  if (!row) return { found: false, ownerUserId: null };
+  return { found: true, ownerUserId: row.owner_user_id || null };
 }
 
 // ---------- User & Session Helpers ----------

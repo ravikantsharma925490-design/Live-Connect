@@ -620,9 +620,10 @@ export function useCall(currentUser?: Profile | null) {
         if (!incomingCallRef.current && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         hybridIncomingInFlight = true;
         try {
+          const authHeaders = await getAuthHeaders().catch(() => ({}));
           const res = await fetch('/api/calls/incoming', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
             body: JSON.stringify({
               userId: currentUser.id,
               username: currentUser.username,
@@ -841,9 +842,10 @@ export function useCall(currentUser?: Profile | null) {
       try {
         let foundCall: Call | null = null;
 
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
         const res = await fetch('/api/calls/incoming', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             userId: currentUser.id,
             username: currentUser.username,

@@ -782,9 +782,7 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
         googleAvailable: Boolean(liveUserRow.email),
         credentialsSynced,
         ...(credentialsPayload ? { credentialsPayload } : {}),
-        isSuperAdmin:
-          adminRole === 'super_admin' ||
-          String(liveUserRow.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL,
+        isSuperAdmin: adminRole === 'super_admin',
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load account security state.' });

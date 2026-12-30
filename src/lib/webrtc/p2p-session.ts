@@ -16,6 +16,7 @@ import {
   sanitizeOptionalStr,
 } from '@/src/lib/firebase/client';
 import { generateUUID } from '@/src/lib/utils';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 export interface WebRTCSessionCallbacks {
   onConnected?: () => void;
@@ -786,9 +787,10 @@ export class WebRTCP2PSession {
         return true;
       }
 
+      const authHeaders = await getAuthHeaders().catch(() => ({}));
       const res = await fetch('/api/calls/signal', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify(payload),
       }).catch(() => null);
       return Boolean(res && res.ok);
@@ -967,9 +969,10 @@ export class WebRTCP2PSession {
     this.pollInterval = setInterval(async () => {
       if (this.isClosed || !this.pc) return;
       try {
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
         const res = await fetch('/api/calls/signals', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             callId: this.callId,
             targetId: this.currentUserId,

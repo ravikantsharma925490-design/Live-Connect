@@ -28,6 +28,7 @@ import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
 import { submitProblemReportFs } from '@/src/lib/firebase/services';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { BACK_PRIORITY, useBackHandler } from '@/src/lib/backNavigation';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 interface HelpCenterProps {
   currentUser?: Profile | null;
@@ -197,9 +198,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
           reportDetails.trim()
         );
       } else {
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
         const res = await fetch('/api/reports/create', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             userId: currentUser?.id || null,
             category: reportCategory,
@@ -242,9 +244,10 @@ export const HelpCenter: React.FC<HelpCenterProps> = ({
           combinedDescription
         );
       } else {
+        const authHeaders = await getAuthHeaders().catch(() => ({}));
         const res = await fetch('/api/reports/create', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             userId: currentUser?.id || null,
             category: 'support_inquiry',

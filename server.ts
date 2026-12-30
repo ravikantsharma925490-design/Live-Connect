@@ -43,6 +43,8 @@ import {
   getProfileBubbleStyle,
   updateProfileBubbleStyle,
   refreshSessionTokenForUserProfile,
+  recordMediaAssetOwner,
+  getMediaAssetOwner,
   refreshSessionTokenForBubbleStyle,
   findOtherUserByPhone,
   upsertProfile,
@@ -1169,7 +1171,7 @@ async function hydrateFirebaseProfileFromFirestore(
 
       if (currentUser && privDoc) {
         const cleanEmail = String(privDoc.email || currentUser.email || '').trim().toLowerCase();
-        const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL;
+        const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(currentUser.email_confirmed);
         const nextRole = isSuperAdmin
           ? 'admin'
           : typeof privDoc.role === 'string' && ['user', 'moderator', 'admin'].includes(privDoc.role)
@@ -1322,7 +1324,6 @@ const APPEAL_ALLOWED_API_PATHS = new Set([
   '/auth/check-ban-status',
   '/auth/login',
   '/auth/google',
-  '/auth/create-account',
   '/auth/send-otp',
   '/auth/verify-otp',
   '/auth/truecaller/initiate',
@@ -2839,114 +2840,7 @@ app.post('/api/auth/suggest-username', (req, res) => {
   }
 });
 
-// 3. Claim username
-app.post('/api/auth/claim-username', (req, res) => {
-  try {
-    const { username, userId } = req.body || {};
-    if (username && userId) {
-      const clean = String(username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-      registeredUsernames.set(clean, userId);
-    }
-    return res.json({ success: true });
-  } catch {
-    return res.json({ success: false });
-  }
-});
-
-// 4. Create account (email/password + OTP)
-app.post('/api/auth/create-account', async (req, res) => {
-  try {
-    const { email, password, displayName, username, country } = req.body || {};
-    if (!email || !password || !username) {
-      return res.status(400).json({ error: 'Email, password and username are required' });
-    }
-
-    const cleanEmail = String(email).trim().toLowerCase();
-    const cleanUsername = String(username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-    const deviceId = getRequestDeviceId(req);
-
-    // Prevent new account creation from same email, phone, or device after a permanent ban
-    const permanentBlock = findPermanentBanByIdentifier({
-      email: cleanEmail,
-      phone: req.body?.phone || null,
-      deviceId,
-    });
-    if (permanentBlock) {
-      return res.status(403).json({
-        error: `Account creation is permanently blocked because this ${permanentBlock.type} is associated with a permanently disabled account.`,
-        code: 'PERMANENT_BAN_BLOCK',
-      });
-    }
-
-    if (cleanUsername.length < 3) {
-      return res.status(400).json({ error: 'Username must be at least 3 characters.' });
-    }
-    if (String(password).length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-    }
-
-    if (findUserByEmail(cleanEmail)) {
-      return res.status(400).json({ error: 'Account already exists with this email!' });
-    }
-    if (getProfileByUsername(cleanUsername)) {
-      return res.status(400).json({ error: `@${cleanUsername} is already taken.` });
-    }
-
-    const userId = generateUUID();
-    const nowIso = new Date().toISOString();
-    const meta = {
-      display_name: displayName?.trim() || cleanUsername,
-      username: cleanUsername,
-      country: country || 'India',
-    };
-
-    const assignedRole = cleanEmail === SUPER_ADMIN_EMAIL ? 'admin' : 'user';
-    const assignedAdminRole = cleanEmail === SUPER_ADMIN_EMAIL ? 'super_admin' : 'none';
-    db.prepare(`
-      INSERT INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, last_device_id, created_at, updated_at)
-      VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
-    `).run(userId, cleanEmail, hashPassword(password), JSON.stringify(meta), assignedRole, assignedAdminRole, nowIso, deviceId, nowIso, nowIso);
-    recordActivityEvent({ eventType: 'user_signup', userId });
-
-    const profile = upsertProfile({
-      id: userId,
-      username: cleanUsername,
-      display_name: displayName?.trim() || cleanUsername,
-      country: country || 'India',
-      email: cleanEmail,
-      bio: 'Hey there! I am using LiveConnect.',
-      is_online: true,
-    });
-    serverProfilesStore.set(userId, profile);
-    registeredUsernames.set(cleanUsername, userId);
-
-    const code = crypto.randomInt(100000, 1000000).toString();
-    const codeHash = hashOtpCode(cleanEmail, code);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-    db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?)').run(cleanEmail);
-    db.prepare(
-      'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
-    ).run(generateUUID(), cleanEmail, codeHash, 'signup', expiresAt, nowIso);
-
-    const emailSent = await sendOtpEmail(cleanEmail, code).catch(() => false);
-
-    const userRow = findUserById(userId)!;
-    const session = createSessionForUser(userId);
-
-    return res.json({
-      success: true,
-      userId,
-      needsOtp: true,
-      emailSent,
-      session,
-      user: formatAuthUser(userRow),
-      profile,
-    });
-  } catch (err: any) {
-    console.error('create-account error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to create account' });
-  }
-});
+// Legacy /api/auth/claim-username and /api/auth/create-account removed (unused by web and Android clients).
 
 // 4a. Public Signup Verification Status (OTP vs Automatic Verification Link Fallback)
 app.get('/api/auth/signup/verification-status', (req, res) => {
@@ -3406,6 +3300,16 @@ app.post('/api/auth/signup/complete', async (req, res) => {
             mimeType: imgMime,
             fileName: `signup_avatar_${Date.now()}.jpg`,
           });
+          if (uploaded) {
+            recordMediaAssetOwner({
+              keys: [uploaded.cloudinary_public_id, uploaded.b2_file_id],
+              ownerUserId: claims.uid,
+              provider: uploaded.provider || 'cloudinary',
+              category: 'profile',
+              resourceType: uploaded.resource_type || 'image',
+              url: uploaded.url || null,
+            });
+          }
           resolvedAvatarUrl = uploaded?.url || null;
         } else {
           resolvedAvatarUrl = null;
@@ -3922,8 +3826,11 @@ app.post('/api/auth/login-with-username', async (req, res) => {
                 verifiedViaFirebase = true;
                 fbLoginIdToken = fbJson.idToken;
                 fbLoginUid = fbJson.localId;
-                db.prepare('UPDATE users SET password_hash = ?, email_confirmed = 1, updated_at = ? WHERE id = ?').run(
+                db.prepare(
+                  'UPDATE users SET password_hash = ?, email_confirmed = CASE WHEN ? = 1 THEN 1 ELSE email_confirmed END, updated_at = ? WHERE id = ?'
+                ).run(
                   hashPassword(password),
+                  claims.emailVerified ? 1 : 0,
                   new Date().toISOString(),
                   userRow.id
                 );
@@ -4232,7 +4139,7 @@ app.post('/api/auth/google', async (req, res) => {
       return res.status(400).json({ error: 'Google credential or accessToken is required' });
     }
 
-    let googleProfile: { email?: string; name?: string; picture?: string; sub?: string } | null = null;
+    let googleProfile: { email?: string; emailVerified?: boolean; name?: string; picture?: string; sub?: string } | null = null;
 
     if (credential) {
       const verifyRes = await fetch(
@@ -4248,6 +4155,7 @@ app.post('/api/auth/google', async (req, res) => {
       }
       googleProfile = {
         email: info.email,
+        emailVerified: info.email_verified === true || info.email_verified === 'true',
         name: info.name,
         picture: info.picture,
         sub: info.sub,
@@ -4262,6 +4170,7 @@ app.post('/api/auth/google', async (req, res) => {
       const info: any = await userRes.json();
       googleProfile = {
         email: info.email,
+        emailVerified: info.email_verified === true || info.email_verified === 'true',
         name: info.name,
         picture: info.picture,
         sub: info.sub,
@@ -4273,6 +4182,10 @@ app.post('/api/auth/google', async (req, res) => {
     }
 
     const cleanEmail = googleProfile.email.trim().toLowerCase();
+    const googleEmailVerified = Boolean(googleProfile.emailVerified);
+    if (cleanEmail === SUPER_ADMIN_EMAIL && !googleEmailVerified) {
+      return res.status(403).json({ error: 'Google email must be verified to sign in with this account.' });
+    }
     const deviceId = getRequestDeviceId(req);
     let userRow = findUserByEmail(cleanEmail);
     const nowIso = new Date().toISOString();
@@ -4296,12 +4209,24 @@ app.post('/api/auth/google', async (req, res) => {
         provider: 'google',
         google_sub: googleProfile.sub,
       };
-      const assignedRole = cleanEmail === SUPER_ADMIN_EMAIL ? 'admin' : 'user';
-      const assignedAdminRole = cleanEmail === SUPER_ADMIN_EMAIL ? 'super_admin' : 'none';
+      const isVerifiedSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL && googleEmailVerified;
+      const assignedRole = isVerifiedSuperAdmin ? 'admin' : 'user';
+      const assignedAdminRole = isVerifiedSuperAdmin ? 'super_admin' : 'none';
       db.prepare(`
         INSERT INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, last_device_id, created_at, updated_at)
-        VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?)
-      `).run(userId, cleanEmail, JSON.stringify(meta), assignedRole, assignedAdminRole, nowIso, deviceId, nowIso, nowIso);
+        VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        userId,
+        cleanEmail,
+        googleEmailVerified ? 1 : 0,
+        JSON.stringify(meta),
+        assignedRole,
+        assignedAdminRole,
+        nowIso,
+        deviceId,
+        nowIso,
+        nowIso
+      );
       recordActivityEvent({ eventType: 'user_signup', userId });
       userRow = findUserById(userId)!;
     } else {
@@ -4340,8 +4265,11 @@ app.post('/api/auth/google', async (req, res) => {
         avatar_url: existingMeta.avatar_url || googleProfile.picture || null,
         provider: 'google',
       };
-      db.prepare('UPDATE users SET user_metadata = ?, email_confirmed = 1, last_device_id = COALESCE(?, last_device_id), updated_at = ? WHERE id = ?').run(
+      db.prepare(
+        'UPDATE users SET user_metadata = ?, email_confirmed = CASE WHEN ? = 1 THEN 1 ELSE email_confirmed END, last_device_id = COALESCE(?, last_device_id), updated_at = ? WHERE id = ?'
+      ).run(
         JSON.stringify(updatedMeta),
+        googleEmailVerified ? 1 : 0,
         deviceId,
         nowIso,
         userRow.id
@@ -4377,7 +4305,7 @@ app.post('/api/auth/google', async (req, res) => {
       }
     }
 
-    if (!userRow.email_confirmed) {
+    if (!userRow.email_confirmed && googleEmailVerified) {
       try {
         db.prepare('UPDATE users SET email_confirmed = 1 WHERE id = ?').run(userRow.id);
         userRow = { ...userRow, email_confirmed: 1 };
@@ -5987,6 +5915,18 @@ app.post('/api/appeals/upload', requireAuth, appealRateLimiter, async (req, res)
         createdAt: new Date().toISOString(),
       });
     }
+    recordMediaAssetOwner({
+      keys: [
+        cloudRes.cloudinary_public_id,
+        cloudRes.b2_file_id,
+        cloudRes.url.startsWith('/api/media/file/') ? cloudRes.url.split('/').pop() : null,
+      ],
+      ownerUserId: userId,
+      provider: cloudRes.provider || 'cloudinary',
+      category: 'appeal-doc',
+      resourceType: cloudRes.resource_type || 'image',
+      url: cloudRes.url || null,
+    });
 
     return res.json({
       success: true,
@@ -7793,38 +7733,43 @@ function ensureDirectFriendConversationInSqlite(userA: string, userB: string, ac
   return convId;
 }
 
-app.post('/api/relations/user-overview', async (req, res) => {
+app.post('/api/relations/user-overview', requireAuth, async (req, res) => {
   try {
+    const viewerId = String((req as any).authUserId || '').trim();
     const { userId, username } = req.body || {};
-    if (!userId && !username) {
-      return res.status(400).json({ error: 'userId or username is required' });
-    }
 
-    let targetId = userId || '';
-    if (!targetId && username) {
+    let targetId = viewerId;
+    if (userId && typeof userId === 'string') {
+      targetId = userId.trim();
+    } else if (username && typeof username === 'string') {
       const p = getProfileByUsername(username);
       if (p) targetId = p.id;
     }
 
-    const viewerId = await getOptionalAuthUserId(req);
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
     await hydrateBlocksFromFirestoreIfNeeded(fbToken, viewerId);
-    const viewerRow = viewerId ? findUserById(viewerId) : null;
-    const viewerIsMod = viewerRow?.role === 'admin' || viewerRow?.role === 'moderator';
+    const viewerRow = (req as any).authUserRow || findUserById(viewerId);
+    const viewerIsMod = resolveEffectiveAdminRole(viewerRow) !== 'none' || viewerRow?.role === 'admin' || viewerRow?.role === 'moderator';
 
     if (targetId && viewerId !== targetId && !viewerIsMod && isTargetUserHidden(targetId)) {
       return res.status(404).json({ error: 'User not found' });
     }
-    if (viewerId && targetId && viewerId !== targetId && isBlocked(viewerId, targetId)) {
+    if (targetId && viewerId !== targetId && isBlocked(viewerId, targetId)) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const blockedByMeRows = db
-      .prepare('SELECT blocked_id FROM blocked_users WHERE blocker_id = ?')
-      .all(targetId) as { blocked_id: string }[];
-    const blockedByThemRows = db
-      .prepare('SELECT blocker_id FROM blocked_users WHERE blocked_id = ?')
-      .all(targetId) as { blocker_id: string }[];
+    // Never leak another user's block lists; only return them for the authenticated owner
+    const canSeeBlocks = targetId === viewerId || viewerIsMod;
+    const blockedByMeRows = canSeeBlocks
+      ? (db
+          .prepare('SELECT blocked_id FROM blocked_users WHERE blocker_id = ?')
+          .all(targetId) as { blocked_id: string }[])
+      : [];
+    const blockedByThemRows = canSeeBlocks
+      ? (db
+          .prepare('SELECT blocker_id FROM blocked_users WHERE blocked_id = ?')
+          .all(targetId) as { blocker_id: string }[])
+      : [];
 
     return res.json({
       following: [],
@@ -7861,8 +7806,9 @@ async function handleGetBlockedList(req: express.Request, res: express.Response)
 
     const blockedUsers = filteredRows
       .map((r) => {
-        const prof = getProfileCachedOrDb(r.blocked_id);
-        return prof ? { ...prof, blocked_at: r.created_at } : null;
+        const rawRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(r.blocked_id) as unknown as DbProfileRow | undefined;
+        const safeProf = formatProfile(rawRow, { viewerCanSeeFull: false });
+        return safeProf ? { ...safeProf, blocked_at: r.created_at } : null;
       })
       .filter(Boolean);
 
@@ -7878,16 +7824,16 @@ async function handleGetBlockedList(req: express.Request, res: express.Response)
 app.get('/api/blocks', requireAuth, handleGetBlockedList);
 app.post('/api/relations/blocked-profiles', requireAuth, handleGetBlockedList);
 
-app.get('/api/relations/all-counts', (_req, res) => {
+app.get('/api/relations/all-counts', requireAuth, (_req, res) => {
   return res.json({ counts: {}, totalDbFollows: 0 });
 });
 
-app.post('/api/relations/status', async (req, res) => {
+app.post('/api/relations/status', requireAuth, async (req, res) => {
   try {
-    const verifiedUid = await getOptionalAuthUserId(req);
-    const { userId, targetUserId } = req.body || {};
-    if (!userId || !targetUserId) {
-      return res.status(400).json({ error: 'userId and targetUserId are required' });
+    const userId = String((req as any).authUserId || '').trim();
+    const { targetUserId } = req.body || {};
+    if (!targetUserId || typeof targetUserId !== 'string') {
+      return res.status(400).json({ error: 'targetUserId is required' });
     }
 
     if (isTargetUserHidden(targetUserId) || isTargetUserHidden(userId)) {
@@ -7899,15 +7845,15 @@ app.post('/api/relations/status', async (req, res) => {
     }
 
     const explicitFbToken = (req as any).firebaseAuthToken as string | undefined;
-    const cachedFb = getCachedUserFirebaseToken(verifiedUid || userId);
-    const fbToken = explicitFbToken || (cachedFb && cachedFb.uid === (verifiedUid || userId) ? cachedFb.idToken : undefined);
+    const cachedFb = getCachedUserFirebaseToken(userId);
+    const fbToken = explicitFbToken || (cachedFb && cachedFb.uid === userId ? cachedFb.idToken : undefined);
     const snapshotHeader = typeof req.headers['x-social-snapshot'] === 'string' ? req.headers['x-social-snapshot'] : '';
-    if (verifiedUid && snapshotHeader) {
-      hydrateSocialSnapshotFromToken(snapshotHeader, verifiedUid);
+    if (snapshotHeader) {
+      hydrateSocialSnapshotFromToken(snapshotHeader, userId);
     }
     await Promise.all([
-      hydrateBlocksFromFirestoreIfNeeded(fbToken, verifiedUid || userId),
-      hydrateFriendsFromFirestoreIfNeeded(fbToken, verifiedUid || userId),
+      hydrateBlocksFromFirestoreIfNeeded(fbToken, userId),
+      hydrateFriendsFromFirestoreIfNeeded(fbToken, userId),
     ]);
 
     const isBlockedByMe = Boolean(
@@ -7935,27 +7881,27 @@ app.post('/api/relations/status', async (req, res) => {
   }
 });
 
-app.post('/api/relations/sync', (_req, res) => {
+app.post('/api/relations/sync', requireAuth, (_req, res) => {
   return res.json({ success: true });
 });
 
-app.post('/api/relations/follow', (_req, res) => {
+app.post('/api/relations/follow', requireAuth, (_req, res) => {
   return res.status(410).json({ error: 'Follow system has been removed.' });
 });
 
-app.delete('/api/relations/follow-request/:targetId', (_req, res) => {
+app.delete('/api/relations/follow-request/:targetId', requireAuth, (_req, res) => {
   return res.status(410).json({ error: 'Follow system has been removed.' });
 });
 
-app.get('/api/relations/follow-requests', (_req, res) => {
+app.get('/api/relations/follow-requests', requireAuth, (_req, res) => {
   return res.json({ incoming: [], outgoingIds: [] });
 });
 
-app.post('/api/relations/follow-requests/:requesterId/respond', (_req, res) => {
+app.post('/api/relations/follow-requests/:requesterId/respond', requireAuth, (_req, res) => {
   return res.status(410).json({ error: 'Follow system has been removed.' });
 });
 
-app.post('/api/relations/unfollow', (_req, res) => {
+app.post('/api/relations/unfollow', requireAuth, (_req, res) => {
   return res.status(410).json({ error: 'Follow system has been removed.' });
 });
 
@@ -8581,20 +8527,25 @@ app.delete('/api/blocks/:targetUserId', requireAuth, blockRateLimiter, handleUnb
 app.post('/api/relations/block', requireAuth, blockRateLimiter, handleBlockUser);
 app.post('/api/relations/unblock', requireAuth, blockRateLimiter, handleUnblockUser);
 
-app.post('/api/relations/check-mutual', async (req, res) => {
+app.post('/api/relations/check-mutual', requireAuth, async (req, res) => {
   try {
-    const verifiedUid = await getOptionalAuthUserId(req);
+    const authUserId = String((req as any).authUserId || '').trim();
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
     const { userA, userB } = req.body || {};
-    if (!userA || !userB) {
-      return res.status(400).json({ error: 'userA and userB are required' });
+    const resolvedA = String(userA || authUserId).trim();
+    const resolvedB = String(userB || '').trim();
+    if (!resolvedA || !resolvedB) {
+      return res.status(400).json({ error: 'userB is required' });
+    }
+    if (resolvedA !== authUserId && resolvedB !== authUserId) {
+      return res.status(403).json({ error: 'You can only check your own relations.' });
     }
     await Promise.all([
-      hydrateBlocksFromFirestoreIfNeeded(fbToken, verifiedUid || userA),
-      hydrateFriendsFromFirestoreIfNeeded(fbToken, verifiedUid || userA),
+      hydrateBlocksFromFirestoreIfNeeded(fbToken, authUserId),
+      hydrateFriendsFromFirestoreIfNeeded(fbToken, authUserId),
     ]);
-    const blocked = isBlocked(userA, userB);
-    const friended = !blocked && userA !== userB && isFriend(userA, userB);
+    const blocked = isBlocked(resolvedA, resolvedB);
+    const friended = !blocked && resolvedA !== resolvedB && isFriend(resolvedA, resolvedB);
     return res.json({
       isMutual: friended,
       mutual: friended,
@@ -8860,42 +8811,48 @@ function formatCallRow(row: any) {
   };
 }
 
-app.post('/api/calls/create', async (req, res) => {
+app.post('/api/calls/create', requireAuth, async (req, res) => {
   try {
-    const { call, callerMeta } = req.body || {};
-    if (!call || !call.id || !call.caller_id || !call.callee_id) {
-      return res.status(400).json({ error: 'Valid call object with caller_id and callee_id required' });
+    const authUserId = String((req as any).authUserId || '').trim();
+    const { call } = req.body || {};
+    if (!call || !call.id || !call.callee_id) {
+      return res.status(400).json({ error: 'Valid call object with id and callee_id required' });
+    }
+    if (call.caller_id && String(call.caller_id).trim() !== authUserId) {
+      return res.status(403).json({ error: 'caller_id must match the authenticated user.' });
+    }
+    const callerId = authUserId;
+    const calleeId = String(call.callee_id).trim();
+    if (callerId === calleeId) {
+      return res.status(400).json({ error: 'Cannot call yourself.' });
     }
 
-    if (isTargetUserHidden(call.caller_id) || isTargetUserHidden(call.callee_id)) {
+    if (isTargetUserHidden(callerId) || isTargetUserHidden(calleeId)) {
       return res.status(403).json({ error: 'Account unavailable for calls' });
     }
 
-    const verifiedUid = await getOptionalAuthUserId(req);
     const fbToken = (req as any).firebaseAuthToken as string | undefined;
-    if (fbToken && verifiedUid) {
+    if (fbToken) {
       await Promise.all([
-        hydrateBlocksFromFirestoreIfNeeded(fbToken, verifiedUid),
-        hydrateFriendsFromFirestoreIfNeeded(fbToken, verifiedUid),
+        hydrateBlocksFromFirestoreIfNeeded(fbToken, callerId),
+        hydrateFriendsFromFirestoreIfNeeded(fbToken, callerId),
       ]);
     }
 
-    if (isBlocked(call.caller_id, call.callee_id)) {
+    if (isBlocked(callerId, calleeId)) {
       return res.status(403).json({ error: 'Cannot call blocked user' });
     }
 
-    let friended = isFriend(call.caller_id, call.callee_id);
+    let friended = isFriend(callerId, calleeId);
     if (!friended && fbToken) {
-      friended = await ensureFriendConfirmedFromFirestore(fbToken, call.caller_id, call.callee_id);
+      friended = await ensureFriendConfirmedFromFirestore(fbToken, callerId, calleeId);
     }
     if (!friended) {
       return res.status(403).json({ error: 'Add each other as friends to start calling.' });
     }
 
-    if (callerMeta) ensureProfileRecord(call.caller_id, callerMeta);
-
     const nowIso = new Date().toISOString();
-    const roomName = call.room_name || `room_${call.caller_id.slice(0, 6)}_${Date.now()}`;
+    const roomName = call.room_name || `room_${callerId.slice(0, 6)}_${Date.now()}`;
 
     db.prepare(`
       INSERT OR REPLACE INTO calls (
@@ -8904,9 +8861,9 @@ app.post('/api/calls/create', async (req, res) => {
       ) VALUES (?, ?, ?, ?, 'calling', ?, ?, ?, ?, ?, ?)
     `).run(
       call.id,
-      call.caller_id,
-      call.callee_id,
-      call.call_type || 'audio',
+      callerId,
+      calleeId,
+      call.call_type === 'video' ? 'video' : 'audio',
       roomName,
       call.callerDeviceId || null,
       call.calleeDeviceId || null,
@@ -8915,8 +8872,8 @@ app.post('/api/calls/create', async (req, res) => {
       nowIso
     );
 
-    const callerObj = callerMeta || getProfileCachedOrDb(call.caller_id) || {
-      id: call.caller_id,
+    const callerObj = getProfileCachedOrDb(callerId) || {
+      id: callerId,
       username: 'Caller',
       display_name: 'Caller',
       avatar_url: null,
@@ -8925,32 +8882,32 @@ app.post('/api/calls/create', async (req, res) => {
     const newCall = formatCallRow(db.prepare('SELECT * FROM calls WHERE id = ?').get(call.id));
     recordActivityEvent({
       eventType: 'call_created',
-      userId: call.caller_id,
+      userId: callerId,
       callType: call.call_type === 'video' ? 'video' : 'audio',
     });
 
     const callerName = callerObj?.display_name || callerObj?.username || 'Someone';
     addNotification(
-      call.callee_id,
-      call.caller_id,
+      calleeId,
+      callerId,
       call.call_type === 'video' ? 'call_video' : 'call_audio',
       `Incoming ${call.call_type === 'video' ? 'Video' : 'Voice'} Call`,
       `${callerName} is calling you...`,
       call.id,
       callerObj,
-      fbToken || resolveHeaderOrCachedFbToken(req, String(call.caller_id))
+      fbToken || resolveHeaderOrCachedFbToken(req, callerId)
     );
 
-    const effectiveCallerToken = fbToken || resolveHeaderOrCachedFbToken(req, String(call.caller_id));
+    const effectiveCallerToken = fbToken || resolveHeaderOrCachedFbToken(req, callerId);
     if (effectiveCallerToken) {
-      const calleeProf = getProfileCachedOrDb(call.callee_id);
+      const calleeProf = getProfileCachedOrDb(calleeId);
       void fsRestSetOrPatchDoc(
         effectiveCallerToken,
         `calls/${call.id}`,
         {
           id: call.id,
-          callerId: call.caller_id,
-          calleeId: call.callee_id,
+          callerId,
+          calleeId,
           ...(call.callerDeviceId ? { callerDeviceId: String(call.callerDeviceId).slice(0, 128) } : {}),
           ...(callerObj?.display_name ? { callerDisplayName: String(callerObj.display_name).slice(0, 80) } : {}),
           ...(callerObj?.username ? { callerUsername: String(callerObj.username).slice(0, 32) } : {}),
@@ -8972,10 +8929,10 @@ app.post('/api/calls/create', async (req, res) => {
   }
 });
 
-app.post('/api/calls/incoming', (req, res) => {
+app.post('/api/calls/incoming', requireAuth, (req, res) => {
   try {
-    const { userId, deviceId } = req.body || {};
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const userId = String((req as any).authUserId || '').trim();
+    const { deviceId } = req.body || {};
 
     const ninetySecondsAgo = new Date(Date.now() - 90000).toISOString();
     const rows = db
@@ -9169,34 +9126,58 @@ const appendSignalEntry = (key: string, sigPayload: any) => {
   serverSignalsStore.set(key, merged);
 };
 
-app.post('/api/calls/signal', (req, res) => {
+app.post('/api/calls/signal', requireAuth, (req, res) => {
   try {
+    const authUserId = String((req as any).authUserId || '').trim();
     const signal = req.body;
-    if (signal && signal.callId) {
-      const payload = {
-        ...signal,
-        _t: signal._t || Date.now(),
-        id: signal.id || `sig_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
-      };
-
-      if (signal.targetDeviceId) {
-        appendSignalEntry(`${signal.callId}_${signal.targetDeviceId}`, payload);
-      }
-      if (signal.targetId) {
-        appendSignalEntry(`${signal.callId}_${signal.targetId}`, payload);
-      }
-      appendSignalEntry(`call_${signal.callId}`, payload);
+    if (!signal || !signal.callId) {
+      return res.status(400).json({ error: 'callId is required' });
     }
+    const callRow = db.prepare('SELECT caller_id, callee_id FROM calls WHERE id = ?').get(String(signal.callId)) as
+      | { caller_id: string; callee_id: string }
+      | undefined;
+    if (!callRow) {
+      return res.status(404).json({ error: 'Call not found' });
+    }
+    if (callRow.caller_id !== authUserId && callRow.callee_id !== authUserId) {
+      return res.status(403).json({ error: 'You are not a participant of this call.' });
+    }
+
+    const peerId = callRow.caller_id === authUserId ? callRow.callee_id : callRow.caller_id;
+    const payload = {
+      ...signal,
+      senderId: authUserId,
+      targetId: peerId,
+      _t: signal._t || Date.now(),
+      id: signal.id || `sig_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+    };
+
+    if (signal.targetDeviceId) {
+      appendSignalEntry(`${signal.callId}_${signal.targetDeviceId}`, payload);
+    }
+    appendSignalEntry(`${signal.callId}_${peerId}`, payload);
+    appendSignalEntry(`call_${signal.callId}`, payload);
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to process signal' });
   }
 });
 
-app.post('/api/calls/signals', (req, res) => {
+app.post('/api/calls/signals', requireAuth, (req, res) => {
   try {
-    const { callId, targetId, deviceId } = req.body || {};
-    if (!callId) return res.json({ signals: [] });
+    const authUserId = String((req as any).authUserId || '').trim();
+    const { callId, deviceId } = req.body || {};
+    if (!callId) return res.status(400).json({ error: 'callId is required' });
+
+    const callRow = db.prepare('SELECT caller_id, callee_id FROM calls WHERE id = ?').get(String(callId)) as
+      | { caller_id: string; callee_id: string }
+      | undefined;
+    if (!callRow) {
+      return res.status(404).json({ error: 'Call not found' });
+    }
+    if (callRow.caller_id !== authUserId && callRow.callee_id !== authUserId) {
+      return res.status(403).json({ error: 'You are not a participant of this call.' });
+    }
 
     const collected: any[] = [];
     const seenKeys = new Set<string>();
@@ -9214,7 +9195,7 @@ app.post('/api/calls/signals', (req, res) => {
     };
 
     if (deviceId) checkKey(`${callId}_${deviceId}`);
-    if (targetId) checkKey(`${callId}_${targetId}`);
+    checkKey(`${callId}_${authUserId}`);
     checkKey(`call_${callId}`);
 
     collected.sort((a, b) => (a?._t || 0) - (b?._t || 0));
@@ -9526,47 +9507,38 @@ app.post('/api/conversations/list', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/users/search', async (req, res) => {
+app.post('/api/users/search', requireAuth, async (req, res) => {
   try {
-    const { query = '', userId } = req.body || {};
-    const viewerId = (await getOptionalAuthUserId(req)) || (userId ? String(userId) : '');
+    const viewerId = String((req as any).authUserId || '').trim();
+    const viewerRow = (req as any).authUserRow || findUserById(viewerId);
+    const viewerIsMod =
+      resolveEffectiveAdminRole(viewerRow) !== 'none' ||
+      viewerRow?.role === 'admin' ||
+      viewerRow?.role === 'moderator';
+    const { query = '' } = req.body || {};
     const cleanQuery = String(query || '').trim().toLowerCase().replace(/^@/, '');
 
     let rows: DbProfileRow[];
     if (!cleanQuery) {
       rows = db
-        .prepare(
-          viewerId
-            ? 'SELECT * FROM profiles WHERE id != ? ORDER BY updated_at DESC LIMIT 50'
-            : 'SELECT * FROM profiles ORDER BY updated_at DESC LIMIT 50'
-        )
-        .all(...(viewerId ? [viewerId] : [])) as unknown as DbProfileRow[];
+        .prepare('SELECT * FROM profiles WHERE id != ? ORDER BY updated_at DESC LIMIT 50')
+        .all(viewerId) as unknown as DbProfileRow[];
     } else {
       const likePattern = `%${cleanQuery}%`;
-      if (viewerId) {
-        rows = db
-          .prepare(
-            `SELECT * FROM profiles
-             WHERE id != ? AND (LOWER(username) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(id) = ?)
-             ORDER BY is_online DESC, updated_at DESC LIMIT 50`
-          )
-          .all(viewerId, likePattern, likePattern, cleanQuery) as unknown as DbProfileRow[];
-      } else {
-        rows = db
-          .prepare(
-            `SELECT * FROM profiles
-             WHERE LOWER(username) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(id) = ?
-             ORDER BY is_online DESC, updated_at DESC LIMIT 50`
-          )
-          .all(likePattern, likePattern, cleanQuery) as unknown as DbProfileRow[];
-      }
+      rows = db
+        .prepare(
+          `SELECT * FROM profiles
+           WHERE id != ? AND (LOWER(username) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(id) = ?)
+           ORDER BY is_online DESC, updated_at DESC LIMIT 50`
+        )
+        .all(viewerId, likePattern, likePattern, cleanQuery) as unknown as DbProfileRow[];
     }
 
-    // Exclude suspended/disabled/deactivated accounts AND blocked accounts
+    // Exclude suspended/disabled/deactivated accounts AND blocked accounts; hide private fields for other users
     const visibleUsers = rows
       .filter((r) => !isTargetUserHidden(r.id))
-      .filter((r) => !viewerId || !isBlocked(viewerId, r.id))
-      .map((r) => formatProfile(r, { viewerCanSeeFull: true }))
+      .filter((r) => !isBlocked(viewerId, r.id))
+      .map((r) => formatProfile(r, { viewerCanSeeFull: r.id === viewerId || viewerIsMod }))
       .filter(Boolean);
 
     return res.json({ users: visibleUsers });
@@ -9575,16 +9547,19 @@ app.post('/api/users/search', async (req, res) => {
   }
 });
 
-app.get('/api/users/profile/:userId', async (req, res) => {
+app.get('/api/users/profile/:userId', requireAuth, async (req, res) => {
   try {
     const rawIdentifier = String(req.params.userId || '').trim().replace(/^@+/, '');
     if (!rawIdentifier || !/^[A-Za-z0-9_-]{3,128}$/.test(rawIdentifier)) {
       return res.status(400).json({ error: 'userId is required' });
     }
 
-    const viewerId = (await getOptionalAuthUserId(req)) || String(req.query.viewerId || '');
-    const viewerRow = viewerId ? findUserById(viewerId) : null;
-    const viewerIsMod = viewerRow?.role === 'admin' || viewerRow?.role === 'moderator';
+    const viewerId = String((req as any).authUserId || '').trim();
+    const viewerRow = (req as any).authUserRow || findUserById(viewerId);
+    const viewerIsMod =
+      resolveEffectiveAdminRole(viewerRow) !== 'none' ||
+      viewerRow?.role === 'admin' ||
+      viewerRow?.role === 'moderator';
 
     let rawRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(rawIdentifier) as unknown as
       | DbProfileRow
@@ -9668,14 +9643,15 @@ app.get('/api/users/profile/:userId', async (req, res) => {
           }
 
           const nowIso = new Date().toISOString();
+          const canSeeFull = viewerId === resolvedUserId || viewerIsMod;
           const safeProfile = {
             id: resolvedUserId,
             username: fsUsername,
             display_name: fsDisplayName,
             avatar_url: fsAvatarUrl,
-            bio: fsPub.bio ?? 'Hey there! I am using LiveConnect.',
-            gender: fsPub.gender || null,
-            country: fsPub.country || null,
+            bio: canSeeFull ? (fsPub.bio ?? 'Hey there! I am using LiveConnect.') : null,
+            gender: canSeeFull ? (fsPub.gender || null) : null,
+            country: canSeeFull ? (fsPub.country || null) : null,
             is_verified: Boolean(fsPub.isVerified ?? fsPub.is_verified),
             is_private: isPrivate,
             is_online: Boolean(fsPub.isOnline),
@@ -9684,7 +9660,7 @@ app.get('/api/users/profile/:userId', async (req, res) => {
             created_at: fsPub.createdAt || nowIso,
             updated_at: fsPub.updatedAt || nowIso,
           };
-          return res.json({ profile: safeProfile, isPrivateRestricted: false });
+          return res.json({ profile: safeProfile, isPrivateRestricted: !canSeeFull });
         }
       }
       return res.status(404).json({ error: 'User not found' });
@@ -9749,8 +9725,9 @@ app.get('/api/users/profile/:userId', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const profile = formatProfile(activeRow, { viewerCanSeeFull: true });
-    return res.json({ profile, isPrivateRestricted: false });
+    const canSeeFull = viewerId === resolvedUserId || viewerIsMod;
+    const profile = formatProfile(activeRow, { viewerCanSeeFull: canSeeFull });
+    return res.json({ profile, isPrivateRestricted: !canSeeFull });
   } catch {
     return res.status(500).json({ error: 'Failed to fetch user profile' });
   }
@@ -11969,9 +11946,33 @@ app.post('/api/conversations/batch/delete', requireAuth, (req, res) => {
 // ====================================================================
 // PROBLEM REPORTS ENDPOINT (SQLite Backed)
 // ====================================================================
-app.post('/api/reports/create', async (req, res) => {
+const reportCreateRateBuckets = new Map<string, number[]>();
+const REPORT_CREATE_RATE_MAX = 10;
+const REPORT_CREATE_RATE_WINDOW_MS = 10 * 60_000;
+
+function reportCreateRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const key = String((req as any).authUserId || getClientIp(req) || 'anonymous');
+  const now = Date.now();
+  const windowStart = now - REPORT_CREATE_RATE_WINDOW_MS;
+  const timestamps = (reportCreateRateBuckets.get(key) || []).filter((ts) => ts > windowStart);
+  if (timestamps.length >= REPORT_CREATE_RATE_MAX) {
+    const oldest = timestamps[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + REPORT_CREATE_RATE_WINDOW_MS - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      error: 'Too many reports submitted. Please wait before trying again.',
+      retryAfterSeconds: retryAfterSec,
+    });
+  }
+  timestamps.push(now);
+  reportCreateRateBuckets.set(key, timestamps);
+  return next();
+}
+
+app.post('/api/reports/create', requireAuth, reportCreateRateLimiter, async (req, res) => {
   try {
-    const { userId, category, description } = req.body || {};
+    const userId = String((req as any).authUserId || '').trim();
+    const { category, description } = req.body || {};
     if (!description || !String(description).trim()) {
       return res.status(400).json({ error: 'Please describe the problem.' });
     }
@@ -11981,16 +11982,16 @@ app.post('/api/reports/create', async (req, res) => {
     const cleanDesc = String(description).trim().slice(0, 3000);
     db.prepare(
       'INSERT INTO problem_reports (id, user_id, category, description, status, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(id, userId || null, cleanCat, cleanDesc, 'submitted', nowIso);
+    ).run(id, userId, cleanCat, cleanDesc, 'submitted', nowIso);
 
-    const fbToken = resolveHeaderOrCachedFbToken(req, typeof userId === 'string' ? userId : undefined);
-    if (fbToken && userId && /^[a-zA-Z0-9_-]{1,128}$/.test(String(userId))) {
+    const fbToken = resolveHeaderOrCachedFbToken(req, userId);
+    if (fbToken && /^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
       await fsRestSetOrPatchDoc(
         fbToken,
         `problem_reports/${id}`,
         {
           id,
-          userId: String(userId),
+          userId,
           category: cleanCat,
           description: cleanDesc,
           status: 'submitted',
@@ -12303,11 +12304,15 @@ function canUserDeleteMediaAsset(userId: string, userRow: any, rawRef: string): 
     return true;
   }
 
-  const withoutB2 = trimmed.replace(/^b2:/i, '');
-  const withB2 = `b2:${withoutB2}`;
-  const candidates = [trimmed, withoutB2, withB2];
-  const safeUid = userId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
+  // Strict uploader ownership check: NEVER trust profile/message URL references!
+  const ownerLookup = getMediaAssetOwner(trimmed);
+  if (ownerLookup.found) {
+    return Boolean(ownerLookup.ownerUserId && ownerLookup.ownerUserId === userId);
+  }
 
+  // Legacy fallback only for pre-migration assets stored strictly inside the user's own folder
+  const withoutB2 = trimmed.replace(/^b2:/i, '');
+  const safeUid = userId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
   if (
     safeUid &&
     (withoutB2.startsWith(`LiveConnect/profile/${safeUid}/`) ||
@@ -12315,64 +12320,6 @@ function canUserDeleteMediaAsset(userId: string, userRow: any, rawRef: string): 
   ) {
     return true;
   }
-
-  const profileMatch = db
-    .prepare(
-      `SELECT 1 FROM profiles
-       WHERE id = ?
-         AND (cloudinary_public_id IN (?, ?, ?) OR b2_file_id IN (?, ?, ?) OR avatar_url LIKE ?)
-       LIMIT 1`
-    )
-    .get(userId, ...candidates, ...candidates, `%${withoutB2}%`);
-  if (profileMatch) return true;
-
-  const messageMatch = db
-    .prepare(
-      `SELECT 1 FROM messages
-       WHERE sender_id = ?
-         AND (cloudinary_public_id IN (?, ?, ?) OR b2_file_id IN (?, ?, ?))
-       LIMIT 1`
-    )
-    .get(userId, ...candidates, ...candidates);
-  if (messageMatch) return true;
-
-  const familyMsgMatch = db
-    .prepare(
-      `SELECT 1 FROM family_messages fm_msg
-       WHERE (fm_msg.cloudinary_public_id IN (?, ?, ?) OR fm_msg.b2_file_id IN (?, ?, ?))
-         AND (
-           fm_msg.sender_id = ?
-           OR EXISTS (
-             SELECT 1 FROM family_members fm
-             WHERE fm.family_id = fm_msg.family_id
-               AND fm.user_id = ?
-               AND fm.status = 'active'
-               AND fm.role IN ('owner', 'admin')
-           )
-         )
-       LIMIT 1`
-    )
-    .get(...candidates, ...candidates, userId, userId);
-  if (familyMsgMatch) return true;
-
-  const albumMatch = db
-    .prepare(
-      `SELECT 1 FROM family_albums fa
-       WHERE (fa.cloudinary_public_id IN (?, ?, ?) OR fa.b2_file_id IN (?, ?, ?))
-         AND (
-           fa.uploader_id = ?
-           OR EXISTS (
-             SELECT 1 FROM family_members fm
-             WHERE fm.family_id = fa.family_id
-               AND fm.user_id = ?
-               AND fm.status = 'active'
-               AND fm.role IN ('owner', 'admin')
-           )
-         )
-       LIMIT 1`
-    )
-    .get(...candidates, ...candidates, userId, userId);
-  if (albumMatch) return true;
 
   return false;
 }
@@ -12396,6 +12343,18 @@ app.post('/api/b2/upload', requireAuth, async (req, res) => {
       messageId,
       mimeType: mimeType || 'application/octet-stream',
       fileName,
+    });
+    recordMediaAssetOwner({
+      keys: [
+        result.cloudinary_public_id,
+        result.b2_file_id,
+        result.url && result.url.startsWith('/api/media/file/') ? result.url.split('/').pop() : null,
+      ],
+      ownerUserId: authUserId,
+      provider: result.provider || 'b2',
+      category: cat,
+      resourceType: result.resource_type || 'image',
+      url: result.url || null,
     });
     return res.json(result);
   } catch (err: any) {
@@ -12447,6 +12406,18 @@ app.post('/api/cloudinary/upload', requireAuth, async (req, res) => {
       messageId,
       mimeType: mimeType || 'application/octet-stream',
       fileName,
+    });
+    recordMediaAssetOwner({
+      keys: [
+        result.cloudinary_public_id,
+        result.b2_file_id,
+        result.url && result.url.startsWith('/api/media/file/') ? result.url.split('/').pop() : null,
+      ],
+      ownerUserId: authUserId,
+      provider: result.provider || 'cloudinary',
+      category: cat,
+      resourceType: result.resource_type || 'image',
+      url: result.url || null,
     });
     return res.json(result);
   } catch (err: any) {
@@ -12605,6 +12576,9 @@ app.post('/api/media/upload', requireAuth, async (req, res) => {
     const filePath = path.join(UPLOADS_DIR, fileId);
     let mediaUrl = `/api/media/file/${fileId}`;
     let storedInCloud = false;
+    let storedPublicId: string | null = null;
+    let storedB2Id: string | null = null;
+    let storedProvider = 'local';
 
     const isProd = process.env.NODE_ENV === 'production';
     let uploadErrMessage = '';
@@ -12618,6 +12592,9 @@ app.post('/api/media/upload', requireAuth, async (req, res) => {
       });
       if (cRes?.url && !cRes.url.startsWith('/api/media/file/')) {
         mediaUrl = cRes.url;
+        storedPublicId = cRes.cloudinary_public_id || null;
+        storedB2Id = cRes.b2_file_id || null;
+        storedProvider = cRes.provider || 'cloudinary';
         storedInCloud = true;
       }
     } catch (err: any) {
@@ -12645,24 +12622,75 @@ app.post('/api/media/upload', requireAuth, async (req, res) => {
       ).run(fileId, type, fileName || fileId, buffer.length, filePath, new Date().toISOString());
     }
 
-    return res.json({ success: true, url: mediaUrl, fileId, mimeType: type, size: buffer.length });
+    recordMediaAssetOwner({
+      keys: [fileId, mediaUrl, storedPublicId, storedB2Id],
+      ownerUserId: authUserId,
+      provider: storedProvider,
+      category: cCat,
+      resourceType: cCat === 'chat-video' ? 'video' : cCat === 'chat-voice-note' ? 'raw' : 'image',
+      url: mediaUrl,
+    });
+
+    return res.json({
+      success: true,
+      url: mediaUrl,
+      fileId,
+      mimeType: type,
+      size: buffer.length,
+      ...(storedPublicId ? { cloudinary_public_id: storedPublicId } : {}),
+      ...(storedB2Id ? { b2_file_id: storedB2Id } : {}),
+    });
   } catch {
     return res.status(500).json({ error: 'Failed to process media upload' });
   }
 });
 
-app.post('/api/media/transcode', async (req, res) => {
+const mediaTranscodeRateBuckets = new Map<string, number[]>();
+const MEDIA_TRANSCODE_RATE_MAX = 10;
+const MEDIA_TRANSCODE_RATE_WINDOW_MS = 10 * 60_000;
+
+function mediaTranscodeRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const key = String((req as any).authUserId || getClientIp(req) || 'anonymous');
+  const now = Date.now();
+  const windowStart = now - MEDIA_TRANSCODE_RATE_WINDOW_MS;
+  const timestamps = (mediaTranscodeRateBuckets.get(key) || []).filter((ts) => ts > windowStart);
+  if (timestamps.length >= MEDIA_TRANSCODE_RATE_MAX) {
+    const oldest = timestamps[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + MEDIA_TRANSCODE_RATE_WINDOW_MS - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      error: 'Too many audio transcode requests. Please wait before trying again.',
+      retryAfterSeconds: retryAfterSec,
+    });
+  }
+  timestamps.push(now);
+  mediaTranscodeRateBuckets.set(key, timestamps);
+  return next();
+}
+
+app.post('/api/media/transcode', requireAuth, mediaTranscodeRateLimiter, async (req, res) => {
   try {
+    const authUserId = String((req as any).authUserId || '').trim();
+    const authUserRow = (req as any).authUserRow || findUserById(authUserId);
     const { base64Data, fileId } = req.body || {};
     let inputBuf: Buffer | null = null;
     if (base64Data) {
       inputBuf = Buffer.from(base64Data, 'base64');
-    } else if (fileId) {
-      const rec = mediaFilesStore.get(fileId);
+    } else if (fileId && typeof fileId === 'string') {
+      const safeFileId = path.basename(fileId.trim());
+      if (!safeFileId || safeFileId.includes('\0')) {
+        return res.status(400).json({ error: 'Invalid fileId' });
+      }
+      const ownerCheck = getMediaAssetOwner(safeFileId);
+      const isAdmin = resolveEffectiveAdminRole(authUserRow) !== 'none' || authUserRow?.role === 'admin';
+      if (ownerCheck.found && ownerCheck.ownerUserId !== authUserId && !isAdmin) {
+        return res.status(403).json({ error: 'You do not have permission to transcode this file.' });
+      }
+      const rec = mediaFilesStore.get(safeFileId);
       if (rec) {
         inputBuf = rec.buffer;
       } else {
-        const candidates = [path.join(UPLOADS_DIR, fileId), path.join(process.cwd(), 'uploads', fileId)];
+        const candidates = [path.join(UPLOADS_DIR, safeFileId), path.join(process.cwd(), 'uploads', safeFileId)];
         const found = candidates.find((p) => fs.existsSync(p));
         if (found) inputBuf = fs.readFileSync(found);
       }
@@ -12679,15 +12707,17 @@ app.post('/api/media/transcode', async (req, res) => {
     let finalUrl = `/api/media/file/${newFileId}`;
     let storedInCloud = false;
     let uploadErrMessage = '';
+    let cloudKeys: Array<string | null | undefined> = [];
 
     try {
       const cloudRes = await uploadBufferToCloudinary({
         buffer: mp3Buf,
         category: 'chat-voice-note',
-        userId: 'general',
+        userId: authUserId,
         mimeType: 'audio/mpeg',
         fileName: newFileId,
       });
+      cloudKeys = [cloudRes?.cloudinary_public_id, cloudRes?.b2_file_id];
       if (cloudRes?.url && !cloudRes.url.startsWith('/api/media/file/')) {
         finalUrl = cloudRes.url;
         storedInCloud = true;
@@ -12714,6 +12744,15 @@ app.post('/api/media/transcode', async (req, res) => {
         mp3Buffer: mp3Buf,
       });
     }
+
+    recordMediaAssetOwner({
+      keys: [newFileId, ...cloudKeys],
+      ownerUserId: authUserId,
+      provider: storedInCloud ? 'cloudinary' : 'local',
+      category: 'chat-voice-note',
+      resourceType: 'raw',
+      url: finalUrl,
+    });
 
     return res.json({
       success: true,

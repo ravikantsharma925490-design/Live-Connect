@@ -1625,7 +1625,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
 
       const rows = db
         .prepare(`
-          SELECT u.id, u.email, u.phone, u.status, u.strike_count, u.ban_reason, u.rule_broken,
+          SELECT u.id, u.email, u.email_confirmed, u.phone, u.status, u.strike_count, u.ban_reason, u.rule_broken,
                  u.ban_until, u.restricted_until, u.scheduled_deletion_at, u.role, u.admin_role,
                  u.is_verified, u.last_active_at, u.created_at, u.updated_at,
                  p.username, p.display_name, p.avatar_url, p.is_online, p.last_seen, p.phone_number,
@@ -4104,13 +4104,13 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
     await syncFirestoreSnapshotIfAvailable(idToken, true);
     const staff = db
       .prepare(`
-        SELECT u.id, u.email, u.role, u.admin_role, u.is_verified, u.created_at,
+        SELECT u.id, u.email, u.email_confirmed, u.role, u.admin_role, u.is_verified, u.created_at,
                p.username, p.display_name, p.avatar_url,
                CASE WHEN u.pin_hash IS NOT NULL THEN 1 ELSE 0 END as has_pin
         FROM users u
         LEFT JOIN profiles p ON p.id = u.id
-        WHERE LOWER(u.email) = ? OR u.admin_role IN ('super_admin', 'moderator', 'support')
-        ORDER BY CASE WHEN LOWER(u.email) = ? THEN 0 WHEN u.admin_role = 'moderator' THEN 1 ELSE 2 END, u.updated_at DESC
+        WHERE (LOWER(u.email) = ? AND u.email_confirmed = 1) OR u.admin_role IN ('super_admin', 'moderator', 'support')
+        ORDER BY CASE WHEN LOWER(u.email) = ? AND u.email_confirmed = 1 THEN 0 WHEN u.admin_role = 'moderator' THEN 1 ELSE 2 END, u.updated_at DESC
       `)
       .all(SUPER_ADMIN_EMAIL, SUPER_ADMIN_EMAIL) as any[];
 

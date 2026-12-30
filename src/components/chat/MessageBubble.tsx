@@ -39,6 +39,7 @@ import { isPlainTextMessageForBubble } from '@/src/lib/bubbleStyleApi';
 import { StyledBubble, isBubbleTextDark } from './StyledBubble';
 import { getNativeApiBaseUrl, resolveServerUrl } from '@/src/lib/apiBaseUrl';
 import { loadAndCacheMediaUrl, useCachedMediaUrl } from '@/src/lib/localMediaCache';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 // WhatsApp-style accurate SVG call icons
 const WhatsAppMissedVoiceIcon = ({ className }: { className?: string }) => (
@@ -191,9 +192,10 @@ async function recoverAudio(src: string): Promise<string | null> {
     }
 
     if (payload) {
+      const authHeaders = await getAuthHeaders().catch(() => ({}));
       const response = await fetch('/api/media/transcode', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify(payload),
       });
       if (response.ok) {
