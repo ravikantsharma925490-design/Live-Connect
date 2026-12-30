@@ -1078,6 +1078,19 @@ service cloud.firestore {
       }
     }
 
+    // Per-user deleted DM markers (prevents deleted messages returning across deploys/devices)
+    match /users/{userId}/deleted_messages/{messageId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(messageId);
+      allow list: if isOwner(userId);
+      allow create, update: if isEmailVerified() && isOwner(userId) && isValidId(userId) && isValidId(messageId) &&
+                               incoming().keys().hasAll(['messageId', 'deletedAt']) &&
+                               incoming().keys().hasOnly(['messageId', 'conversationId', 'deletedAt']) &&
+                               incoming().messageId == messageId &&
+                               isOptionalString(incoming(), 'conversationId', 128) &&
+                               (incoming().deletedAt is timestamp || incoming().deletedAt is string);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(messageId);
+    }
+
     // 1-to-1 WebRTC Calls & Signaling
     match /calls/{callId} {
       allow get: if isSignedIn() && isValidId(callId) &&
@@ -1336,10 +1349,10 @@ service cloud.firestore {
     match /families/{familyId} {
       allow get: if isSignedIn() && isValidId(familyId) && (
                     isValidFamilyMemberStatus(familyId) ||
-                    isSuperAdmin() ||
+                    isAdmin() ||
                     (existing().inviteLinkEnabled == true)
                   );
-      allow list: if isSuperAdmin();
+      allow list: if isAdmin();
       allow create: if isEmailVerified() && isValidId(familyId) &&
                        incoming().id == familyId &&
                        incoming().ownerId == request.auth.uid &&
@@ -1504,6 +1517,92 @@ service cloud.firestore {
                                  isFamilyMember(familyId);
         allow delete: if isSignedIn() && isValidId(familyId) && (isFamilyOwner(familyId) || isSuperAdmin());
       }
+
+      // Family Polls
+      match /polls/{pollId} {
+        allow get, list: if isSignedIn() && isValidId(familyId) && (isFamilyMember(familyId) || isAdmin());
+        allow create: if isEmailVerified() && isValidId(familyId) && isValidId(pollId) &&
+                         isFamilyMember(familyId) &&
+                         incoming().id == pollId &&
+                         incoming().familyId == familyId &&
+                         incoming().creatorId == request.auth.uid &&
+                         incoming().question is string && incoming().question.size() >= 1 && incoming().question.size() <= 240 &&
+                         incoming().options is list && incoming().options.size() >= 2 && incoming().options.size() <= 10;
+        allow update: if isEmailVerified() && isValidId(familyId) && isValidId(pollId) &&
+                         isFamilyMember(familyId) &&
+                         incoming().id == existing().id &&
+                         incoming().familyId == existing().familyId &&
+                         incoming().creatorId == existing().creatorId && (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['votes', 'updatedAt']) ||
+                           ((existing().creatorId == request.auth.uid || isFamilyAdminOrOwner(familyId)) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['votes', 'isClosed', 'updatedAt']))
+                         );
+        allow delete: if isSignedIn() && isValidId(familyId) && isValidId(pollId) &&
+                         (existing().creatorId == request.auth.uid || isFamilyAdminOrOwner(familyId) || isSuperAdmin());
+      }
+
+      // Family Events
+      match /events/{eventId} {
+        allow get, list: if isSignedIn() && isValidId(familyId) && (isFamilyMember(familyId) || isAdmin());
+        allow create: if isEmailVerified() && isValidId(familyId) && isValidId(eventId) &&
+                         isFamilyMember(familyId) &&
+                         incoming().id == eventId &&
+                         incoming().familyId == familyId &&
+                         incoming().creatorId == request.auth.uid &&
+                         incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 140 &&
+                         isOptionalString(incoming(), 'description', 600) &&
+                         isOptionalString(incoming(), 'location', 200) &&
+                         incoming().startsAt is string && incoming().startsAt.size() >= 1 && incoming().startsAt.size() <= 64;
+        allow update: if isEmailVerified() && isValidId(familyId) && isValidId(eventId) &&
+                         isFamilyMember(familyId) &&
+                         incoming().id == existing().id &&
+                         incoming().familyId == existing().familyId &&
+                         incoming().creatorId == existing().creatorId && (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['rsvps', 'updatedAt']) ||
+                           ((existing().creatorId == request.auth.uid || isFamilyAdminOrOwner(familyId)) &&
+                            incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 140)
+                         );
+        allow delete: if isSignedIn() && isValidId(familyId) && isValidId(eventId) &&
+                         (existing().creatorId == request.auth.uid || isFamilyAdminOrOwner(familyId) || isSuperAdmin());
+      }
+
+      // Family Shared Checklists / Lists
+      match /lists/{listId} {
+        allow get, list: if isSignedIn() && isValidId(familyId) && (isFamilyMember(familyId) || isAdmin());
+        allow create: if isEmailVerified() && isValidId(familyId) && isValidId(listId) &&
+                         isFamilyMember(familyId) &&
+                         incoming().id == listId &&
+                         incoming().familyId == familyId &&
+                         incoming().creatorId == request.auth.uid &&
+                         incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 120 &&
+                         incoming().items is list && incoming().items.size() <= 100;
+        allow update: if isEmailVerified() && isValidId(familyId) && isValidId(listId) &&
+                         isFamilyMember(familyId) &&
+                         incoming().id == existing().id &&
+                         incoming().familyId == existing().familyId &&
+                         incoming().creatorId == existing().creatorId &&
+                         incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 120 &&
+                         incoming().items is list && incoming().items.size() <= 100;
+        allow delete: if isSignedIn() && isValidId(familyId) && isValidId(listId) &&
+                         (existing().creatorId == request.auth.uid || isFamilyAdminOrOwner(familyId) || isSuperAdmin());
+      }
+
+      // Family Photo Album
+      match /albums/{itemId} {
+        allow get, list: if isSignedIn() && isValidId(familyId) && (isFamilyMember(familyId) || isAdmin());
+        allow create: if isEmailVerified() && isValidId(familyId) && isValidId(itemId) &&
+                         isFamilyMember(familyId) &&
+                         incoming().id == itemId &&
+                         incoming().familyId == familyId &&
+                         incoming().uploaderId == request.auth.uid &&
+                         incoming().mediaUrl is string && incoming().mediaUrl.size() >= 1 && incoming().mediaUrl.size() <= 1024 &&
+                         isOptionalString(incoming(), 'cloudinaryPublicId', 256) &&
+                         isOptionalString(incoming(), 'b2FileId', 256) &&
+                         isOptionalString(incoming(), 'caption', 300);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(familyId) && isValidId(itemId) &&
+                         (existing().uploaderId == request.auth.uid || isFamilyAdminOrOwner(familyId) || isSuperAdmin());
+      }
     }
 
     // ====================================================================
@@ -1635,6 +1734,19 @@ service cloud.firestore {
                          'status', 'rejectionReason', 'reviewedBy', 'reviewedAt', 'updatedAt'
                        ]);
       allow delete: if isSuperAdmin() && isValidId(requestId);
+    }
+
+    // Deleted Account Tombstones (prevents deleted accounts resurrecting across deploys)
+    match /deleted_accounts/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin()) &&
+                       incoming().keys().hasAll(['userId', 'deletedBy', 'deletedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'deletedBy', 'reason', 'deletedAt']) &&
+                       incoming().userId == userId &&
+                       isOptionalString(incoming(), 'reason', 300);
+      allow update: if false;
+      allow delete: if isSuperAdmin() && isValidId(userId);
     }
   }
 }

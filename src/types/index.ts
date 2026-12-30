@@ -528,6 +528,72 @@ export interface FamilyInvite {
   respondedAt?: string | null;
 }
 
+export interface FamilyPollOption {
+  id: string;
+  text: string;
+}
+
+export interface FamilyPoll {
+  id: string;
+  familyId: string;
+  creatorId: string;
+  creatorName: string;
+  question: string;
+  options: FamilyPollOption[];
+  allowMultiple: boolean;
+  votes: Record<string, string[]>;
+  isClosed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FamilyEventRsvpStatus = 'going' | 'maybe' | 'not_going';
+
+export interface FamilyEvent {
+  id: string;
+  familyId: string;
+  creatorId: string;
+  creatorName: string;
+  title: string;
+  description: string;
+  location: string;
+  startsAt: string;
+  rsvps: Record<string, FamilyEventRsvpStatus>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FamilySharedListItem {
+  id: string;
+  text: string;
+  done: boolean;
+  addedByName?: string;
+}
+
+export interface FamilySharedList {
+  id: string;
+  familyId: string;
+  creatorId: string;
+  creatorName: string;
+  title: string;
+  items: FamilySharedListItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FamilyAlbumPhoto {
+  id: string;
+  familyId: string;
+  uploaderId: string;
+  uploaderName: string;
+  uploaderAvatarUrl?: string | null;
+  mediaUrl: string;
+  cloudinaryPublicId?: string | null;
+  b2FileId?: string | null;
+  caption: string;
+  createdAt: string;
+}
+
 export interface OfficialMessage {
   id: string;
   text: string;

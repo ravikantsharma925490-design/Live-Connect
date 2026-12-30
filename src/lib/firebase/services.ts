@@ -2866,6 +2866,13 @@ export async function deleteFirebaseAccountDataFs(
       await relBatch.commit().catch(() => {});
     }
 
+    await setDoc(doc(db, 'deleted_accounts', userId), {
+      userId,
+      deletedBy: userId,
+      reason: 'self_delete',
+      deletedAt: new Date().toISOString(),
+    }).catch(() => {});
+
     if (auth.currentUser && auth.currentUser.uid === userId) {
       try {
         await deleteUser(auth.currentUser);

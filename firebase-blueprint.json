@@ -835,6 +835,101 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "updatedAt"]
+    },
+    "DeletedAccountTombstone": {
+      "title": "DeletedAccountTombstone",
+      "description": "Permanent tombstone preventing a deleted account from resurrecting across deploys or stale sessions.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "deletedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "deletedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "deletedBy", "deletedAt"]
+    },
+    "DeletedMessageMarker": {
+      "title": "DeletedMessageMarker",
+      "description": "Per-user permanent marker ensuring deleted DM messages stay deleted across deploys and devices.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "deletedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "deletedAt"]
+    },
+    "FamilyPoll": {
+      "title": "FamilyPoll",
+      "description": "Interactive poll inside a Family Group.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "creatorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "creatorName": { "type": "string", "maxLength": 80 },
+        "question": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "options": { "type": "array", "maxItems": 10 },
+        "allowMultiple": { "type": "boolean" },
+        "votes": { "type": "object" },
+        "isClosed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "familyId", "creatorId", "question", "options", "createdAt", "updatedAt"]
+    },
+    "FamilyEvent": {
+      "title": "FamilyEvent",
+      "description": "Shared Family calendar event with RSVP tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "creatorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "creatorName": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 600 },
+        "location": { "type": "string", "maxLength": 200 },
+        "startsAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "rsvps": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "familyId", "creatorId", "title", "startsAt", "createdAt", "updatedAt"]
+    },
+    "FamilySharedList": {
+      "title": "FamilySharedList",
+      "description": "Shared checklist or todo list inside a Family Group.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "creatorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "creatorName": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "items": { "type": "array", "maxItems": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "familyId", "creatorId", "title", "items", "createdAt", "updatedAt"]
+    },
+    "FamilyAlbumPhoto": {
+      "title": "FamilyAlbumPhoto",
+      "description": "Shared Family photo album entry with Cloudinary/B2 URL.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uploaderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uploaderName": { "type": "string", "maxLength": 80 },
+        "uploaderAvatarUrl": { "type": "string", "maxLength": 1024 },
+        "mediaUrl": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 256 },
+        "b2FileId": { "type": "string", "maxLength": 256 },
+        "caption": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "familyId", "uploaderId", "mediaUrl", "createdAt"]
     }
   },
   "firestore": {
@@ -1013,6 +1108,30 @@
     "/verification_requests/{requestId}": {
       "schema": { "$ref": "#/entities/VerificationRequest" },
       "description": "User verification badge requests reviewed by Super Admin or Moderators."
+    },
+    "/deleted_accounts/{userId}": {
+      "schema": { "$ref": "#/entities/DeletedAccountTombstone" },
+      "description": "Permanent deleted-account tombstones to block resurrection after redeploy."
+    },
+    "/users/{userId}/deleted_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/DeletedMessageMarker" },
+      "description": "Per-user deleted DM tombstones persisted across devices and deploys."
+    },
+    "/families/{familyId}/polls/{pollId}": {
+      "schema": { "$ref": "#/entities/FamilyPoll" },
+      "description": "Family polls created and voted on by active Family members."
+    },
+    "/families/{familyId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/FamilyEvent" },
+      "description": "Shared Family events and RSVPs."
+    },
+    "/families/{familyId}/lists/{listId}": {
+      "schema": { "$ref": "#/entities/FamilySharedList" },
+      "description": "Shared Family checklists and shopping/task lists."
+    },
+    "/families/{familyId}/albums/{itemId}": {
+      "schema": { "$ref": "#/entities/FamilyAlbumPhoto" },
+      "description": "Shared Family photo album items stored in Cloudinary/B2."
     }
   }
 }

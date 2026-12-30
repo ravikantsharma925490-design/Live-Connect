@@ -773,8 +773,14 @@ export function useAuth() {
             8000
           );
           syncRefreshedSessionToken(banRes);
-          if (banRes.status === 401) {
+          if (banRes.status === 401 || banRes.status === 403) {
             const errBody = await banRes.json().catch(() => null);
+            if (errBody?.code === 'ACCOUNT_DELETED') {
+              await fbUser.delete().catch(() => firebaseSignOut(auth).catch(() => {}));
+              clearAuthState(true);
+              setAuthError('This account has been permanently deleted.');
+              return;
+            }
             if (errBody?.code === 'FORCE_LOGOUT') {
               await firebaseSignOut(auth).catch(() => {});
               clearAuthState(false);
@@ -936,6 +942,14 @@ export function useAuth() {
             setAuthError('Could not connect to LiveConnect servers. Please check your internet connection and try again.');
           }
         } else {
+          const deletedSnap = await getDoc(doc(db, 'deleted_accounts', fbUser.uid)).catch(() => null);
+          if (deletedSnap && deletedSnap.exists()) {
+            await fbUser.delete().catch(() => firebaseSignOut(auth).catch(() => {}));
+            clearAuthState(true);
+            setAuthError('This account has been permanently deleted.');
+            return;
+          }
+
           // Verify both Firestore REST and backend SQLite before EVER assuming onboarding is needed
           const [restCheck, selfRes] = await Promise.all([
             restGetDocument(`public_profiles/${fbUser.uid}`).catch(() => null),

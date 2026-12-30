@@ -22,7 +22,11 @@ import {
   DbUserRow,
   DbProfileRow,
   SUPER_ADMIN_EMAIL,
+  deleteAccountCompletely,
+  isAccountDeleted,
+  recordDeletedAccountTombstone,
 } from './db';
+import { fsRestGetDoc } from './firestoreRest';
 import {
   normalizePhoneToE164,
   computePhoneHash,
@@ -2827,6 +2831,27 @@ export function createSecurityRouter(deps: SecurityRouterDeps): express.Router {
 
       const claims = await deps.verifyFirebaseClaims(bearer);
       if (!claims?.uid) return res.status(401).json({ error: 'Invalid Firebase token.' });
+
+      const deletedLocally = isAccountDeleted(claims.uid);
+      const deletedTombstone = deletedLocally
+        ? { userId: claims.uid }
+        : await fsRestGetDoc(bearer, `deleted_accounts/${claims.uid}`).catch(() => null);
+      if (deletedTombstone) {
+        recordDeletedAccountTombstone({
+          userId: claims.uid,
+          email: claims.email || null,
+          deletedBy: String((deletedTombstone as any).deletedBy || claims.uid),
+          reason: (deletedTombstone as any).reason || 'Account permanently deleted',
+          deletedAt: (deletedTombstone as any).deletedAt || new Date().toISOString(),
+        });
+        try {
+          deleteAccountCompletely(claims.uid, false);
+        } catch {}
+        return res.status(403).json({
+          error: 'This account has been permanently deleted.',
+          code: 'ACCOUNT_DELETED',
+        });
+      }
 
       let isBrandNewUser = false;
       let userRow = await deps.resolveLiveUserRow(claims.uid, deps.syncProfileCacheAfterModeration);

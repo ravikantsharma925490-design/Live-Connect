@@ -8,6 +8,7 @@ import {
   Eye,
   Info,
   Languages,
+  LayoutGrid,
   Loader2,
   Pin,
   ShieldAlert,
@@ -37,6 +38,7 @@ import { TypingBubble } from '../chat/TypingBubble';
 import { ImageViewerModal } from '../chat/ImageViewerModal';
 import { TranslateLanguageModal } from '../chat/TranslateLanguageModal';
 import { FamilyInfoDrawerModal } from './FamilyInfoDrawerModal';
+import { FamilyHubModal } from './FamilyHubModal';
 import { FamilyReportModal } from './FamilyReportModal';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { WorldLanguage } from '@/src/lib/worldData';
@@ -90,6 +92,7 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
   } = useFamilyChat(familyId, currentUser);
 
   const [infoOpen, setInfoOpen] = useState(false);
+  const [hubOpen, setHubOpen] = useState(false);
   const [replyingTo, setReplyingTo] = useState<FamilyMessage | null>(null);
   const [reportingMsg, setReportingMsg] = useState<FamilyMessage | null>(null);
   const [reportingFamily, setReportingFamily] = useState(false);
@@ -124,6 +127,7 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
   useEffect(() => {
     setReplyingTo(null);
     setInfoOpen(false);
+    setHubOpen(false);
     setReportingMsg(null);
     setSeenModal(null);
     setActivePinIndex(0);
@@ -431,6 +435,16 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
               )}
             >
               <Languages className="w-4 h-4" />
+            </button>
+          )}
+          {membership?.status === 'active' && (
+            <button
+              type="button"
+              onClick={() => family && setHubOpen(true)}
+              title="Family Hub (Polls, Events, Lists & Album)"
+              className="p-2 rounded-xl text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+            >
+              <LayoutGrid className="w-4 h-4" />
             </button>
           )}
           <button
@@ -815,6 +829,15 @@ export const FamilyChatWindow: React.FC<FamilyChatWindowProps> = ({
           onBack();
         }}
         onReportFamily={() => setReportingFamily(true)}
+      />
+
+      {/* Family Hub Modal: Polls, Events, Shared Lists & Photo Album */}
+      <FamilyHubModal
+        isOpen={hubOpen}
+        family={family}
+        membership={membership}
+        currentUser={currentUser}
+        onClose={() => setHubOpen(false)}
       />
 
       {/* Anonymous Family Message or Group Report Modal */}

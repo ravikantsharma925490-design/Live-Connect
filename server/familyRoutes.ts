@@ -12,6 +12,14 @@ import {
 } from './db';
 import { deleteAssetFromCloudinary } from './cloudinaryService';
 import { isValidBubbleId } from '../src/lib/chatBubbles';
+import { getCachedUserFirebaseToken } from './securityRoutes';
+import {
+  fsRestListCollection,
+  fsRestGetDoc,
+  fsRestSetOrPatchDoc,
+  fsRestDeleteDoc,
+  fsRestCommitBatchWrites,
+} from './firestoreRest';
 
 const MAX_MEMBERS = 5000;
 const LARGE_FAMILY_THRESHOLD = 50;
@@ -119,6 +127,428 @@ function computeUnreadCount(familyId: string, userId: string, lastReadAt: string
   return Number(row?.cnt || 0);
 }
 
+function resolveReqFbToken(req: express.Request, userId?: string): string | undefined {
+  const headerTok = (req as any).firebaseAuthToken as string | undefined;
+  if (headerTok && headerTok.split('.').length === 3) return headerTok;
+  if (userId) {
+    const cached = getCachedUserFirebaseToken(userId)?.idToken;
+    if (cached && cached.split('.').length === 3) return cached;
+  }
+  return undefined;
+}
+
+const hydratedFamilyUserMap = new Map<string, number>();
+const hydratedFamilySubMap = new Map<string, number>();
+
+function upsertFamilyRowFromFs(famId: string, d: Record<string, any>) {
+  if (!d || typeof d !== 'object') return;
+  const nowIso = new Date().toISOString();
+  const createdIso = String(d.createdAt || d.updatedAt || nowIso);
+  const updatedIso = String(d.updatedAt || createdIso);
+  db.prepare(`
+    INSERT INTO families (
+      id, name, photo_url, owner_id, member_count, max_members,
+      join_approval_required, only_admins_can_send, invite_code, invite_link_enabled,
+      pinned_messages_json, last_message_id, last_message_text, last_message_sender_id,
+      last_message_sender_name, last_message_at, is_suspended, suspended_reason,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      photo_url = excluded.photo_url,
+      owner_id = excluded.owner_id,
+      member_count = excluded.member_count,
+      max_members = excluded.max_members,
+      join_approval_required = excluded.join_approval_required,
+      only_admins_can_send = excluded.only_admins_can_send,
+      invite_code = excluded.invite_code,
+      invite_link_enabled = excluded.invite_link_enabled,
+      pinned_messages_json = excluded.pinned_messages_json,
+      last_message_id = COALESCE(excluded.last_message_id, families.last_message_id),
+      last_message_text = COALESCE(excluded.last_message_text, families.last_message_text),
+      last_message_sender_id = COALESCE(excluded.last_message_sender_id, families.last_message_sender_id),
+      last_message_sender_name = COALESCE(excluded.last_message_sender_name, families.last_message_sender_name),
+      last_message_at = COALESCE(excluded.last_message_at, families.last_message_at),
+      is_suspended = excluded.is_suspended,
+      suspended_reason = excluded.suspended_reason,
+      updated_at = excluded.updated_at
+  `).run(
+    famId,
+    String(d.name || 'Family').slice(0, 80),
+    d.photoUrl || null,
+    String(d.ownerId || ''),
+    Number(d.memberCount || 0),
+    Number(d.maxMembers || MAX_MEMBERS),
+    d.joinApprovalRequired ? 1 : 0,
+    d.onlyAdminsCanSend ? 1 : 0,
+    d.inviteCode || null,
+    d.inviteLinkEnabled === false ? 0 : 1,
+    JSON.stringify(Array.isArray(d.pinnedMessages) ? d.pinnedMessages : []),
+    d.lastMessageId || null,
+    d.lastMessageText || null,
+    d.lastMessageSenderId || null,
+    d.lastMessageSenderName || null,
+    d.lastMessageAt || null,
+    d.isSuspended ? 1 : 0,
+    d.suspendedReason || null,
+    createdIso,
+    updatedIso
+  );
+}
+
+function upsertFamilyMemberRowFromFs(familyId: string, uid: string, d: Record<string, any>, userMemDoc?: Record<string, any> | null) {
+  if (!d && !userMemDoc) return;
+  const nowIso = new Date().toISOString();
+  const joinedIso = String(d?.joinedAt || userMemDoc?.joinedAt || nowIso);
+  const updatedIso = String(d?.updatedAt || userMemDoc?.updatedAt || joinedIso);
+  const profile = getProfileById(uid);
+  const displayName = String(d?.displayName || profile?.display_name || profile?.username || 'Member');
+  const username = String(d?.username || profile?.username || 'user');
+  const avatarUrl = d?.avatarUrl !== undefined ? d.avatarUrl : profile?.avatar_url || null;
+  db.prepare(`
+    INSERT INTO family_members (
+      family_id, user_id, role, status, relation_tag, display_name, username, avatar_url,
+      muted_until, is_muted_always, last_read_at, cleared_at, removed_at, removed_by, joined_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(family_id, user_id) DO UPDATE SET
+      role = excluded.role,
+      status = excluded.status,
+      relation_tag = COALESCE(excluded.relation_tag, family_members.relation_tag),
+      display_name = excluded.display_name,
+      username = excluded.username,
+      avatar_url = COALESCE(excluded.avatar_url, family_members.avatar_url),
+      muted_until = COALESCE(excluded.muted_until, family_members.muted_until),
+      is_muted_always = COALESCE(excluded.is_muted_always, family_members.is_muted_always),
+      last_read_at = COALESCE(excluded.last_read_at, family_members.last_read_at),
+      cleared_at = COALESCE(excluded.cleared_at, family_members.cleared_at),
+      removed_at = excluded.removed_at,
+      removed_by = excluded.removed_by,
+      updated_at = excluded.updated_at
+  `).run(
+    familyId,
+    uid,
+    String(d?.role || userMemDoc?.role || 'member'),
+    String(d?.status || userMemDoc?.status || 'active'),
+    d?.relationTag ?? userMemDoc?.relationTag ?? null,
+    displayName,
+    username,
+    avatarUrl,
+    userMemDoc?.mutedUntil || null,
+    userMemDoc?.isMutedAlways ? 1 : 0,
+    userMemDoc?.lastReadAt || null,
+    userMemDoc?.clearedAt || null,
+    d?.removedAt || null,
+    d?.removedBy || null,
+    joinedIso,
+    updatedIso
+  );
+}
+
+async function hydrateUserFamiliesFromFirestoreIfNeeded(fbToken: string | undefined, userId: string): Promise<void> {
+  if (!fbToken || !userId) return;
+  const lastSync = hydratedFamilyUserMap.get(userId) || 0;
+  const localCntRow = db
+    .prepare("SELECT COUNT(*) as cnt FROM family_members WHERE user_id = ? AND status IN ('active', 'pending')")
+    .get(userId) as { cnt: number } | undefined;
+  const hasLocal = Number(localCntRow?.cnt || 0) > 0;
+  if (hasLocal && Date.now() - lastSync < 20_000) return;
+  hydratedFamilyUserMap.set(userId, Date.now());
+
+  try {
+    const [memDocs, invDocs] = await Promise.all([
+      fsRestListCollection(fbToken, `users/${userId}/family_memberships`, 100),
+      fsRestListCollection(fbToken, `users/${userId}/family_invites`, 50),
+    ]);
+
+    for (const invDoc of invDocs) {
+      const d = invDoc.data || {};
+      const invId = String(d.id || invDoc.id || '');
+      if (!invId || !d.familyId) continue;
+      db.prepare(`
+        INSERT INTO family_invites (
+          id, family_id, family_name, family_photo_url, inviter_id, inviter_name, invitee_id, status, created_at, responded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status,
+          responded_at = excluded.responded_at
+      `).run(
+        invId,
+        String(d.familyId),
+        String(d.familyName || 'Family'),
+        d.familyPhotoUrl || null,
+        String(d.inviterId || ''),
+        String(d.inviterName || 'Someone'),
+        String(d.inviteeId || userId),
+        String(d.status || 'pending'),
+        String(d.createdAt || new Date().toISOString()),
+        d.respondedAt || null
+      );
+    }
+
+    await Promise.all(
+      memDocs.map(async (mDoc) => {
+        const md = mDoc.data || {};
+        const famId = String(md.familyId || mDoc.id || '');
+        if (!famId) return;
+        const [famData, famMemData] = await Promise.all([
+          fsRestGetDoc(fbToken, `families/${famId}`),
+          fsRestGetDoc(fbToken, `families/${famId}/members/${userId}`),
+        ]);
+        if (famData) upsertFamilyRowFromFs(famId, famData);
+        if (famMemData || md) upsertFamilyMemberRowFromFs(famId, userId, famMemData || {}, md);
+      })
+    );
+  } catch {
+    // Non-blocking cold-start hydration
+  }
+}
+
+async function hydrateSingleFamilyIfNeeded(fbToken: string | undefined, familyId: string, userId: string): Promise<void> {
+  if (!fbToken || !familyId) return;
+  const famExists = db.prepare('SELECT id FROM families WHERE id = ? LIMIT 1').get(familyId);
+  const memExists = db.prepare('SELECT user_id FROM family_members WHERE family_id = ? AND user_id = ? LIMIT 1').get(familyId, userId);
+  if (famExists && memExists) return;
+  try {
+    const [famData, famMemData, userMemData] = await Promise.all([
+      fsRestGetDoc(fbToken, `families/${familyId}`),
+      fsRestGetDoc(fbToken, `families/${familyId}/members/${userId}`),
+      fsRestGetDoc(fbToken, `users/${userId}/family_memberships/${familyId}`),
+    ]);
+    if (famData) upsertFamilyRowFromFs(familyId, famData);
+    if (famMemData || userMemData) upsertFamilyMemberRowFromFs(familyId, userId, famMemData || {}, userMemData);
+  } catch {}
+}
+
+type FamilySubName = 'members' | 'requests' | 'messages' | 'polls' | 'events' | 'lists' | 'albums';
+
+async function hydrateFamilySubcollectionIfNeeded(
+  fbToken: string | undefined,
+  familyId: string,
+  sub: FamilySubName,
+  forceIfEmpty = true
+): Promise<void> {
+  if (!fbToken || !familyId) return;
+  const key = `${familyId}:${sub}`;
+  const lastAt = hydratedFamilySubMap.get(key) || 0;
+  let hasRows = false;
+  if (forceIfEmpty) {
+    const tbl =
+      sub === 'members'
+        ? 'family_members'
+        : sub === 'requests'
+          ? 'family_requests'
+          : sub === 'messages'
+            ? 'family_messages'
+            : sub === 'polls'
+              ? 'family_polls'
+              : sub === 'events'
+                ? 'family_events'
+                : sub === 'lists'
+                  ? 'family_lists'
+                  : 'family_albums';
+    const cnt = db.prepare(`SELECT COUNT(*) as cnt FROM ${tbl} WHERE family_id = ?`).get(familyId) as { cnt: number } | undefined;
+    hasRows = Number(cnt?.cnt || 0) > 0;
+  }
+  if (hasRows && Date.now() - lastAt < 20_000) return;
+  hydratedFamilySubMap.set(key, Date.now());
+
+  try {
+    const docs = await fsRestListCollection(fbToken, `families/${familyId}/${sub}`, 250);
+    if (!docs.length) return;
+    const nowIso = new Date().toISOString();
+
+    if (sub === 'members') {
+      for (const item of docs) {
+        upsertFamilyMemberRowFromFs(familyId, String(item.data?.userId || item.id), item.data || {});
+      }
+    } else if (sub === 'requests') {
+      const stmt = db.prepare(`
+        INSERT INTO family_requests (family_id, user_id, display_name, username, avatar_url, status, invite_code, created_at, reviewed_at, reviewed_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(family_id, user_id) DO UPDATE SET
+          status = excluded.status,
+          reviewed_at = excluded.reviewed_at,
+          reviewed_by = excluded.reviewed_by
+      `);
+      for (const item of docs) {
+        const d = item.data || {};
+        const uid = String(d.userId || item.id);
+        stmt.run(
+          familyId,
+          uid,
+          String(d.displayName || 'User'),
+          String(d.username || 'user'),
+          d.avatarUrl || null,
+          String(d.status || 'pending'),
+          d.inviteCode || null,
+          String(d.createdAt || nowIso),
+          d.reviewedAt || null,
+          d.reviewedBy || null
+        );
+      }
+    } else if (sub === 'messages') {
+      const stmt = db.prepare(`
+        INSERT INTO family_messages (
+          id, family_id, sender_id, sender_name, sender_username, sender_avatar, sender_role, sender_relation_tag,
+          type, content, media_url, media_type, cloudinary_public_id, b2_file_id, b2_file_name, bubble_style,
+          reply_to_message_id, reply_to_json, mentions_json, reactions_json, is_pinned, is_deleted,
+          deleted_by, deleted_by_role, safe_checkin_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          content = excluded.content,
+          reactions_json = excluded.reactions_json,
+          is_pinned = excluded.is_pinned,
+          is_deleted = excluded.is_deleted,
+          deleted_by = excluded.deleted_by,
+          deleted_by_role = excluded.deleted_by_role,
+          updated_at = excluded.updated_at
+      `);
+      for (const item of docs) {
+        const d = item.data || {};
+        const msgId = String(d.id || item.id);
+        if (!msgId) continue;
+        stmt.run(
+          msgId,
+          familyId,
+          String(d.senderId || 'system'),
+          String(d.senderName || 'Member'),
+          d.senderUsername || null,
+          d.senderAvatar || null,
+          d.senderRole || 'member',
+          d.senderRelationTag || null,
+          String(d.type || 'text'),
+          String(d.content || ''),
+          d.mediaUrl || null,
+          d.mediaType || null,
+          d.cloudinaryPublicId || null,
+          d.b2FileId || null,
+          d.b2FileName || null,
+          d.bubbleStyle || null,
+          d.replyToMessageId || null,
+          d.replyToMessage ? JSON.stringify(d.replyToMessage) : null,
+          JSON.stringify(Array.isArray(d.mentions) ? d.mentions : []),
+          JSON.stringify(d.reactions && typeof d.reactions === 'object' ? d.reactions : {}),
+          d.isPinned ? 1 : 0,
+          d.isDeleted ? 1 : 0,
+          d.deletedBy || null,
+          d.deletedByRole || null,
+          d.safeCheckInAt || null,
+          String(d.createdAt || nowIso),
+          String(d.updatedAt || d.createdAt || nowIso)
+        );
+      }
+    } else if (sub === 'polls') {
+      const stmt = db.prepare(`
+        INSERT INTO family_polls (
+          id, family_id, creator_id, creator_name, question, options_json, allow_multiple, votes_json, is_closed, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          votes_json = excluded.votes_json,
+          is_closed = excluded.is_closed,
+          updated_at = excluded.updated_at
+      `);
+      for (const item of docs) {
+        const d = item.data || {};
+        const pid = String(d.id || item.id);
+        if (!pid) continue;
+        stmt.run(
+          pid,
+          familyId,
+          String(d.creatorId || ''),
+          String(d.creatorName || 'Member'),
+          String(d.question || ''),
+          JSON.stringify(Array.isArray(d.options) ? d.options : []),
+          d.allowMultiple ? 1 : 0,
+          JSON.stringify(d.votes && typeof d.votes === 'object' ? d.votes : {}),
+          d.isClosed ? 1 : 0,
+          String(d.createdAt || nowIso),
+          String(d.updatedAt || d.createdAt || nowIso)
+        );
+      }
+    } else if (sub === 'events') {
+      const stmt = db.prepare(`
+        INSERT INTO family_events (
+          id, family_id, creator_id, creator_name, title, description, location, starts_at, rsvps_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          description = excluded.description,
+          location = excluded.location,
+          starts_at = excluded.starts_at,
+          rsvps_json = excluded.rsvps_json,
+          updated_at = excluded.updated_at
+      `);
+      for (const item of docs) {
+        const d = item.data || {};
+        const eid = String(d.id || item.id);
+        if (!eid) continue;
+        stmt.run(
+          eid,
+          familyId,
+          String(d.creatorId || ''),
+          String(d.creatorName || 'Member'),
+          String(d.title || ''),
+          String(d.description || ''),
+          String(d.location || ''),
+          String(d.startsAt || nowIso),
+          JSON.stringify(d.rsvps && typeof d.rsvps === 'object' ? d.rsvps : {}),
+          String(d.createdAt || nowIso),
+          String(d.updatedAt || d.createdAt || nowIso)
+        );
+      }
+    } else if (sub === 'lists') {
+      const stmt = db.prepare(`
+        INSERT INTO family_lists (
+          id, family_id, creator_id, creator_name, title, items_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          items_json = excluded.items_json,
+          updated_at = excluded.updated_at
+      `);
+      for (const item of docs) {
+        const d = item.data || {};
+        const lid = String(d.id || item.id);
+        if (!lid) continue;
+        stmt.run(
+          lid,
+          familyId,
+          String(d.creatorId || ''),
+          String(d.creatorName || 'Member'),
+          String(d.title || ''),
+          JSON.stringify(Array.isArray(d.items) ? d.items : []),
+          String(d.createdAt || nowIso),
+          String(d.updatedAt || d.createdAt || nowIso)
+        );
+      }
+    } else if (sub === 'albums') {
+      const stmt = db.prepare(`
+        INSERT INTO family_albums (
+          id, family_id, uploader_id, uploader_name, uploader_avatar_url, media_url, cloudinary_public_id, b2_file_id, caption, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+      `);
+      for (const item of docs) {
+        const d = item.data || {};
+        const aid = String(d.id || item.id);
+        if (!aid || !d.mediaUrl) continue;
+        stmt.run(
+          aid,
+          familyId,
+          String(d.uploaderId || ''),
+          String(d.uploaderName || 'Member'),
+          d.uploaderAvatarUrl || null,
+          String(d.mediaUrl),
+          d.cloudinaryPublicId || null,
+          d.b2FileId || null,
+          String(d.caption || ''),
+          String(d.createdAt || nowIso)
+        );
+      }
+    }
+  } catch {}
+}
+
 function insertNotificationRow(params: {
   userId: string;
   actorId: string;
@@ -126,13 +556,16 @@ function insertNotificationRow(params: {
   title: string;
   message: string;
   referenceId?: string | null;
+  fbToken?: string;
 }) {
+  const notifId = `fnotif_${generateId().replace(/-/g, '').slice(0, 20)}`;
+  const nowIso = new Date().toISOString();
   const actor = params.actorId && params.actorId !== 'system' ? getProfileById(params.actorId) : null;
   db.prepare(`
     INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
   `).run(
-    generateId(),
+    notifId,
     params.userId,
     params.actorId,
     params.type,
@@ -140,11 +573,36 @@ function insertNotificationRow(params: {
     params.message.slice(0, 320),
     params.referenceId || null,
     actor ? JSON.stringify(actor) : null,
-    new Date().toISOString()
+    nowIso
   );
+
+  const effectiveTok =
+    params.fbToken || (params.actorId !== 'system' ? getCachedUserFirebaseToken(params.actorId)?.idToken : undefined);
+  if (effectiveTok) {
+    const fsPayload: Record<string, any> = {
+      id: notifId,
+      userId: params.userId,
+      actorId: params.actorId,
+      type: params.type,
+      title: params.title.slice(0, 160),
+      message: params.message.slice(0, 1000),
+      isRead: false,
+      createdAt: nowIso,
+    };
+    if (params.referenceId) fsPayload.referenceId = params.referenceId;
+    if (actor) {
+      if (actor.display_name) fsPayload.actorDisplayName = actor.display_name.slice(0, 80);
+      if (actor.username) fsPayload.actorUsername = actor.username.slice(0, 32);
+      if (actor.avatar_url) fsPayload.actorAvatarUrl = actor.avatar_url.slice(0, 1024);
+    }
+    void fsRestSetOrPatchDoc(effectiveTok, `users/${params.userId}/notifications/${notifId}`, fsPayload, {
+      createOnly: true,
+      serverTimestampKeys: ['createdAt'],
+    });
+  }
 }
 
-function insertSystemMessage(familyId: string, text: string) {
+function insertSystemMessage(familyId: string, text: string, fbToken?: string) {
   const nowIso = new Date().toISOString();
   const msgId = `fmsg_${generateId().replace(/-/g, '').slice(0, 20)}`;
   db.prepare(`
@@ -164,6 +622,51 @@ function insertSystemMessage(familyId: string, text: string) {
       updated_at = ?
     WHERE id = ?
   `).run(msgId, text, nowIso, nowIso, familyId);
+
+  if (fbToken) {
+    void fsRestSetOrPatchDoc(
+      fbToken,
+      `families/${familyId}/messages/${msgId}`,
+      {
+        id: msgId,
+        familyId,
+        senderId: 'system',
+        senderName: 'System',
+        type: 'system',
+        content: text.slice(0, 500),
+        mentions: [],
+        reactions: {},
+        isPinned: false,
+        isDeleted: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+      { createOnly: true }
+    );
+    void fsRestSetOrPatchDoc(
+      fbToken,
+      `families/${familyId}`,
+      {
+        lastMessageId: msgId,
+        lastMessageText: text.slice(0, 500),
+        lastMessageSenderId: 'system',
+        lastMessageSenderName: 'System',
+        lastMessageAt: nowIso,
+        updatedAt: nowIso,
+      },
+      {
+        updateMask: [
+          'lastMessageId',
+          'lastMessageText',
+          'lastMessageSenderId',
+          'lastMessageSenderName',
+          'lastMessageAt',
+          'updatedAt',
+        ],
+        timestampKeys: ['lastMessageAt', 'updatedAt'],
+      }
+    );
+  }
 
   return msgId;
 }
@@ -244,9 +747,11 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   }
 
   // 1. List user's Families + pending invites
-  router.get('/my', (req, res) => {
+  router.get('/my', async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateUserFamiliesFromFirestoreIfNeeded(fbToken, userId);
       const memberRows = db
         .prepare(`
           SELECT fm.*, f.id as f_id, f.name, f.photo_url, f.owner_id, f.member_count, f.max_members,
@@ -420,6 +925,104 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const famRow = db.prepare('SELECT * FROM families WHERE id = ?').get(familyId);
       const memRow = db.prepare('SELECT * FROM family_members WHERE family_id = ? AND user_id = ?').get(familyId, userId) as any;
 
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestCommitBatchWrites(fbToken, [
+          {
+            docPath: `families/${familyId}`,
+            fields: {
+              id: familyId,
+              name: cleanName,
+              photoUrl: cleanPhoto,
+              ownerId: userId,
+              memberCount: 1,
+              maxMembers: MAX_MEMBERS,
+              joinApprovalRequired: Boolean(approvalFlag),
+              onlyAdminsCanSend: false,
+              inviteCode,
+              inviteLinkEnabled: true,
+              pinnedMessages: [],
+              lastMessageId: sysMsgId,
+              lastMessageText: welcomeText,
+              lastMessageSenderId: 'system',
+              lastMessageSenderName: 'System',
+              lastMessageAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            timestampKeys: ['lastMessageAt', 'createdAt', 'updatedAt'],
+          },
+          {
+            docPath: `families/${familyId}/members/${userId}`,
+            fields: {
+              userId,
+              familyId,
+              role: 'owner',
+              status: 'active',
+              relationTag: cleanRelation,
+              displayName: ownerDisplay,
+              displayNameLower: ownerDisplay.toLowerCase(),
+              username: profile?.username || 'user',
+              avatarUrl: profile?.avatar_url || null,
+              isVerified: Boolean(profile?.is_verified),
+              joinedAt: nowIso,
+              updatedAt: nowIso,
+            },
+            timestampKeys: ['joinedAt', 'updatedAt'],
+          },
+          {
+            docPath: `users/${userId}/family_memberships/${familyId}`,
+            fields: {
+              familyId,
+              userId,
+              role: 'owner',
+              status: 'active',
+              relationTag: cleanRelation,
+              mutedUntil: null,
+              isMutedAlways: false,
+              lastReadAt: nowIso,
+              clearedAt: null,
+              joinedAt: nowIso,
+              updatedAt: nowIso,
+            },
+            timestampKeys: ['lastReadAt', 'joinedAt', 'updatedAt'],
+          },
+          {
+            docPath: `family_invite_links/${inviteCode}`,
+            fields: {
+              code: inviteCode,
+              familyId,
+              familyName: cleanName,
+              photoUrl: cleanPhoto,
+              memberCount: 1,
+              maxMembers: MAX_MEMBERS,
+              joinApprovalRequired: Boolean(approvalFlag),
+              enabled: true,
+              updatedAt: nowIso,
+            },
+            timestampKeys: ['updatedAt'],
+          },
+          {
+            docPath: `families/${familyId}/messages/${sysMsgId}`,
+            fields: {
+              id: sysMsgId,
+              familyId,
+              senderId: 'system',
+              senderName: 'System',
+              type: 'system',
+              content: welcomeText,
+              mentions: [],
+              reactions: {},
+              isPinned: false,
+              isDeleted: false,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            timestampKeys: ['createdAt', 'updatedAt'],
+          },
+        ]);
+      }
+
       return res.json({
         family: formatFamilyRow(famRow, true),
         membership: {
@@ -444,15 +1047,31 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 3. Lookup Family by Invite Code
-  router.get('/by-invite/:code', (req, res) => {
+  router.get('/by-invite/:code', async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const code = String(req.params.code || '').trim();
       if (!code) return res.status(400).json({ error: 'Invite code is required.' });
 
-      const fam = db
+      let fam = db
         .prepare('SELECT * FROM families WHERE invite_code = ? AND invite_link_enabled = 1 LIMIT 1')
         .get(code) as any;
+
+      if (!fam) {
+        const fbToken = resolveReqFbToken(req, userId);
+        if (fbToken) {
+          const linkDoc = await fsRestGetDoc(fbToken, `family_invite_links/${code}`);
+          if (linkDoc?.enabled && linkDoc?.familyId) {
+            const fsFam = await fsRestGetDoc(fbToken, `families/${String(linkDoc.familyId)}`);
+            if (fsFam && fsFam.inviteLinkEnabled !== false && fsFam.inviteCode === code) {
+              upsertFamilyRowFromFs(String(linkDoc.familyId), fsFam);
+              const fsMem = await fsRestGetDoc(fbToken, `families/${String(linkDoc.familyId)}/members/${userId}`);
+              if (fsMem) upsertFamilyMemberRowFromFs(String(linkDoc.familyId), userId, fsMem);
+              fam = db.prepare('SELECT * FROM families WHERE id = ? LIMIT 1').get(String(linkDoc.familyId));
+            }
+          }
+        }
+      }
 
       if (!fam) {
         return res.status(404).json({ error: 'Invite link is invalid or has been disabled.' });
@@ -476,16 +1095,30 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 4. Join via Invite Code
-  router.post('/join-by-code', (req, res) => {
+  router.post('/join-by-code', async (req, res) => {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
+      const fbToken = resolveReqFbToken(req, userId);
       const code = String(req.body?.code || '').trim();
       if (!code) return res.status(400).json({ error: 'Invite code is required.' });
 
-      const fam = db
+      let fam = db
         .prepare('SELECT * FROM families WHERE invite_code = ? AND invite_link_enabled = 1 LIMIT 1')
         .get(code) as any;
+
+      if (!fam && fbToken) {
+        const linkDoc = await fsRestGetDoc(fbToken, `family_invite_links/${code}`);
+        if (linkDoc?.enabled && linkDoc?.familyId) {
+          const fsFam = await fsRestGetDoc(fbToken, `families/${String(linkDoc.familyId)}`);
+          if (fsFam && fsFam.inviteLinkEnabled !== false && fsFam.inviteCode === code) {
+            upsertFamilyRowFromFs(String(linkDoc.familyId), fsFam);
+            const fsMem = await fsRestGetDoc(fbToken, `families/${String(linkDoc.familyId)}/members/${userId}`);
+            if (fsMem) upsertFamilyMemberRowFromFs(String(linkDoc.familyId), userId, fsMem);
+            fam = db.prepare('SELECT * FROM families WHERE id = ? LIMIT 1').get(String(linkDoc.familyId));
+          }
+        }
+      }
 
       if (!fam) {
         return res.status(404).json({ error: 'This invite link is invalid, reset, or disabled.' });
@@ -560,7 +1193,57 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
             title: `Join request: ${fam.name}`,
             message: `${displayName} (@${username}) requested to join ${fam.name}.`,
             referenceId: fam.id,
+            fbToken,
           });
+        }
+
+        if (fbToken) {
+          void fsRestCommitBatchWrites(fbToken, [
+            {
+              docPath: `families/${fam.id}/requests/${userId}`,
+              fields: {
+                userId,
+                familyId: fam.id,
+                displayName,
+                username,
+                avatarUrl,
+                status: 'pending',
+                inviteCode: code,
+                createdAt: nowIso,
+              },
+              timestampKeys: ['createdAt'],
+            },
+            {
+              docPath: `families/${fam.id}/members/${userId}`,
+              fields: {
+                userId,
+                familyId: fam.id,
+                role: 'member',
+                status: 'pending',
+                displayName,
+                displayNameLower: displayName.toLowerCase(),
+                username,
+                avatarUrl,
+                isVerified: Boolean(profile?.is_verified),
+                joinedAt: nowIso,
+                updatedAt: nowIso,
+              },
+              timestampKeys: ['joinedAt', 'updatedAt'],
+            },
+            {
+              docPath: `users/${userId}/family_memberships/${fam.id}`,
+              fields: {
+                familyId: fam.id,
+                userId,
+                role: 'member',
+                status: 'pending',
+                isMutedAlways: Number(fam.member_count || 0) >= LARGE_FAMILY_THRESHOLD,
+                joinedAt: nowIso,
+                updatedAt: nowIso,
+              },
+              timestampKeys: ['joinedAt', 'updatedAt'],
+            },
+          ]);
         }
 
         return res.json({ status: 'pending', familyId: fam.id, familyName: fam.name });
@@ -587,8 +1270,49 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           removed_by = NULL
       `).run(fam.id, userId, displayName, username, avatarUrl, autoMute, nowIso, nowIso, nowIso);
 
-      recalcFamilyMemberCount(fam.id);
-      insertSystemMessage(fam.id, `${displayName} joined via invite link`);
+      const newCount = recalcFamilyMemberCount(fam.id);
+      if (fbToken) {
+        void fsRestCommitBatchWrites(fbToken, [
+          {
+            docPath: `families/${fam.id}/members/${userId}`,
+            fields: {
+              userId,
+              familyId: fam.id,
+              role: 'member',
+              status: 'active',
+              displayName,
+              displayNameLower: displayName.toLowerCase(),
+              username,
+              avatarUrl,
+              isVerified: Boolean(profile?.is_verified),
+              joinedAt: nowIso,
+              updatedAt: nowIso,
+            },
+            timestampKeys: ['joinedAt', 'updatedAt'],
+          },
+          {
+            docPath: `users/${userId}/family_memberships/${fam.id}`,
+            fields: {
+              familyId: fam.id,
+              userId,
+              role: 'member',
+              status: 'active',
+              isMutedAlways: Boolean(autoMute),
+              lastReadAt: nowIso,
+              joinedAt: nowIso,
+              updatedAt: nowIso,
+            },
+            timestampKeys: ['lastReadAt', 'joinedAt', 'updatedAt'],
+          },
+        ]);
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${fam.id}`,
+          { memberCount: newCount, updatedAt: nowIso },
+          { updateMask: ['memberCount', 'updatedAt'] }
+        );
+      }
+      insertSystemMessage(fam.id, `${displayName} joined via invite link`, fbToken);
 
       const updatedFam = db.prepare('SELECT * FROM families WHERE id = ?').get(fam.id);
       return res.json({ status: 'active', family: formatFamilyRow(updatedFam, false) });
@@ -598,15 +1322,18 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 5. Respond to a direct Family Invite
-  router.post('/invites/:inviteId/respond', (req, res) => {
+  router.post('/invites/:inviteId/respond', async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
+      const fbToken = resolveReqFbToken(req, userId);
       const { inviteId } = req.params;
       const action = String(req.body?.action || '').trim().toLowerCase();
       if (action !== 'accept' && action !== 'decline') {
         return res.status(400).json({ error: 'action must be accept or decline.' });
       }
       if (action === 'accept' && rejectIfRestricted(req, res)) return;
+
+      await hydrateUserFamiliesFromFirestoreIfNeeded(fbToken, userId);
 
       const invite = db
         .prepare('SELECT * FROM family_invites WHERE id = ? AND invitee_id = ? LIMIT 1')
@@ -621,12 +1348,35 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const nowIso = new Date().toISOString();
       if (action === 'decline') {
         db.prepare("UPDATE family_invites SET status = 'declined', responded_at = ? WHERE id = ?").run(nowIso, inviteId);
+        if (fbToken) {
+          void fsRestSetOrPatchDoc(
+            fbToken,
+            `users/${userId}/family_invites/${inviteId}`,
+            { status: 'declined', respondedAt: nowIso },
+            { updateMask: ['status', 'respondedAt'] }
+          );
+        }
         return res.json({ success: true, status: 'declined' });
       }
 
-      const fam = db.prepare('SELECT * FROM families WHERE id = ? LIMIT 1').get(invite.family_id) as any;
+      let fam = db.prepare('SELECT * FROM families WHERE id = ? LIMIT 1').get(invite.family_id) as any;
+      if (!fam && fbToken) {
+        const fsFam = await fsRestGetDoc(fbToken, `families/${invite.family_id}`);
+        if (fsFam) {
+          upsertFamilyRowFromFs(invite.family_id, fsFam);
+          fam = db.prepare('SELECT * FROM families WHERE id = ? LIMIT 1').get(invite.family_id);
+        }
+      }
       if (!fam) {
         db.prepare("UPDATE family_invites SET status = 'declined', responded_at = ? WHERE id = ?").run(nowIso, inviteId);
+        if (fbToken) {
+          void fsRestSetOrPatchDoc(
+            fbToken,
+            `users/${userId}/family_invites/${inviteId}`,
+            { status: 'declined', respondedAt: nowIso },
+            { updateMask: ['status', 'respondedAt'] }
+          );
+        }
         return res.status(404).json({ error: 'This Family no longer exists.' });
       }
 
@@ -672,7 +1422,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
           db.prepare("DELETE FROM family_requests WHERE family_id = ? AND user_id = ?").run(fam.id, userId);
           recalcFamilyMemberCount(fam.id);
-          insertSystemMessage(fam.id, `${invite.inviter_name} added ${displayName}`);
+          insertSystemMessage(fam.id, `${invite.inviter_name} added ${displayName}`, fbToken);
         }
         db.exec('COMMIT');
       } catch (err) {
@@ -680,7 +1430,56 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         throw err;
       }
 
-      const updatedFam = db.prepare('SELECT * FROM families WHERE id = ?').get(fam.id);
+      const updatedFam = db.prepare('SELECT * FROM families WHERE id = ?').get(fam.id) as any;
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `users/${userId}/family_invites/${inviteId}`,
+          { status: 'accepted', respondedAt: nowIso },
+          { updateMask: ['status', 'respondedAt'] }
+        );
+        if (existing?.status !== 'active') {
+          void fsRestCommitBatchWrites(fbToken, [
+            {
+              docPath: `families/${fam.id}/members/${userId}`,
+              fields: {
+                userId,
+                familyId: fam.id,
+                role: 'member',
+                status: 'active',
+                displayName,
+                displayNameLower: displayName.toLowerCase(),
+                username,
+                avatarUrl: profile?.avatar_url || null,
+                isVerified: Boolean(profile?.is_verified),
+                joinedAt: nowIso,
+                updatedAt: nowIso,
+              },
+              timestampKeys: ['joinedAt', 'updatedAt'],
+            },
+            {
+              docPath: `users/${userId}/family_memberships/${fam.id}`,
+              fields: {
+                familyId: fam.id,
+                userId,
+                role: 'member',
+                status: 'active',
+                isMutedAlways: Boolean(autoMute),
+                lastReadAt: nowIso,
+                joinedAt: nowIso,
+                updatedAt: nowIso,
+              },
+              timestampKeys: ['lastReadAt', 'joinedAt', 'updatedAt'],
+            },
+          ]);
+          void fsRestSetOrPatchDoc(
+            fbToken,
+            `families/${fam.id}`,
+            { memberCount: Number(updatedFam?.member_count || fam.member_count || 1), updatedAt: nowIso },
+            { updateMask: ['memberCount', 'updatedAt'] }
+          );
+        }
+      }
       return res.json({ success: true, status: 'accepted', familyId: fam.id, family: formatFamilyRow(updatedFam, false) });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to respond to invite' });
@@ -688,10 +1487,12 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 6. Get single Family detail + current user's membership
-  router.get('/:familyId', (req, res) => {
+  router.get('/:familyId', async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
       const fam = db.prepare('SELECT * FROM families WHERE id = ? LIMIT 1').get(familyId) as any;
       if (!fam) return res.status(404).json({ error: 'Family not found.' });
 
@@ -779,6 +1580,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const actorName = actor?.display_name || actor?.username || 'Admin';
       const nowIso = new Date().toISOString();
 
+      const fbToken = resolveReqFbToken(req, userId);
       let nextName = fam.name;
       let nextPhoto = fam.photo_url;
       let nextJoinApproval = Boolean(fam.join_approval_required);
@@ -792,14 +1594,14 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         }
         if (clean !== fam.name) {
           nextName = clean;
-          insertSystemMessage(familyId, `${actorName} renamed the Family to "${clean}"`);
+          insertSystemMessage(familyId, `${actorName} renamed the Family to "${clean}"`, fbToken);
         }
       }
       if (photoUrl !== undefined) {
         const cleanPhoto = typeof photoUrl === 'string' && photoUrl.trim() ? photoUrl.trim().slice(0, 500) : null;
         if (cleanPhoto !== fam.photo_url) {
           nextPhoto = cleanPhoto;
-          insertSystemMessage(familyId, `${actorName} updated the Family photo`);
+          insertSystemMessage(familyId, `${actorName} updated the Family photo`, fbToken);
         }
       }
       if (typeof joinApprovalRequired === 'boolean') {
@@ -812,7 +1614,8 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           familyId,
           onlyAdminsCanSend
             ? `${actorName} enabled "Only admins can send messages"`
-            : `${actorName} allowed all members to send messages`
+            : `${actorName} allowed all members to send messages`,
+          fbToken
         );
       }
 
@@ -826,6 +1629,34 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         WHERE id = ?
       `).run(nextName, nextPhoto, nextJoinApproval ? 1 : 0, nextOnlyAdmins ? 1 : 0, nowIso, familyId);
 
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}`,
+          {
+            name: nextName,
+            photoUrl: nextPhoto,
+            joinApprovalRequired: nextJoinApproval,
+            onlyAdminsCanSend: nextOnlyAdmins,
+            updatedAt: nowIso,
+          },
+          { updateMask: ['name', 'photoUrl', 'joinApprovalRequired', 'onlyAdminsCanSend', 'updatedAt'] }
+        );
+        if (fam.invite_code) {
+          void fsRestSetOrPatchDoc(
+            fbToken,
+            `family_invite_links/${fam.invite_code}`,
+            {
+              familyName: nextName,
+              photoUrl: nextPhoto,
+              joinApprovalRequired: nextJoinApproval,
+              updatedAt: nowIso,
+            },
+            { updateMask: ['familyName', 'photoUrl', 'joinApprovalRequired', 'updatedAt'] }
+          );
+        }
+      }
+
       const updated = db.prepare('SELECT * FROM families WHERE id = ?').get(familyId);
       return res.json({ family: formatFamilyRow(updated, true) });
     } catch (err: any) {
@@ -838,6 +1669,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
+      const fbToken = resolveReqFbToken(req, userId);
       const { familyId } = req.params;
       const action = String(req.body?.action || 'reset').trim().toLowerCase();
       const mem = getActiveMembership(familyId, userId);
@@ -850,6 +1682,12 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const nowIso = new Date().toISOString();
       if (action === 'disable') {
         db.prepare('UPDATE families SET invite_link_enabled = 0, updated_at = ? WHERE id = ?').run(nowIso, familyId);
+        if (fbToken) {
+          void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { inviteLinkEnabled: false, updatedAt: nowIso }, { updateMask: ['inviteLinkEnabled', 'updatedAt'] });
+          if (fam.invite_code) {
+            void fsRestSetOrPatchDoc(fbToken, `family_invite_links/${fam.invite_code}`, { enabled: false, updatedAt: nowIso }, { updateMask: ['enabled', 'updatedAt'] });
+          }
+        }
       } else if (action === 'enable') {
         const code = fam.invite_code || generateInviteCode();
         db.prepare('UPDATE families SET invite_code = ?, invite_link_enabled = 1, updated_at = ? WHERE id = ?').run(
@@ -857,6 +1695,20 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           nowIso,
           familyId
         );
+        if (fbToken) {
+          void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { inviteCode: code, inviteLinkEnabled: true, updatedAt: nowIso }, { updateMask: ['inviteCode', 'inviteLinkEnabled', 'updatedAt'] });
+          void fsRestSetOrPatchDoc(fbToken, `family_invite_links/${code}`, {
+            code,
+            familyId,
+            familyName: fam.name,
+            photoUrl: fam.photo_url || null,
+            memberCount: Number(fam.member_count || 0),
+            maxMembers: Number(fam.max_members || MAX_MEMBERS),
+            joinApprovalRequired: Boolean(fam.join_approval_required),
+            enabled: true,
+            updatedAt: nowIso,
+          });
+        }
       } else {
         const newCode = generateInviteCode();
         db.prepare('UPDATE families SET invite_code = ?, invite_link_enabled = 1, updated_at = ? WHERE id = ?').run(
@@ -864,6 +1716,21 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           nowIso,
           familyId
         );
+        if (fbToken) {
+          if (fam.invite_code) void fsRestDeleteDoc(fbToken, `family_invite_links/${fam.invite_code}`);
+          void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { inviteCode: newCode, inviteLinkEnabled: true, updatedAt: nowIso }, { updateMask: ['inviteCode', 'inviteLinkEnabled', 'updatedAt'] });
+          void fsRestSetOrPatchDoc(fbToken, `family_invite_links/${newCode}`, {
+            code: newCode,
+            familyId,
+            familyName: fam.name,
+            photoUrl: fam.photo_url || null,
+            memberCount: Number(fam.member_count || 0),
+            maxMembers: Number(fam.max_members || MAX_MEMBERS),
+            joinApprovalRequired: Boolean(fam.join_approval_required),
+            enabled: true,
+            updatedAt: nowIso,
+          });
+        }
       }
 
       const updated = db.prepare('SELECT * FROM families WHERE id = ?').get(familyId);
@@ -874,10 +1741,13 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 9. Paged & Searchable Members (never returns all 5,000 at once)
-  router.get('/:familyId/members', (req, res) => {
+  router.get('/:familyId/members', async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'members', true);
       const mem = getActiveMembership(familyId, userId);
       if (!mem || mem.status !== 'active') {
         return res.status(403).json({ error: 'Active Family membership required to view members.' });
@@ -1058,6 +1928,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
         `).run(inviteId, familyId, fam.name, fam.photo_url || null, userId, inviterName, targetId, nowIso);
 
+        const fbToken = resolveReqFbToken(req, userId);
         insertNotificationRow({
           userId: targetId,
           actorId: userId,
@@ -1065,7 +1936,26 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           title: `Family Invite: ${fam.name}`,
           message: `${inviterName} invited you to join "${fam.name}".`,
           referenceId: inviteId,
+          fbToken,
         });
+        if (fbToken) {
+          void fsRestSetOrPatchDoc(
+            fbToken,
+            `users/${targetId}/family_invites/${inviteId}`,
+            {
+              id: inviteId,
+              familyId,
+              familyName: fam.name,
+              familyPhotoUrl: fam.photo_url || null,
+              inviterId: userId,
+              inviterName,
+              inviteeId: targetId,
+              status: 'pending',
+              createdAt: nowIso,
+            },
+            { createOnly: true }
+          );
+        }
         sentCount++;
       }
 
@@ -1075,6 +1965,13 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           VALUES (?, ?, ?)
           ON CONFLICT(user_id, day_key) DO UPDATE SET invite_count = invite_count + excluded.invite_count
         `).run(userId, dayKey, sentCount);
+        const fbToken = resolveReqFbToken(req, userId);
+        if (fbToken) {
+          void fsRestSetOrPatchDoc(fbToken, `users/${userId}/family_daily_invites/${dayKey}`, {
+            count: sentToday + sentCount,
+            updatedAt: nowIso,
+          });
+        }
       }
 
       return res.json({
@@ -1088,10 +1985,12 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 11. List Pending Join Requests (Owner / Admin)
-  router.get('/:familyId/requests', (req, res) => {
+  router.get('/:familyId/requests', async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'requests', false);
       const mem = getActiveMembership(familyId, userId);
       if (!mem || mem.status !== 'active' || (mem.role !== 'owner' && mem.role !== 'admin')) {
         return res.status(403).json({ error: 'Only the Owner or Admins can review join requests.' });
@@ -1172,6 +2071,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const nowIso = new Date().toISOString();
       const actor = getProfileById(userId);
       const actorName = actor?.display_name || actor?.username || 'Admin';
+      const fbToken = resolveReqFbToken(req, userId);
 
       db.exec('BEGIN');
       try {
@@ -1189,6 +2089,11 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
                 familyId,
                 reqRow.user_id
               );
+              if (fbToken) {
+                void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/requests/${reqRow.user_id}`, { status: 'rejected', reviewedAt: nowIso, reviewedBy: userId }, { updateMask: ['status', 'reviewedAt', 'reviewedBy'] });
+                void fsRestDeleteDoc(fbToken, `families/${familyId}/members/${reqRow.user_id}`);
+                void fsRestDeleteDoc(fbToken, `users/${reqRow.user_id}/family_memberships/${familyId}`);
+              }
               continue;
             }
             const autoMute = Number(fam.member_count || 0) >= LARGE_FAMILY_THRESHOLD ? 1 : 0;
@@ -1216,7 +2121,22 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               title: `Approved: ${fam.name}`,
               message: `${actorName} approved your request to join "${fam.name}".`,
               referenceId: familyId,
+              fbToken,
             });
+            if (fbToken) {
+              void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/requests/${reqRow.user_id}`, { status: 'approved', reviewedAt: nowIso, reviewedBy: userId }, { updateMask: ['status', 'reviewedAt', 'reviewedBy'] });
+              void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${reqRow.user_id}`, { status: 'active', role: 'member', joinedAt: nowIso, updatedAt: nowIso }, { updateMask: ['status', 'role', 'joinedAt', 'updatedAt'] });
+              void fsRestSetOrPatchDoc(fbToken, `users/${reqRow.user_id}/family_memberships/${familyId}`, {
+                familyId,
+                userId: reqRow.user_id,
+                role: 'member',
+                status: 'active',
+                isMutedAlways: Boolean(autoMute),
+                lastReadAt: nowIso,
+                joinedAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
           } else {
             db.prepare("UPDATE family_requests SET status = 'rejected', reviewed_at = ?, reviewed_by = ? WHERE family_id = ? AND user_id = ?").run(
               nowIso,
@@ -1235,15 +2155,24 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               title: `Join request declined`,
               message: `Your request to join "${fam.name}" was declined.`,
               referenceId: familyId,
+              fbToken,
             });
+            if (fbToken) {
+              void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/requests/${reqRow.user_id}`, { status: 'rejected', reviewedAt: nowIso, reviewedBy: userId }, { updateMask: ['status', 'reviewedAt', 'reviewedBy'] });
+              void fsRestDeleteDoc(fbToken, `families/${familyId}/members/${reqRow.user_id}`);
+              void fsRestDeleteDoc(fbToken, `users/${reqRow.user_id}/family_memberships/${familyId}`);
+            }
           }
         }
         if (isApprove && pendingRows.length > 0) {
-          recalcFamilyMemberCount(familyId);
+          const newCount = recalcFamilyMemberCount(familyId);
+          if (fbToken) {
+            void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { memberCount: newCount, updatedAt: nowIso }, { updateMask: ['memberCount', 'updatedAt'] });
+          }
           if (pendingRows.length === 1) {
-            insertSystemMessage(familyId, `${pendingRows[0].display_name || 'Member'} joined the Family`);
+            insertSystemMessage(familyId, `${pendingRows[0].display_name || 'Member'} joined the Family`, fbToken);
           } else {
-            insertSystemMessage(familyId, `${pendingRows.length} new members joined the Family`);
+            insertSystemMessage(familyId, `${pendingRows.length} new members joined the Family`, fbToken);
           }
         }
         db.exec('COMMIT');
@@ -1283,13 +2212,20 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const rawTag = req.body?.relationTag;
       const cleanTag = typeof rawTag === 'string' && rawTag.trim() ? rawTag.trim().slice(0, 32) : null;
+      const nowIso = new Date().toISOString();
 
       db.prepare('UPDATE family_members SET relation_tag = ?, updated_at = ? WHERE family_id = ? AND user_id = ?').run(
         cleanTag,
-        new Date().toISOString(),
+        nowIso,
         familyId,
         targetUserId
       );
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { relationTag: cleanTag, updatedAt: nowIso }, { updateMask: ['relationTag', 'updatedAt'] });
+        void fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, { relationTag: cleanTag, updatedAt: nowIso }, { updateMask: ['relationTag', 'updatedAt'] });
+      }
 
       return res.json({ success: true, userId: targetUserId, relationTag: cleanTag });
     } catch (err: any) {
@@ -1321,17 +2257,25 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         return res.status(404).json({ error: 'Member not found.' });
       }
 
+      const nowIso = new Date().toISOString();
       db.prepare('UPDATE family_members SET role = ?, updated_at = ? WHERE family_id = ? AND user_id = ?').run(
         targetRole,
-        new Date().toISOString(),
+        nowIso,
         familyId,
         targetUserId
       );
 
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { role: targetRole, updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+        void fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, { role: targetRole, updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+      }
+
       const targetName = targetMem.display_name || targetMem.username || 'Member';
       insertSystemMessage(
         familyId,
-        targetRole === 'admin' ? `${targetName} is now an Admin` : `${targetName} is no longer an Admin`
+        targetRole === 'admin' ? `${targetName} is now an Admin` : `${targetName} is no longer an Admin`,
+        fbToken
       );
 
       return res.json({ success: true, userId: targetUserId, role: targetRole });
@@ -1376,11 +2320,22 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         WHERE family_id = ? AND user_id = ?
       `).run(nowIso, userId, nowIso, familyId, targetUserId);
 
-      recalcFamilyMemberCount(familyId);
+      const newCount = recalcFamilyMemberCount(familyId);
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/members/${targetUserId}`,
+          { status: 'removed', role: 'member', removedAt: nowIso, removedBy: userId, updatedAt: nowIso },
+          { updateMask: ['status', 'role', 'removedAt', 'removedBy', 'updatedAt'], timestampKeys: ['removedAt', 'updatedAt'] }
+        );
+        void fsRestDeleteDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`);
+        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { memberCount: newCount, updatedAt: nowIso }, { updateMask: ['memberCount', 'updatedAt'] });
+      }
       const actor = getProfileById(userId);
       const actorName = actor?.display_name || actor?.username || 'Admin';
       const targetName = targetMem.display_name || targetMem.username || 'Member';
-      insertSystemMessage(familyId, `${actorName} removed ${targetName}`);
+      insertSystemMessage(familyId, `${actorName} removed ${targetName}`, fbToken);
 
       return res.json({ success: true });
     } catch (err: any) {
@@ -1404,9 +2359,20 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         return res.status(404).json({ error: 'Removed member record not found.' });
       }
 
+      const nowIso = new Date().toISOString();
       db.prepare(
         "UPDATE family_members SET status = 'left', removed_at = NULL, removed_by = NULL, updated_at = ? WHERE family_id = ? AND user_id = ?"
-      ).run(new Date().toISOString(), familyId, targetUserId);
+      ).run(nowIso, familyId, targetUserId);
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/members/${targetUserId}`,
+          { status: 'left', removedAt: null, removedBy: null, updatedAt: nowIso },
+          { updateMask: ['status', 'removedAt', 'removedBy', 'updatedAt'] }
+        );
+      }
 
       return res.json({ success: true });
     } catch (err: any) {
@@ -1456,9 +2422,20 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         throw err;
       }
 
+      const fbToken = resolveReqFbToken(req, userId);
       const targetName = targetMem.display_name || targetMem.username || 'Member';
       const oldName = mem.display_name || mem.username || 'Owner';
-      insertSystemMessage(familyId, `${oldName} transferred Family ownership to ${targetName}`);
+      insertSystemMessage(familyId, `${oldName} transferred Family ownership to ${targetName}`, fbToken);
+
+      if (fbToken) {
+        void (async () => {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${userId}`, { role: 'admin', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { role: 'owner', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { ownerId: targetUserId, updatedAt: nowIso }, { updateMask: ['ownerId', 'updatedAt'] });
+          await fsRestSetOrPatchDoc(fbToken, `users/${userId}/family_memberships/${familyId}`, { role: 'admin', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+          await fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, { role: 'owner', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+        })();
+      }
 
       const updatedFam = db.prepare('SELECT * FROM families WHERE id = ?').get(familyId);
       return res.json({ success: true, family: formatFamilyRow(updatedFam, true) });
@@ -1489,9 +2466,20 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       else if (duration === '8h') mutedUntil = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
       else if (duration === '1w') mutedUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
+      const nowIso = new Date().toISOString();
       db.prepare(
         'UPDATE family_members SET is_muted_always = ?, muted_until = ?, updated_at = ? WHERE family_id = ? AND user_id = ?'
-      ).run(isMutedAlways, mutedUntil, new Date().toISOString(), familyId, userId);
+      ).run(isMutedAlways, mutedUntil, nowIso, familyId, userId);
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `users/${userId}/family_memberships/${familyId}`,
+          { isMutedAlways: Boolean(isMutedAlways), mutedUntil, updatedAt: nowIso },
+          { updateMask: ['isMutedAlways', 'mutedUntil', 'updatedAt'], timestampKeys: ['mutedUntil', 'updatedAt'] }
+        );
+      }
 
       return res.json({ success: true, isMutedAlways: Boolean(isMutedAlways), mutedUntil });
     } catch (err: any) {
@@ -1513,6 +2501,16 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       db.prepare(
         'UPDATE family_members SET cleared_at = ?, last_read_at = ?, updated_at = ? WHERE family_id = ? AND user_id = ?'
       ).run(nowIso, nowIso, nowIso, familyId, userId);
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `users/${userId}/family_memberships/${familyId}`,
+          { clearedAt: nowIso, lastReadAt: nowIso, updatedAt: nowIso },
+          { updateMask: ['clearedAt', 'lastReadAt', 'updatedAt'], timestampKeys: ['clearedAt', 'lastReadAt', 'updatedAt'] }
+        );
+      }
 
       return res.json({ success: true, clearedAt: nowIso });
     } catch (err: any) {
@@ -1541,10 +2539,19 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         familyId,
         userId
       );
-      recalcFamilyMemberCount(familyId);
+      const newCount = recalcFamilyMemberCount(familyId);
 
+      const fbToken = resolveReqFbToken(req, userId);
       const profile = getProfileById(userId);
-      insertSystemMessage(familyId, `${profile?.display_name || mem.display_name || 'Member'} left`);
+      insertSystemMessage(familyId, `${profile?.display_name || mem.display_name || 'Member'} left`, fbToken);
+
+      if (fbToken) {
+        void (async () => {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${userId}`, { status: 'left', role: 'member', updatedAt: nowIso }, { updateMask: ['status', 'role', 'updatedAt'] });
+          await fsRestDeleteDoc(fbToken, `users/${userId}/family_memberships/${familyId}`);
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { memberCount: newCount, updatedAt: nowIso }, { updateMask: ['memberCount', 'updatedAt'] });
+        })();
+      }
 
       return res.json({ success: true });
     } catch (err: any) {
@@ -1567,18 +2574,24 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const ownerProfile = getProfileById(userId);
       const ownerName = ownerProfile?.display_name || ownerProfile?.username || 'Owner';
+      const fbToken = resolveReqFbToken(req, userId);
 
       // Collect active members to notify
       const activeMembers = db
         .prepare("SELECT user_id FROM family_members WHERE family_id = ? AND status = 'active' AND user_id != ?")
         .all(familyId, userId) as Array<{ user_id: string }>;
 
-      // Best-effort media cleanup for Family messages
+      // Best-effort media cleanup for Family messages & albums
       const mediaMessages = db
         .prepare(
           'SELECT cloudinary_public_id, b2_file_id, media_type FROM family_messages WHERE family_id = ? AND (cloudinary_public_id IS NOT NULL OR b2_file_id IS NOT NULL)'
         )
         .all(familyId) as Array<{ cloudinary_public_id?: string | null; b2_file_id?: string | null; media_type?: string | null }>;
+      const albumItems = db
+        .prepare(
+          'SELECT cloudinary_public_id, b2_file_id FROM family_albums WHERE family_id = ? AND (cloudinary_public_id IS NOT NULL OR b2_file_id IS NOT NULL)'
+        )
+        .all(familyId) as Array<{ cloudinary_public_id?: string | null; b2_file_id?: string | null }>;
 
       db.exec('BEGIN');
       try {
@@ -1590,10 +2603,15 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
             title: `Family Deleted: ${fam.name}`,
             message: `${ownerName} deleted the Family "${fam.name}".`,
             referenceId: familyId,
+            fbToken,
           });
         }
         db.prepare('DELETE FROM family_message_reads WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM family_typing_status WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_polls WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_events WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_lists WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_albums WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM family_messages WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM family_requests WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM family_invites WHERE family_id = ?').run(familyId);
@@ -1605,11 +2623,28 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         throw err;
       }
 
+      if (fbToken) {
+        void (async () => {
+          await Promise.all([
+            ...activeMembers.map((m) => fsRestDeleteDoc(fbToken, `users/${m.user_id}/family_memberships/${familyId}`)),
+            fsRestDeleteDoc(fbToken, `users/${userId}/family_memberships/${familyId}`),
+            fam.invite_code ? fsRestDeleteDoc(fbToken, `family_invite_links/${fam.invite_code}`) : Promise.resolve(true),
+          ]);
+          await fsRestDeleteDoc(fbToken, `families/${familyId}`);
+        })();
+      }
+
       for (const item of mediaMessages) {
         const pid = item.cloudinary_public_id || item.b2_file_id;
         if (pid) {
           const rType = item.media_type === 'voice' ? 'raw' : 'image';
           deleteAssetFromCloudinary(pid, rType).catch(() => {});
+        }
+      }
+      for (const item of albumItems) {
+        const pid = item.cloudinary_public_id || item.b2_file_id;
+        if (pid) {
+          deleteAssetFromCloudinary(pid, 'image').catch(() => {});
         }
       }
 
@@ -1620,10 +2655,13 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 22. Fetch Messages (1 shared collection per Family; paged)
-  router.get('/:familyId/messages', (req, res) => {
+  router.get('/:familyId/messages', async (req, res) => {
     try {
       const userId = (req as any).authUserId as string;
       const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'messages', true);
       const mem = getActiveMembership(familyId, userId);
       if (!mem || mem.status !== 'active') {
         return res.status(403).json({ error: 'Only active Family members can read chat messages.' });
@@ -1864,6 +2902,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
         db.prepare('DELETE FROM family_typing_status WHERE family_id = ? AND user_id = ?').run(familyId, userId);
 
+        const fbToken = resolveReqFbToken(req, userId);
         // Notify @mentioned active members even if they muted the Family
         for (const targetUid of mentionIds) {
           if (targetUid === userId) continue;
@@ -1876,6 +2915,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               title: `${senderName} mentioned you in ${fam.name}`,
               message: previewText,
               referenceId: familyId,
+              fbToken,
             });
           }
         }
@@ -1888,6 +2928,67 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const inserted = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msgId) as any;
       recordActivityEvent({ eventType: 'family_msg_sent', userId, familyId });
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/messages/${msgId}`,
+          {
+            id: msgId,
+            familyId,
+            senderId: userId,
+            senderName,
+            senderUsername,
+            senderAvatar,
+            senderRole: mem.role,
+            senderVerified: Boolean(profile?.is_verified),
+            senderRelationTag: mem.relation_tag || null,
+            type: msgType,
+            content: finalContent,
+            mediaUrl: resolvedMediaUrl,
+            mediaType: resolvedMediaType,
+            bubbleStyle: senderBubbleStyle,
+            cloudinaryPublicId: cloudinaryPublicId || null,
+            b2FileId: b2FileId || null,
+            b2FileName: b2FileName || null,
+            replyToMessageId: validReplyId,
+            replyToMessage: replySnapshot,
+            mentions: mentionIds,
+            reactions: {},
+            isPinned: false,
+            isDeleted: false,
+            seenCount: 0,
+            safeCheckInAt: msgType === 'safe_checkin' ? nowIso : null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          { createOnly: true, timestampKeys: ['createdAt', 'updatedAt', 'safeCheckInAt'] }
+        );
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}`,
+          {
+            lastMessageId: msgId,
+            lastMessageText: previewText,
+            lastMessageSenderId: userId,
+            lastMessageSenderName: senderName,
+            lastMessageAt: nowIso,
+            updatedAt: nowIso,
+          },
+          {
+            updateMask: ['lastMessageId', 'lastMessageText', 'lastMessageSenderId', 'lastMessageSenderName', 'lastMessageAt', 'updatedAt'],
+            timestampKeys: ['lastMessageAt', 'updatedAt'],
+          }
+        );
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `users/${userId}/family_memberships/${familyId}`,
+          { lastReadAt: nowIso, updatedAt: nowIso },
+          { updateMask: ['lastReadAt', 'updatedAt'], timestampKeys: ['lastReadAt', 'updatedAt'] }
+        );
+      }
+
       return res.json({
         message: formatMessageRow({
           ...inserted,
@@ -1934,11 +3035,22 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         reactions[emoji] = list;
       }
 
+      const nowIso = new Date().toISOString();
       db.prepare('UPDATE family_messages SET reactions_json = ?, updated_at = ? WHERE id = ?').run(
         JSON.stringify(reactions),
-        new Date().toISOString(),
+        nowIso,
         messageId
       );
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/messages/${messageId}`,
+          { reactions, updatedAt: nowIso },
+          { updateMask: ['reactions', 'updatedAt'] }
+        );
+      }
 
       return res.json({ success: true, reactions });
     } catch (err: any) {
@@ -1968,6 +3080,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const nowIso = new Date().toISOString();
       const actor = getProfileById(userId);
       const actorName = actor?.display_name || actor?.username || 'Admin';
+      const fbToken = resolveReqFbToken(req, userId);
 
       let nextPins = [...currentPins];
       let nextIsPinned = 0;
@@ -1986,6 +3099,14 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               evicted.messageId,
               familyId
             );
+            if (fbToken) {
+              void fsRestSetOrPatchDoc(
+                fbToken,
+                `families/${familyId}/messages/${evicted.messageId}`,
+                { isPinned: false, updatedAt: nowIso },
+                { updateMask: ['isPinned', 'updatedAt'] }
+              );
+            }
           }
         }
         nextPins.push({
@@ -2010,6 +3131,21 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         nowIso,
         familyId
       );
+
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/messages/${messageId}`,
+          { isPinned: Boolean(nextIsPinned), updatedAt: nowIso },
+          { updateMask: ['isPinned', 'updatedAt'] }
+        );
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}`,
+          { pinnedMessages: nextPins, updatedAt: nowIso },
+          { updateMask: ['pinnedMessages', 'updatedAt'] }
+        );
+      }
 
       return res.json({ success: true, isPinned: Boolean(nextIsPinned), pinnedMessages: nextPins });
     } catch (err: any) {
@@ -2076,6 +3212,48 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         );
       }
 
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/messages/${messageId}`,
+          {
+            isDeleted: true,
+            isPinned: false,
+            content: 'This message was deleted',
+            mediaUrl: null,
+            cloudinaryPublicId: null,
+            b2FileId: null,
+            b2FileName: null,
+            reactions: {},
+            deletedBy: userId,
+            deletedByRole: mem.role,
+            updatedAt: nowIso,
+          },
+          {
+            updateMask: [
+              'isDeleted',
+              'isPinned',
+              'content',
+              'mediaUrl',
+              'cloudinaryPublicId',
+              'b2FileId',
+              'b2FileName',
+              'reactions',
+              'deletedBy',
+              'deletedByRole',
+              'updatedAt',
+            ],
+          }
+        );
+        if (filteredPins.length !== currentPins.length) {
+          void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { pinnedMessages: filteredPins, updatedAt: nowIso }, { updateMask: ['pinnedMessages', 'updatedAt'] });
+        }
+        if (fam.last_message_id === messageId) {
+          void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { lastMessageText: 'This message was deleted', updatedAt: nowIso }, { updateMask: ['lastMessageText', 'updatedAt'] });
+        }
+      }
+
       if (publicId) {
         const resType = mediaType === 'voice' ? 'raw' : 'image';
         deleteAssetFromCloudinary(publicId, resType).catch(() => {});
@@ -2118,6 +3296,27 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         `);
         for (const mid of messageIds) {
           stmt.run(mid, familyId, userId, displayName, nowIso);
+        }
+      }
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `users/${userId}/family_memberships/${familyId}`,
+          { lastReadAt: nowIso, updatedAt: nowIso },
+          { updateMask: ['lastReadAt', 'updatedAt'], timestampKeys: ['lastReadAt', 'updatedAt'] }
+        );
+        const recentIds = messageIds.slice(-15);
+        if (recentIds.length > 0) {
+          void fsRestCommitBatchWrites(
+            fbToken,
+            recentIds.map((mid) => ({
+              docPath: `families/${familyId}/reads/${mid}_${userId}`,
+              fields: { id: `${mid}_${userId}`, messageId: mid, userId, displayName, readAt: nowIso },
+              timestampKeys: ['readAt'],
+            }))
+          );
         }
       }
 
@@ -2218,6 +3417,678 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       return res.json({ typingUsers: rows, disabledForLargeFamily: false });
     } catch {
       return res.json({ typingUsers: [] });
+    }
+  });
+
+  // =========================================================================
+  // 29. FAMILY POLLS (SQLite + Firestore)
+  // =========================================================================
+  router.get('/:familyId/polls', async (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'polls', true);
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') {
+        return res.status(403).json({ error: 'Active Family membership required.' });
+      }
+      const rows = db
+        .prepare('SELECT * FROM family_polls WHERE family_id = ? ORDER BY created_at DESC LIMIT 100')
+        .all(familyId) as any[];
+      return res.json({
+        polls: rows.map((r) => ({
+          id: r.id,
+          familyId: r.family_id,
+          creatorId: r.creator_id,
+          creatorName: r.creator_name || 'Member',
+          question: r.question,
+          options: safeJsonParse(r.options_json, []),
+          allowMultiple: Boolean(r.allow_multiple),
+          votes: safeJsonParse(r.votes_json, {}),
+          isClosed: Boolean(r.is_closed),
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load polls' });
+    }
+  });
+
+  router.post('/:familyId/polls', (req, res) => {
+    try {
+      if (rejectIfRestricted(req, res)) return;
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') {
+        return res.status(403).json({ error: 'Active Family membership required.' });
+      }
+
+      const question = String(req.body?.question || '').trim().slice(0, 240);
+      const rawOptions = Array.isArray(req.body?.options) ? req.body.options : [];
+      const cleanOptions = rawOptions
+        .map((opt: any, idx: number) => ({
+          id: typeof opt?.id === 'string' && opt.id.trim() ? opt.id.trim().slice(0, 32) : `opt_${idx + 1}`,
+          text: String(typeof opt === 'string' ? opt : opt?.text || '').trim().slice(0, 100),
+        }))
+        .filter((o: { id: string; text: string }) => o.text.length > 0)
+        .slice(0, 10);
+
+      if (!question || cleanOptions.length < 2) {
+        return res.status(400).json({ error: 'Poll question and at least 2 options are required.' });
+      }
+
+      const allowMultiple = Boolean(req.body?.allowMultiple);
+      const profile = getProfileById(userId);
+      const creatorName = profile?.display_name || mem.display_name || 'Member';
+      const pollId = `fpoll_${generateId().replace(/-/g, '').slice(0, 20)}`;
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO family_polls (
+          id, family_id, creator_id, creator_name, question, options_json, allow_multiple, votes_json, is_closed, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', 0, ?, ?)
+      `).run(pollId, familyId, userId, creatorName, question, JSON.stringify(cleanOptions), allowMultiple ? 1 : 0, nowIso, nowIso);
+
+      const pollObj = {
+        id: pollId,
+        familyId,
+        creatorId: userId,
+        creatorName,
+        question,
+        options: cleanOptions,
+        allowMultiple,
+        votes: {},
+        isClosed: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/polls/${pollId}`, pollObj, { createOnly: true, timestampKeys: [] });
+      }
+      insertSystemMessage(familyId, `${creatorName} created a poll: "${question.slice(0, 80)}"`, fbToken);
+
+      return res.json({ poll: pollObj });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to create poll' });
+    }
+  });
+
+  router.post('/:familyId/polls/:pollId/vote', (req, res) => {
+    try {
+      if (rejectIfRestricted(req, res)) return;
+      const userId = (req as any).authUserId as string;
+      const { familyId, pollId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') {
+        return res.status(403).json({ error: 'Active Family membership required.' });
+      }
+
+      const row = db.prepare('SELECT * FROM family_polls WHERE id = ? AND family_id = ? LIMIT 1').get(pollId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Poll not found.' });
+      if (row.is_closed) return res.status(400).json({ error: 'This poll is closed.' });
+
+      const options = safeJsonParse<Array<{ id: string; text: string }>>(row.options_json, []);
+      const validIds = new Set(options.map((o) => o.id));
+      const optionId = String(req.body?.optionId || '').trim();
+      if (!validIds.has(optionId)) {
+        return res.status(400).json({ error: 'Invalid poll option.' });
+      }
+
+      const votes = safeJsonParse<Record<string, string[]>>(row.votes_json, {});
+      const currentlySelected = Array.isArray(votes[optionId]) && votes[optionId].includes(userId);
+      if (!row.allow_multiple) {
+        for (const key of Object.keys(votes)) {
+          votes[key] = (votes[key] || []).filter((uid) => uid !== userId);
+        }
+        if (!currentlySelected) {
+          votes[optionId] = [...(votes[optionId] || []), userId];
+        }
+      } else {
+        const list = Array.isArray(votes[optionId]) ? [...votes[optionId]] : [];
+        if (currentlySelected) {
+          votes[optionId] = list.filter((uid) => uid !== userId);
+        } else {
+          votes[optionId] = [...list, userId];
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare('UPDATE family_polls SET votes_json = ?, updated_at = ? WHERE id = ? AND family_id = ?').run(
+        JSON.stringify(votes),
+        nowIso,
+        pollId,
+        familyId
+      );
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/polls/${pollId}`,
+          { votes, updatedAt: nowIso },
+          { updateMask: ['votes', 'updatedAt'], timestampKeys: [] }
+        );
+      }
+
+      return res.json({ success: true, votes });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to record vote' });
+    }
+  });
+
+  router.post('/:familyId/polls/:pollId/close', (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId, pollId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const row = db.prepare('SELECT * FROM family_polls WHERE id = ? AND family_id = ? LIMIT 1').get(pollId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Poll not found.' });
+      if (row.creator_id !== userId && mem.role !== 'owner' && mem.role !== 'admin') {
+        return res.status(403).json({ error: 'Only the creator, Owner, or Admins can close this poll.' });
+      }
+
+      const nextClosed = req.body?.isClosed !== undefined ? Boolean(req.body.isClosed) : !Boolean(row.is_closed);
+      const nowIso = new Date().toISOString();
+      db.prepare('UPDATE family_polls SET is_closed = ?, updated_at = ? WHERE id = ? AND family_id = ?').run(
+        nextClosed ? 1 : 0,
+        nowIso,
+        pollId,
+        familyId
+      );
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/polls/${pollId}`,
+          { isClosed: nextClosed, updatedAt: nowIso },
+          { updateMask: ['isClosed', 'updatedAt'], timestampKeys: [] }
+        );
+      }
+
+      return res.json({ success: true, isClosed: nextClosed });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to update poll' });
+    }
+  });
+
+  router.delete('/:familyId/polls/:pollId', (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId, pollId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const row = db.prepare('SELECT * FROM family_polls WHERE id = ? AND family_id = ? LIMIT 1').get(pollId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Poll not found.' });
+      if (row.creator_id !== userId && mem.role !== 'owner' && mem.role !== 'admin') {
+        return res.status(403).json({ error: 'Only the creator, Owner, or Admins can delete this poll.' });
+      }
+
+      db.prepare('DELETE FROM family_polls WHERE id = ? AND family_id = ?').run(pollId, familyId);
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestDeleteDoc(fbToken, `families/${familyId}/polls/${pollId}`);
+      }
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to delete poll' });
+    }
+  });
+
+  // =========================================================================
+  // 30. FAMILY EVENTS (SQLite + Firestore)
+  // =========================================================================
+  router.get('/:familyId/events', async (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'events', true);
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const rows = db
+        .prepare('SELECT * FROM family_events WHERE family_id = ? ORDER BY starts_at ASC LIMIT 100')
+        .all(familyId) as any[];
+      return res.json({
+        events: rows.map((r) => ({
+          id: r.id,
+          familyId: r.family_id,
+          creatorId: r.creator_id,
+          creatorName: r.creator_name || 'Member',
+          title: r.title,
+          description: r.description || '',
+          location: r.location || '',
+          startsAt: r.starts_at,
+          rsvps: safeJsonParse(r.rsvps_json, {}),
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load events' });
+    }
+  });
+
+  router.post('/:familyId/events', (req, res) => {
+    try {
+      if (rejectIfRestricted(req, res)) return;
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const title = String(req.body?.title || '').trim().slice(0, 140);
+      const description = String(req.body?.description || '').trim().slice(0, 600);
+      const location = String(req.body?.location || '').trim().slice(0, 200);
+      const startsAt = String(req.body?.startsAt || '').trim().slice(0, 64);
+      if (!title || !startsAt) {
+        return res.status(400).json({ error: 'Event title and date/time are required.' });
+      }
+
+      const profile = getProfileById(userId);
+      const creatorName = profile?.display_name || mem.display_name || 'Member';
+      const eventId = `fevt_${generateId().replace(/-/g, '').slice(0, 20)}`;
+      const nowIso = new Date().toISOString();
+      const initialRsvps: Record<string, string> = { [userId]: 'going' };
+
+      db.prepare(`
+        INSERT INTO family_events (
+          id, family_id, creator_id, creator_name, title, description, location, starts_at, rsvps_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(eventId, familyId, userId, creatorName, title, description, location, startsAt, JSON.stringify(initialRsvps), nowIso, nowIso);
+
+      const eventObj = {
+        id: eventId,
+        familyId,
+        creatorId: userId,
+        creatorName,
+        title,
+        description,
+        location,
+        startsAt,
+        rsvps: initialRsvps,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/events/${eventId}`, eventObj, { createOnly: true, timestampKeys: [] });
+      }
+      insertSystemMessage(familyId, `${creatorName} scheduled an event: "${title.slice(0, 80)}"`, fbToken);
+
+      return res.json({ event: eventObj });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to create event' });
+    }
+  });
+
+  router.post('/:familyId/events/:eventId/rsvp', (req, res) => {
+    try {
+      if (rejectIfRestricted(req, res)) return;
+      const userId = (req as any).authUserId as string;
+      const { familyId, eventId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const status = String(req.body?.status || 'going').trim();
+      if (!['going', 'maybe', 'not_going', 'none'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid RSVP status.' });
+      }
+
+      const row = db.prepare('SELECT * FROM family_events WHERE id = ? AND family_id = ? LIMIT 1').get(eventId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Event not found.' });
+
+      const rsvps = safeJsonParse<Record<string, string>>(row.rsvps_json, {});
+      if (status === 'none') {
+        delete rsvps[userId];
+      } else {
+        rsvps[userId] = status;
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare('UPDATE family_events SET rsvps_json = ?, updated_at = ? WHERE id = ? AND family_id = ?').run(
+        JSON.stringify(rsvps),
+        nowIso,
+        eventId,
+        familyId
+      );
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/events/${eventId}`,
+          { rsvps, updatedAt: nowIso },
+          { updateMask: ['rsvps', 'updatedAt'], timestampKeys: [] }
+        );
+      }
+
+      return res.json({ success: true, rsvps });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to update RSVP' });
+    }
+  });
+
+  router.delete('/:familyId/events/:eventId', (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId, eventId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const row = db.prepare('SELECT * FROM family_events WHERE id = ? AND family_id = ? LIMIT 1').get(eventId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Event not found.' });
+      if (row.creator_id !== userId && mem.role !== 'owner' && mem.role !== 'admin') {
+        return res.status(403).json({ error: 'Only the creator, Owner, or Admins can delete this event.' });
+      }
+
+      db.prepare('DELETE FROM family_events WHERE id = ? AND family_id = ?').run(eventId, familyId);
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestDeleteDoc(fbToken, `families/${familyId}/events/${eventId}`);
+      }
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to delete event' });
+    }
+  });
+
+  // =========================================================================
+  // 31. FAMILY SHARED LISTS (SQLite + Firestore)
+  // =========================================================================
+  router.get('/:familyId/lists', async (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'lists', true);
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const rows = db
+        .prepare('SELECT * FROM family_lists WHERE family_id = ? ORDER BY updated_at DESC LIMIT 100')
+        .all(familyId) as any[];
+      return res.json({
+        lists: rows.map((r) => ({
+          id: r.id,
+          familyId: r.family_id,
+          creatorId: r.creator_id,
+          creatorName: r.creator_name || 'Member',
+          title: r.title,
+          items: safeJsonParse(r.items_json, []),
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load shared lists' });
+    }
+  });
+
+  router.post('/:familyId/lists', (req, res) => {
+    try {
+      if (rejectIfRestricted(req, res)) return;
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const title = String(req.body?.title || '').trim().slice(0, 120);
+      if (!title) return res.status(400).json({ error: 'List title is required.' });
+
+      const profile = getProfileById(userId);
+      const creatorName = profile?.display_name || mem.display_name || 'Member';
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      const items = rawItems
+        .map((it: any, idx: number) => ({
+          id: typeof it?.id === 'string' && it.id.trim() ? it.id.trim().slice(0, 32) : `item_${Date.now()}_${idx}`,
+          text: String(typeof it === 'string' ? it : it?.text || '').trim().slice(0, 160),
+          done: Boolean(it?.done),
+          addedByName: String(it?.addedByName || creatorName).slice(0, 60),
+        }))
+        .filter((it: { text: string }) => it.text.length > 0)
+        .slice(0, 100);
+
+      const listId = `flist_${generateId().replace(/-/g, '').slice(0, 20)}`;
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO family_lists (
+          id, family_id, creator_id, creator_name, title, items_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(listId, familyId, userId, creatorName, title, JSON.stringify(items), nowIso, nowIso);
+
+      const listObj = {
+        id: listId,
+        familyId,
+        creatorId: userId,
+        creatorName,
+        title,
+        items,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/lists/${listId}`, listObj, { createOnly: true, timestampKeys: [] });
+      }
+
+      return res.json({ list: listObj });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to create list' });
+    }
+  });
+
+  router.patch('/:familyId/lists/:listId', (req, res) => {
+    try {
+      if (rejectIfRestricted(req, res)) return;
+      const userId = (req as any).authUserId as string;
+      const { familyId, listId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const row = db.prepare('SELECT * FROM family_lists WHERE id = ? AND family_id = ? LIMIT 1').get(listId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Shared list not found.' });
+
+      const nextTitle =
+        typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim().slice(0, 120) : row.title;
+      const nextItems = Array.isArray(req.body?.items)
+        ? req.body.items
+            .map((it: any, idx: number) => ({
+              id: typeof it?.id === 'string' && it.id.trim() ? it.id.trim().slice(0, 32) : `item_${Date.now()}_${idx}`,
+              text: String(it?.text || '').trim().slice(0, 160),
+              done: Boolean(it?.done),
+              addedByName: typeof it?.addedByName === 'string' ? it.addedByName.slice(0, 60) : undefined,
+            }))
+            .filter((it: { text: string }) => it.text.length > 0)
+            .slice(0, 100)
+        : safeJsonParse(row.items_json, []);
+
+      const nowIso = new Date().toISOString();
+      db.prepare('UPDATE family_lists SET title = ?, items_json = ?, updated_at = ? WHERE id = ? AND family_id = ?').run(
+        nextTitle,
+        JSON.stringify(nextItems),
+        nowIso,
+        listId,
+        familyId
+      );
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `families/${familyId}/lists/${listId}`,
+          { title: nextTitle, items: nextItems, updatedAt: nowIso },
+          { updateMask: ['title', 'items', 'updatedAt'], timestampKeys: [] }
+        );
+      }
+
+      return res.json({
+        list: {
+          id: row.id,
+          familyId,
+          creatorId: row.creator_id,
+          creatorName: row.creator_name || 'Member',
+          title: nextTitle,
+          items: nextItems,
+          createdAt: row.created_at,
+          updatedAt: nowIso,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to update list' });
+    }
+  });
+
+  router.delete('/:familyId/lists/:listId', (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId, listId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const row = db.prepare('SELECT * FROM family_lists WHERE id = ? AND family_id = ? LIMIT 1').get(listId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Shared list not found.' });
+      if (row.creator_id !== userId && mem.role !== 'owner' && mem.role !== 'admin') {
+        return res.status(403).json({ error: 'Only the creator, Owner, or Admins can delete this list.' });
+      }
+
+      db.prepare('DELETE FROM family_lists WHERE id = ? AND family_id = ?').run(listId, familyId);
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestDeleteDoc(fbToken, `families/${familyId}/lists/${listId}`);
+      }
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to delete list' });
+    }
+  });
+
+  // =========================================================================
+  // 32. FAMILY PHOTO ALBUM (Cloudinary/B2 URL + SQLite + Firestore)
+  // =========================================================================
+  router.get('/:familyId/albums', async (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const fbToken = resolveReqFbToken(req, userId);
+      await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'albums', true);
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const rows = db
+        .prepare('SELECT * FROM family_albums WHERE family_id = ? ORDER BY created_at DESC LIMIT 200')
+        .all(familyId) as any[];
+      return res.json({
+        photos: rows.map((r) => ({
+          id: r.id,
+          familyId: r.family_id,
+          uploaderId: r.uploader_id,
+          uploaderName: r.uploader_name || 'Member',
+          uploaderAvatarUrl: r.uploader_avatar_url || null,
+          mediaUrl: r.media_url,
+          cloudinaryPublicId: r.cloudinary_public_id || null,
+          b2FileId: r.b2_file_id || null,
+          caption: r.caption || '',
+          createdAt: r.created_at,
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load photo album' });
+    }
+  });
+
+  router.post('/:familyId/albums', (req, res) => {
+    try {
+      if (rejectIfRestricted(req, res)) return;
+      const userId = (req as any).authUserId as string;
+      const { familyId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const mediaUrl = String(req.body?.mediaUrl || '').trim().slice(0, 1024);
+      if (!mediaUrl) return res.status(400).json({ error: 'Photo URL is required.' });
+      const cloudinaryPublicId = typeof req.body?.cloudinaryPublicId === 'string' && req.body.cloudinaryPublicId.trim() ? req.body.cloudinaryPublicId.trim().slice(0, 256) : null;
+      const b2FileId = typeof req.body?.b2FileId === 'string' && req.body.b2FileId.trim() ? req.body.b2FileId.trim().slice(0, 256) : null;
+      const caption = String(req.body?.caption || '').trim().slice(0, 300);
+
+      const profile = getProfileById(userId);
+      const uploaderName = profile?.display_name || mem.display_name || 'Member';
+      const uploaderAvatarUrl = profile?.avatar_url || mem.avatar_url || null;
+      const itemId = `fph_${generateId().replace(/-/g, '').slice(0, 20)}`;
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO family_albums (
+          id, family_id, uploader_id, uploader_name, uploader_avatar_url, media_url, cloudinary_public_id, b2_file_id, caption, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(itemId, familyId, userId, uploaderName, uploaderAvatarUrl, mediaUrl, cloudinaryPublicId, b2FileId, caption, nowIso);
+
+      const photoObj = {
+        id: itemId,
+        familyId,
+        uploaderId: userId,
+        uploaderName,
+        uploaderAvatarUrl,
+        mediaUrl,
+        cloudinaryPublicId,
+        b2FileId,
+        caption,
+        createdAt: nowIso,
+      };
+
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/albums/${itemId}`, photoObj, { createOnly: true, timestampKeys: [] });
+      }
+
+      return res.json({ photo: photoObj });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to add photo to album' });
+    }
+  });
+
+  router.delete('/:familyId/albums/:itemId', (req, res) => {
+    try {
+      const userId = (req as any).authUserId as string;
+      const { familyId, itemId } = req.params;
+      const mem = getActiveMembership(familyId, userId);
+      if (!mem || mem.status !== 'active') return res.status(403).json({ error: 'Active Family membership required.' });
+
+      const row = db.prepare('SELECT * FROM family_albums WHERE id = ? AND family_id = ? LIMIT 1').get(itemId, familyId) as any;
+      if (!row) return res.status(404).json({ error: 'Album photo not found.' });
+      if (row.uploader_id !== userId && mem.role !== 'owner' && mem.role !== 'admin') {
+        return res.status(403).json({ error: 'Only the uploader, Owner, or Admins can delete this photo.' });
+      }
+
+      db.prepare('DELETE FROM family_albums WHERE id = ? AND family_id = ?').run(itemId, familyId);
+      const fbToken = resolveReqFbToken(req, userId);
+      if (fbToken) {
+        void fsRestDeleteDoc(fbToken, `families/${familyId}/albums/${itemId}`);
+      }
+      const pid = row.cloudinary_public_id || row.b2_file_id;
+      if (pid) {
+        deleteAssetFromCloudinary(pid, 'image').catch(() => {});
+      }
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to delete album photo' });
     }
   });
 

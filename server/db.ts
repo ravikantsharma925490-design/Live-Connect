@@ -433,6 +433,70 @@ db.exec(`
     updated_at TEXT NOT NULL,
     PRIMARY KEY (family_id, user_id)
   );
+
+  CREATE TABLE IF NOT EXISTS family_polls (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    creator_name TEXT NOT NULL DEFAULT '',
+    question TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    allow_multiple INTEGER NOT NULL DEFAULT 0,
+    votes_json TEXT NOT NULL DEFAULT '{}',
+    is_closed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_family_polls_family ON family_polls(family_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS family_events (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    creator_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    starts_at TEXT NOT NULL,
+    rsvps_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_family_events_family ON family_events(family_id, starts_at);
+
+  CREATE TABLE IF NOT EXISTS family_lists (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    creator_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    items_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_family_lists_family ON family_lists(family_id, updated_at);
+
+  CREATE TABLE IF NOT EXISTS family_albums (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    uploader_id TEXT NOT NULL,
+    uploader_name TEXT NOT NULL DEFAULT '',
+    uploader_avatar_url TEXT,
+    media_url TEXT NOT NULL,
+    cloudinary_public_id TEXT,
+    b2_file_id TEXT,
+    caption TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_family_albums_family ON family_albums(family_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS deleted_accounts (
+    user_id TEXT PRIMARY KEY,
+    email TEXT,
+    deleted_by TEXT NOT NULL,
+    reason TEXT,
+    deleted_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS admin_sessions (
     token TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -2850,6 +2914,10 @@ export function handleOwnerDepartureFromFamilies(userId: string) {
       `).run(successor.user_id, Number(countRow?.cnt || 1), sysMsgId, sysText, nowIso, nowIso, fam.id);
     } else {
       // No active members left -> clean up empty Family
+      db.prepare('DELETE FROM family_polls WHERE family_id = ?').run(fam.id);
+      db.prepare('DELETE FROM family_events WHERE family_id = ?').run(fam.id);
+      db.prepare('DELETE FROM family_lists WHERE family_id = ?').run(fam.id);
+      db.prepare('DELETE FROM family_albums WHERE family_id = ?').run(fam.id);
       db.prepare('DELETE FROM family_message_reads WHERE family_id = ?').run(fam.id);
       db.prepare('DELETE FROM family_typing_status WHERE family_id = ?').run(fam.id);
       db.prepare('DELETE FROM family_messages WHERE family_id = ?').run(fam.id);
@@ -2859,6 +2927,34 @@ export function handleOwnerDepartureFromFamilies(userId: string) {
       db.prepare('DELETE FROM families WHERE id = ?').run(fam.id);
     }
   }
+}
+
+export function isAccountDeleted(userId: string): boolean {
+  if (!userId) return false;
+  const row = db
+    .prepare('SELECT 1 FROM deleted_accounts WHERE user_id = ? LIMIT 1')
+    .get(userId);
+  return Boolean(row);
+}
+
+export function recordDeletedAccountTombstone(params: {
+  userId: string;
+  email?: string | null;
+  deletedBy: string;
+  reason?: string | null;
+  deletedAt?: string;
+}) {
+  if (!params.userId) return;
+  db.prepare(
+    `INSERT OR REPLACE INTO deleted_accounts (user_id, email, deleted_by, reason, deleted_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(
+    params.userId,
+    params.email ? String(params.email).trim().toLowerCase() : null,
+    params.deletedBy || params.userId,
+    params.reason ? String(params.reason).slice(0, 300) : null,
+    params.deletedAt || new Date().toISOString()
+  );
 }
 
 export function deleteAccountCompletely(userId: string, preserveBannedIdentifiers = false) {

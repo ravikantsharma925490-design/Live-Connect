@@ -47,6 +47,8 @@ import {
   findOtherUserByPhone,
   upsertProfile,
   deleteAccountCompletely,
+  isAccountDeleted,
+  recordDeletedAccountTombstone,
   getAppSetting,
   setAppSetting,
   getSocialMediaHandles,
@@ -114,6 +116,7 @@ import {
   fsRestRunStructuredQuery,
   fsRestRunStructuredQueryResult,
   fsRestListCollection,
+  fsRestListAllCollection,
 } from './server/firestoreRest';
 import {
   normalizePhoneToE164,
@@ -1026,6 +1029,7 @@ function refreshProfileCache(userId: string) {
 }
 
 function ensureFirebaseUserRowSynced(claims: FirebaseJwtClaims): DbUserRow | undefined {
+  if (isAccountDeleted(claims.uid)) return undefined;
   const nowIso = new Date().toISOString();
   const cleanEmail = (claims.email || '').trim().toLowerCase();
   const isSuperAdminEmail = cleanEmail === SUPER_ADMIN_EMAIL && Boolean(claims.emailVerified);
@@ -1036,6 +1040,7 @@ function ensureFirebaseUserRowSynced(claims: FirebaseJwtClaims): DbUserRow | und
   }
 
   if (!userRow && !cleanEmail) return undefined;
+  if (userRow && isAccountDeleted(userRow.id)) return undefined;
 
   if (!userRow) {
     const assignedAdminRole = isSuperAdminEmail ? 'super_admin' : 'none';
@@ -1084,7 +1089,7 @@ async function hydrateFirebaseProfileFromFirestore(
   firestoreUid?: string | null,
   headerSessionToken?: string | null
 ): Promise<DbProfileRow | null> {
-  if (!userId) return null;
+  if (!userId || isAccountDeleted(userId)) return null;
 
   const existingProf = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
     | DbProfileRow
@@ -1131,10 +1136,24 @@ async function hydrateFirebaseProfileFromFirestore(
   const job = (async (): Promise<DbProfileRow | null> => {
     try {
       const targetFsUid = firestoreUid || userId;
-      const [pubDoc, privDoc] = await Promise.all([
+      const [pubDoc, privDoc, deletedDoc] = await Promise.all([
         fsRestGetDoc(firebaseIdToken, `public_profiles/${targetFsUid}`).catch(() => null),
         fsRestGetDoc(firebaseIdToken, `users/${targetFsUid}/private/info`).catch(() => null),
+        fsRestGetDoc(firebaseIdToken, `deleted_accounts/${targetFsUid}`).catch(() => null),
       ]);
+
+      if (deletedDoc) {
+        recordDeletedAccountTombstone({
+          userId,
+          deletedBy: String((deletedDoc as any).deletedBy || userId),
+          reason: (deletedDoc as any).reason || 'Account permanently deleted',
+          deletedAt: (deletedDoc as any).deletedAt || new Date().toISOString(),
+        });
+        try {
+          deleteAccountCompletely(userId, false);
+        } catch {}
+        return null;
+      }
 
       const currentUser = findUserById(userId);
       const nowIso = new Date().toISOString();
@@ -1906,7 +1925,8 @@ function addNotification(
   title: string,
   message: string,
   referenceId?: string,
-  actorMeta?: any
+  actorMeta?: any,
+  actorFbToken?: string
 ) {
   if (!userId || !actorId || userId === actorId) return;
   if (isBlocked(userId, actorId)) return;
@@ -1953,6 +1973,34 @@ function addNotification(
     JSON.stringify(actorObj),
     nowIso
   );
+
+  // Mirror notification to Firestore when actor's Firebase token is available
+  const cleanActorId = String(actorId || '').trim();
+  const effectiveActorToken =
+    (actorFbToken && actorFbToken.split('.').length === 3 ? actorFbToken : undefined) ||
+    (cleanActorId && cleanActorId !== 'system' ? getCachedUserFirebaseToken(cleanActorId)?.idToken : undefined);
+
+  if (effectiveActorToken && /^[a-zA-Z0-9_-]{1,128}$/.test(cleanActorId) && /^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
+    const cleanTitle = String(title || 'Notification').trim().slice(0, 160) || 'Notification';
+    const cleanMessage = String(message || 'New activity').trim().slice(0, 1000) || 'New activity';
+    const fsNotifPayload: Record<string, any> = {
+      id,
+      userId,
+      actorId: cleanActorId,
+      type,
+      title: cleanTitle,
+      message: cleanMessage,
+      isRead: false,
+      ...((referenceId || actorId) ? { referenceId: String(referenceId || actorId).slice(0, 128) } : {}),
+      ...(actorObj?.display_name ? { actorDisplayName: String(actorObj.display_name).slice(0, 80) } : {}),
+      ...(actorObj?.username ? { actorUsername: String(actorObj.username).slice(0, 32) } : {}),
+      ...(actorObj?.avatar_url ? { actorAvatarUrl: String(actorObj.avatar_url).slice(0, 1024) } : {}),
+    };
+    void fsRestSetOrPatchDoc(effectiveActorToken, `users/${userId}/notifications/${id}`, fsNotifPayload, {
+      serverTimestampKeys: ['createdAt'],
+      createOnly: true,
+    }).catch(() => false);
+  }
 
   return {
     id,
@@ -2086,7 +2134,7 @@ function purgeExpiredMessages() {
   }
 }
 
-const DEFAULT_CLOUD_MEDIA_RETENTION_DAYS = 30;
+const DEFAULT_CLOUD_MEDIA_RETENTION_DAYS = 0;
 const cleanedCloudMessageIds = new Set<string>();
 
 function getCloudMediaRetentionDays(): number {
@@ -2099,7 +2147,7 @@ function getCloudMediaRetentionDays(): number {
 
 /**
  * Frees Cloudinary + server disk copies for chat media older than CLOUD_MEDIA_RETENTION_DAYS
- * (default 30 days; 0 disables) while keeping the message records and local client caches intact.
+ * (default 0 = disabled; set > 0 in env to enable) while keeping the message records intact.
  * Never deletes profile pictures or family icons.
  */
 function purgeExpiredCloudMedia() {
@@ -2659,6 +2707,7 @@ app.post('/api/account/delete', async (req, res) => {
       (req as any).firebaseAuthToken ||
       headerFbToken ||
       (token && token.split('.').length === 3 ? token : null);
+    const existingUserRow = findUserById(targetId);
     const existingProfRow = db
       .prepare('SELECT username, phone_hash FROM profiles WHERE id = ? LIMIT 1')
       .get(targetId) as { username?: string | null; phone_hash?: string | null } | undefined;
@@ -2668,9 +2717,17 @@ app.post('/api/account/delete', async (req, res) => {
       if (uId === targetId) registeredUsernames.delete(uname);
     }
 
+    const deletedNow = new Date().toISOString();
     db.exec('BEGIN');
     try {
       deleteAccountCompletely(targetId);
+      recordDeletedAccountTombstone({
+        userId: targetId,
+        email: existingUserRow?.email || null,
+        deletedBy: targetId,
+        reason: 'self_delete',
+        deletedAt: deletedNow,
+      });
       db.exec('COMMIT');
     } catch (txErr) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -2678,18 +2735,25 @@ app.post('/api/account/delete', async (req, res) => {
     }
     invalidateTokenCachesForUser(targetId);
 
-    // Best-effort Firestore cleanup using the caller's Firebase ID token
-    if (fbToken) {
+    // Mirror cleanup + permanent tombstone to Firestore using the caller's Firebase ID token
+    const effectiveFbToken = fbToken || getCachedUserFirebaseToken(targetId);
+    if (effectiveFbToken) {
       await Promise.allSettled([
-        fsRestDeleteDoc(fbToken, `public_profiles/${targetId}`),
-        fsRestDeleteDoc(fbToken, `users/${targetId}/private/info`),
-        fsRestDeleteDoc(fbToken, `users/${targetId}/security/two_step`),
-        fsRestDeleteDoc(fbToken, `users/${targetId}/security/credentials`),
+        fsRestSetOrPatchDoc(effectiveFbToken, `deleted_accounts/${targetId}`, {
+          userId: targetId,
+          deletedBy: targetId,
+          reason: 'self_delete',
+          deletedAt: deletedNow,
+        }),
+        fsRestDeleteDoc(effectiveFbToken, `public_profiles/${targetId}`),
+        fsRestDeleteDoc(effectiveFbToken, `users/${targetId}/private/info`),
+        fsRestDeleteDoc(effectiveFbToken, `users/${targetId}/security/two_step`),
+        fsRestDeleteDoc(effectiveFbToken, `users/${targetId}/security/credentials`),
         existingProfRow?.username
-          ? fsRestDeleteDoc(fbToken, `usernames/${existingProfRow.username.toLowerCase()}`)
+          ? fsRestDeleteDoc(effectiveFbToken, `usernames/${existingProfRow.username.toLowerCase()}`)
           : Promise.resolve(false),
         existingProfRow?.phone_hash
-          ? fsRestDeleteDoc(fbToken, `phone_claims/${String(existingProfRow.phone_hash)}`)
+          ? fsRestDeleteDoc(effectiveFbToken, `phone_claims/${String(existingProfRow.phone_hash)}`)
           : Promise.resolve(false),
       ]);
     }
@@ -4666,6 +4730,27 @@ app.post('/api/auth/update-profile', async (req, res) => {
       meta: parseDeviceInfoFromRequest(req),
     });
 
+    const fbToken = resolveEffectiveFbToken(req, targetUserId);
+    if (fbToken) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `public_profiles/${targetUserId}`,
+        {
+          username: profile.username,
+          displayName: profile.display_name,
+          avatarUrl: profile.avatar_url || null,
+          bio: profile.bio || null,
+          gender: profile.gender || null,
+          country: profile.country || null,
+          ...(profile.bubble_style ? { bubbleStyle: profile.bubble_style } : {}),
+        },
+        {
+          updateMask: ['username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country', ...(profile.bubble_style ? ['bubbleStyle'] : [])],
+          serverTimestampKeys: ['updatedAt'],
+        }
+      ).catch(() => {});
+    }
+
     return res.json({
       success: true,
       profile,
@@ -5125,6 +5210,20 @@ app.post('/api/location/ip-sync', requireAuth, (req, res) => {
        WHERE id = ?`
     ).run(ipGeo.city, ipGeo.region, ipGeo.country, new Date().toISOString(), userId);
 
+    const updatedIpProf = getProfileById(userId);
+    if (updatedIpProf) {
+      serverProfilesStore.set(userId, updatedIpProf);
+      const fbToken = resolveEffectiveFbToken(req, userId);
+      if (fbToken && updatedIpProf.country) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `public_profiles/${userId}`,
+          { country: updatedIpProf.country },
+          { updateMask: ['country'], serverTimestampKeys: ['updatedAt'] }
+        ).catch(() => {});
+      }
+    }
+
     return res.json({ success: true, matched: true });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to sync approximate location' });
@@ -5164,6 +5263,20 @@ app.post('/api/location/gps', requireAuth, (req, res) => {
          updated_at = ?
        WHERE id = ?`
     ).run(nearest.city, nearest.region, nearest.country, new Date().toISOString(), userId);
+
+    const updatedGpsProf = getProfileById(userId);
+    if (updatedGpsProf) {
+      serverProfilesStore.set(userId, updatedGpsProf);
+      const fbToken = resolveEffectiveFbToken(req, userId);
+      if (fbToken && updatedGpsProf.country) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `public_profiles/${userId}`,
+          { country: updatedGpsProf.country },
+          { updateMask: ['country'], serverTimestampKeys: ['updatedAt'] }
+        ).catch(() => {});
+      }
+    }
 
     return res.json({ success: true, matched: true });
   } catch (err: any) {
@@ -5488,13 +5601,36 @@ app.get('/api/auth/check-ban-status', async (req, res) => {
     if (!uid) return res.status(401).json({ error: 'Not authenticated' });
 
     const fbToken = (req as any).firebaseAuthToken as string | null;
+    if (isAccountDeleted(uid)) {
+      return res.status(403).json({
+        error: 'This account has been permanently deleted.',
+        code: 'ACCOUNT_DELETED',
+      });
+    }
     if (fbToken) {
+      const fsUid = (req as any).firebaseUid || uid;
+      const deletedDoc = await fsRestGetDoc(fbToken, `deleted_accounts/${fsUid}`).catch(() => null);
+      if (deletedDoc) {
+        recordDeletedAccountTombstone({
+          userId: uid,
+          deletedBy: String((deletedDoc as any).deletedBy || uid),
+          reason: (deletedDoc as any).reason || 'Account permanently deleted',
+          deletedAt: (deletedDoc as any).deletedAt || new Date().toISOString(),
+        });
+        try {
+          deleteAccountCompletely(uid, false);
+        } catch {}
+        return res.status(403).json({
+          error: 'This account has been permanently deleted.',
+          code: 'ACCOUNT_DELETED',
+        });
+      }
       const headerSessTok =
         typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
       await hydrateFirebaseProfileFromFirestore(
         fbToken,
         uid,
-        (req as any).firebaseUid || uid,
+        fsUid,
         headerSessTok || null
       ).catch(() => null);
     }
@@ -5567,12 +5703,84 @@ app.get('/api/account/status', requireAuth, async (req, res) => {
     if (!liveRow) return res.status(404).json({ error: 'Account not found' });
 
     const profile = getProfileById(userId);
-    const historyRows = db
+    let historyRows = db
       .prepare('SELECT * FROM bans WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
       .all(userId) as any[];
-    const appealRows = db
+    let appealRows = db
       .prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at DESC LIMIT 10')
       .all(userId) as any[];
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken && (historyRows.length === 0 || appealRows.length === 0)) {
+      const [fsBans, fsAppeals, fsWarnings] = await Promise.all([
+        historyRows.length === 0 ? fsRestRunStructuredQuery(fbToken, 'bans', 'userId', userId, 30).catch(() => []) : Promise.resolve([]),
+        appealRows.length === 0 ? fsRestRunStructuredQuery(fbToken, 'appeals', 'userId', userId, 10).catch(() => []) : Promise.resolve([]),
+        fsRestRunStructuredQuery(fbToken, 'user_warnings', 'userId', userId, 30).catch(() => []),
+      ]);
+      for (const b of fsBans) {
+        const d = b.data || {};
+        db.prepare(`
+          INSERT OR IGNORE INTO bans (
+            id, user_id, admin_id, action_type, status_applied, reason, rule_broken,
+            severity, strike_number, duration_days, ban_until, scheduled_deletion_at, is_active, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+        `).run(
+          b.id,
+          userId,
+          String(d.adminId || 'system'),
+          String(d.actionType || 'warn'),
+          String(d.statusApplied || 'active'),
+          String(d.reason || 'Policy notice'),
+          String(d.ruleBroken || 'community_guidelines'),
+          String(d.statusApplied === 'disabled' ? 'permanent' : d.statusApplied === 'suspended' ? 'suspension' : 'warning'),
+          Number(d.strikeNumber || 0),
+          d.banUntil || null,
+          d.isActive ? 1 : 0,
+          String(d.createdAt || new Date().toISOString())
+        );
+      }
+      for (const a of fsAppeals) {
+        const d = a.data || {};
+        const nowStr = new Date().toISOString();
+        db.prepare(`
+          INSERT OR IGNORE INTO appeals (
+            id, user_id, ban_id, reason, verification_doc_url, verification_doc_name,
+            status, admin_note, decision_due_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+        `).run(
+          a.id,
+          userId,
+          d.banId || null,
+          String(d.reason || ''),
+          d.verificationDocUrl || null,
+          String(d.status || 'pending'),
+          d.adminNote || null,
+          d.decisionDueAt || null,
+          String(d.createdAt || nowStr),
+          String(d.updatedAt || d.createdAt || nowStr)
+        );
+      }
+      for (const w of fsWarnings) {
+        const d = w.data || {};
+        db.prepare(
+          'INSERT OR IGNORE INTO user_warnings (id, user_id, admin_id, reason, rule_broken, acknowledged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          w.id,
+          userId,
+          String(d.adminId || 'system'),
+          String(d.reason || ''),
+          d.ruleBroken || null,
+          d.acknowledged ? 1 : 0,
+          String(d.createdAt || new Date().toISOString())
+        );
+      }
+      if (fsBans.length > 0) {
+        historyRows = db.prepare('SELECT * FROM bans WHERE user_id = ? ORDER BY created_at DESC LIMIT 30').all(userId) as any[];
+      }
+      if (fsAppeals.length > 0) {
+        appealRows = db.prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at DESC LIMIT 10').all(userId) as any[];
+      }
+    }
 
     const status = (liveRow.status || 'active') as AccountStatus;
     const permissions = {
@@ -5767,7 +5975,7 @@ app.get('/api/account/templates', requireAuth, (req, res) => {
   return res.json({ templates });
 });
 
-// Appeal Verification Document Upload (ID / Selfie upload)
+// Appeal Verification Document Upload (ID / Selfie upload -> Cloudinary primary -> Backblaze B2 fallback)
 app.post('/api/appeals/upload', requireAuth, appealRateLimiter, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
@@ -5784,21 +5992,33 @@ app.post('/api/appeals/upload', requireAuth, appealRateLimiter, async (req, res)
     const cleanMime = String(mimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
     const ext = cleanMime.includes('png') ? 'png' : cleanMime.includes('webp') ? 'webp' : cleanMime.includes('pdf') ? 'pdf' : 'jpg';
     const fileId = `appeal_${userId.slice(0, 8)}_${Date.now()}.${ext}`;
-    const filePath = path.join(UPLOADS_DIR, fileId);
-    fs.writeFileSync(filePath, buf);
 
-    mediaFilesStore.set(fileId, {
-      id: fileId,
+    const cloudRes = await uploadBufferToCloudinary({
       buffer: buf,
+      category: 'appeal-doc',
+      userId,
       mimeType: cleanMime,
       fileName: fileName || fileId,
-      size: buf.length,
-      createdAt: new Date().toISOString(),
     });
+
+    if (cloudRes.provider === 'local' || cloudRes.url.startsWith('/api/media/file/')) {
+      const localName = cloudRes.url.split('/').pop() || fileId;
+      mediaFilesStore.set(localName, {
+        id: localName,
+        buffer: buf,
+        mimeType: cleanMime,
+        fileName: fileName || localName,
+        size: buf.length,
+        createdAt: new Date().toISOString(),
+      });
+    }
 
     return res.json({
       success: true,
-      url: `/api/media/file/${fileId}`,
+      url: cloudRes.url,
+      provider: cloudRes.provider || 'cloudinary',
+      cloudinaryPublicId: cloudRes.cloudinary_public_id,
+      b2FileId: cloudRes.b2_file_id || null,
       fileName: fileName || fileId,
     });
   } catch (err: any) {
@@ -5875,6 +6095,25 @@ app.post('/api/appeals', requireAuth, appealRateLimiter, async (req, res) => {
     }
 
     const appeal = db.prepare('SELECT * FROM appeals WHERE id = ?').get(appealId);
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken) {
+      await fsRestSetOrPatchDoc(
+        fbToken,
+        `appeals/${appealId}`,
+        {
+          id: appealId,
+          userId,
+          ...(activeBan?.id ? { banId: activeBan.id } : {}),
+          reason: cleanReason.slice(0, 2000),
+          ...(verificationDocUrl ? { verificationDocUrl: String(verificationDocUrl).slice(0, 1024) } : {}),
+          status: 'pending',
+          decisionDueAt,
+        },
+        { timestampKeys: ['decisionDueAt'], serverTimestampKeys: ['createdAt', 'updatedAt'] }
+      ).catch(() => false);
+    }
+
     return res.status(201).json({ success: true, appeal });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to submit appeal' });
@@ -5882,12 +6121,44 @@ app.post('/api/appeals', requireAuth, appealRateLimiter, async (req, res) => {
 });
 
 // Get Current User's Appeals
-app.get('/api/appeals/me', requireAuth, (req, res) => {
+app.get('/api/appeals/me', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
-    const rows = db
+    let rows = db
       .prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
-      .all(userId);
+      .all(userId) as any[];
+
+    if (rows.length === 0) {
+      const fbToken = resolveEffectiveFbToken(req, userId);
+      if (fbToken) {
+        const fsAppeals = await fsRestRunStructuredQuery(fbToken, 'appeals', 'userId', userId, 20).catch(() => []);
+        for (const a of fsAppeals) {
+          const d = a.data || {};
+          const nowStr = new Date().toISOString();
+          db.prepare(`
+            INSERT OR IGNORE INTO appeals (
+              id, user_id, ban_id, reason, verification_doc_url, verification_doc_name,
+              status, admin_note, decision_due_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+          `).run(
+            a.id,
+            userId,
+            d.banId || null,
+            String(d.reason || ''),
+            d.verificationDocUrl || null,
+            String(d.status || 'pending'),
+            d.adminNote || null,
+            d.decisionDueAt || null,
+            String(d.createdAt || nowStr),
+            String(d.updatedAt || d.createdAt || nowStr)
+          );
+        }
+        if (fsAppeals.length > 0) {
+          rows = db.prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at DESC LIMIT 20').all(userId) as any[];
+        }
+      }
+    }
+
     return res.json({ appeals: rows });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to fetch appeals' });
@@ -6177,10 +6448,11 @@ app.get('/api/app/config', async (req, res) => {
 });
 
 // Acknowledge unread warnings in-app
-app.post('/api/app/warnings/ack', requireAuth, (req, res) => {
+app.post('/api/app/warnings/ack', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
     const { warningIds } = req.body || {};
+    let idsToSync: string[] = [];
     if (Array.isArray(warningIds) && warningIds.length > 0) {
       const cleanIds = warningIds.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0).slice(0, 50);
       if (cleanIds.length > 0) {
@@ -6189,10 +6461,27 @@ app.post('/api/app/warnings/ack', requireAuth, (req, res) => {
           userId,
           ...cleanIds
         );
+        idsToSync = cleanIds;
       }
     } else {
+      const rows = db
+        .prepare('SELECT id FROM user_warnings WHERE user_id = ? AND acknowledged = 0')
+        .all(userId) as Array<{ id: string }>;
+      idsToSync = rows.map((r) => r.id);
       db.prepare('UPDATE user_warnings SET acknowledged = 1 WHERE user_id = ?').run(userId);
     }
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken && idsToSync.length > 0) {
+      await Promise.all(
+        idsToSync.map((wid) =>
+          fsRestSetOrPatchDoc(fbToken, `user_warnings/${wid}`, { acknowledged: true }, { updateMask: ['acknowledged'] }).catch(
+            () => false
+          )
+        )
+      );
+    }
+
     return res.json({ success: true });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to acknowledge warnings' });
@@ -6222,26 +6511,86 @@ app.post('/api/app/telemetry', requireAuth, (req, res) => {
 // ====================================================================
 // OFFICIAL CHAT USER ENDPOINTS (Read-only + per-user hide/clear)
 // ====================================================================
-app.get('/api/official-chat', requireAuth, (req, res) => {
+app.get('/api/official-chat', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
-    const stateRow = db
+    let stateRow = db
       .prepare('SELECT cleared_at, last_read_at FROM official_chat_user_state WHERE user_id = ? LIMIT 1')
       .get(userId) as { cleared_at?: string | null; last_read_at?: string | null } | undefined;
 
-    const deletedRows = db
+    let deletedRows = db
       .prepare('SELECT message_id FROM official_chat_user_deleted WHERE user_id = ?')
       .all(userId) as Array<{ message_id: string }>;
+
+    let allRows = db
+      .prepare('SELECT * FROM official_messages WHERE is_deleted = 0 ORDER BY created_at ASC LIMIT 300')
+      .all() as any[];
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken) {
+      const [fsMsgs, fsState, fsDeleted] = await Promise.all([
+        allRows.length === 0 ? fsRestListAllCollection(fbToken, 'official_messages', 300).catch(() => []) : Promise.resolve([]),
+        !stateRow ? fsRestGetDoc(fbToken, `users/${userId}/official_chat_state/state`).catch(() => null) : Promise.resolve(null),
+        deletedRows.length === 0 ? fsRestListAllCollection(fbToken, `users/${userId}/official_deleted_messages`, 300).catch(() => []) : Promise.resolve([]),
+      ]);
+
+      if (fsMsgs.length > 0) {
+        const nowStr = new Date().toISOString();
+        for (const m of fsMsgs) {
+          const d = m.data || {};
+          db.prepare(`
+            INSERT OR IGNORE INTO official_messages (
+              id, text, image_url, sender_id, sender_email, sender_role, delivered_count, is_deleted, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            m.id,
+            String(d.text || ''),
+            d.imageUrl || null,
+            String(d.senderId || 'system'),
+            d.senderEmail || null,
+            String(d.senderRole || 'super_admin'),
+            Number(d.deliveredCount || 0),
+            d.isDeleted ? 1 : 0,
+            String(d.createdAt || nowStr),
+            String(d.updatedAt || d.createdAt || nowStr)
+          );
+        }
+        allRows = db.prepare('SELECT * FROM official_messages WHERE is_deleted = 0 ORDER BY created_at ASC LIMIT 300').all() as any[];
+      }
+
+      if (fsState) {
+        const nowStr = new Date().toISOString();
+        db.prepare(`
+          INSERT OR IGNORE INTO official_chat_user_state (user_id, cleared_at, last_read_at, updated_at)
+          VALUES (?, ?, ?, ?)
+        `).run(userId, fsState.clearedAt || null, fsState.lastReadAt || null, String(fsState.updatedAt || nowStr));
+        stateRow = db
+          .prepare('SELECT cleared_at, last_read_at FROM official_chat_user_state WHERE user_id = ? LIMIT 1')
+          .get(userId) as { cleared_at?: string | null; last_read_at?: string | null } | undefined;
+      }
+
+      if (fsDeleted.length > 0) {
+        const nowStr = new Date().toISOString();
+        for (const dm of fsDeleted) {
+          const msgId = String(dm.data?.messageId || dm.id || '');
+          if (msgId) {
+            db.prepare(
+              'INSERT OR IGNORE INTO official_chat_user_deleted (user_id, message_id, deleted_at) VALUES (?, ?, ?)'
+            ).run(userId, msgId, String(dm.data?.deletedAt || nowStr));
+          }
+        }
+        deletedRows = db
+          .prepare('SELECT message_id FROM official_chat_user_deleted WHERE user_id = ?')
+          .all(userId) as Array<{ message_id: string }>;
+      }
+    }
+
     const deletedSet = new Set(deletedRows.map((r) => r.message_id));
 
     const clearedAt = stateRow?.cleared_at || null;
     const lastReadAt = stateRow?.last_read_at || null;
     const clearedMs = clearedAt ? Date.parse(clearedAt) : 0;
     const readMs = Math.max(clearedMs, lastReadAt ? Date.parse(lastReadAt) : 0);
-
-    const allRows = db
-      .prepare('SELECT * FROM official_messages WHERE is_deleted = 0 ORDER BY created_at ASC LIMIT 300')
-      .all() as any[];
 
     const visibleMessages = allRows
       .filter((row) => {
@@ -6282,7 +6631,7 @@ app.get('/api/official-chat', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/official-chat/read', requireAuth, (req, res) => {
+app.post('/api/official-chat/read', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
     const nowIso = new Date().toISOString();
@@ -6299,13 +6648,28 @@ app.post('/api/official-chat/read', requireAuth, (req, res) => {
     `).run(userId, existing?.cleared_at || null, nowIso, nowIso);
 
     db.prepare("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND type = 'official_chat'").run(userId);
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${userId}/official_chat_state/state`,
+        {
+          userId,
+          ...(existing?.cleared_at ? { clearedAt: existing.cleared_at } : {}),
+          lastReadAt: nowIso,
+        },
+        { timestampKeys: ['clearedAt', 'lastReadAt'], serverTimestampKeys: ['updatedAt'] }
+      ).catch(() => false);
+    }
+
     return res.json({ success: true, lastReadAt: nowIso });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to mark Official Chat as read' });
   }
 });
 
-app.delete('/api/official-chat/messages/:messageId', requireAuth, (req, res) => {
+app.delete('/api/official-chat/messages/:messageId', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
     const { messageId } = req.params;
@@ -6317,13 +6681,23 @@ app.delete('/api/official-chat/messages/:messageId', requireAuth, (req, res) => 
       'INSERT OR IGNORE INTO official_chat_user_deleted (user_id, message_id, deleted_at) VALUES (?, ?, ?)'
     ).run(userId, messageId, nowIso);
 
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken && /^[a-zA-Z0-9_-]{1,128}$/.test(messageId)) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${userId}/official_deleted_messages/${messageId}`,
+        { messageId },
+        { serverTimestampKeys: ['deletedAt'] }
+      ).catch(() => false);
+    }
+
     return res.json({ success: true, messageId });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to hide message' });
   }
 });
 
-app.delete('/api/official-chat', requireAuth, (req, res) => {
+app.delete('/api/official-chat', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
     const nowIso = new Date().toISOString();
@@ -6337,6 +6711,21 @@ app.delete('/api/official-chat', requireAuth, (req, res) => {
     `).run(userId, nowIso, nowIso, nowIso);
 
     db.prepare("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND type = 'official_chat'").run(userId);
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${userId}/official_chat_state/state`,
+        {
+          userId,
+          clearedAt: nowIso,
+          lastReadAt: nowIso,
+        },
+        { timestampKeys: ['clearedAt', 'lastReadAt'], serverTimestampKeys: ['updatedAt'] }
+      ).catch(() => false);
+    }
+
     return res.json({ success: true, clearedAt: nowIso });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to clear Official Chat' });
@@ -6360,12 +6749,61 @@ app.post('/api/moderation/check-text', requireAuth, (req, res) => {
 });
 
 // Support Tickets (User Side - Feature 15)
-app.get('/api/support/tickets', requireAuth, (req, res) => {
+app.get('/api/support/tickets', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
-    const tickets = db
+    let tickets = db
       .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY updated_at DESC LIMIT 50')
       .all(userId) as any[];
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (tickets.length === 0 && fbToken) {
+      const fsTickets = await fsRestRunStructuredQuery(fbToken, 'support_tickets', 'userId', userId, 50).catch(() => []);
+      const userRow = (req as any).authUserRow as DbUserRow | undefined;
+      const profile = getProfileById(userId);
+      const nowStr = new Date().toISOString();
+      for (const t of fsTickets) {
+        const d = t.data || {};
+        db.prepare(`
+          INSERT OR IGNORE INTO support_tickets (
+            id, user_id, user_email, username, display_name, category, subject, message, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          t.id,
+          userId,
+          userRow?.email || null,
+          profile?.username || null,
+          profile?.display_name || null,
+          String(d.category || 'general'),
+          String(d.subject || 'Support Ticket'),
+          String(d.message || ''),
+          String(d.status || 'open'),
+          String(d.createdAt || nowStr),
+          String(d.updatedAt || d.createdAt || nowStr)
+        );
+        const fsReplies = await fsRestListAllCollection(fbToken, `support_tickets/${t.id}/replies`, 100).catch(() => []);
+        for (const rep of fsReplies) {
+          const rd = rep.data || {};
+          db.prepare(`
+            INSERT OR IGNORE INTO support_ticket_replies (id, ticket_id, sender_id, sender_role, sender_name, message, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            rep.id,
+            t.id,
+            String(rd.senderId || userId),
+            String(rd.senderRole || 'user'),
+            String(rd.senderName || 'Support'),
+            String(rd.message || ''),
+            String(rd.createdAt || nowStr)
+          );
+        }
+      }
+      if (fsTickets.length > 0) {
+        tickets = db
+          .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY updated_at DESC LIMIT 50')
+          .all(userId) as any[];
+      }
+    }
 
     const enriched = tickets.map((t) => {
       const replies = db
@@ -6380,7 +6818,7 @@ app.get('/api/support/tickets', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/support/tickets', requireAuth, (req, res) => {
+app.post('/api/support/tickets', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
     const userRow = (req as any).authUserRow as DbUserRow | undefined;
@@ -6413,6 +6851,25 @@ app.post('/api/support/tickets', requireAuth, (req, res) => {
       nowIso
     );
 
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken) {
+      await fsRestSetOrPatchDoc(
+        fbToken,
+        `support_tickets/${ticketId}`,
+        {
+          id: ticketId,
+          userId,
+          category: cleanCat,
+          subject: cleanSubject,
+          message: cleanMessage,
+          status: 'open',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { timestampKeys: [] }
+      ).catch(() => false);
+    }
+
     const ticket = db.prepare('SELECT * FROM support_tickets WHERE id = ?').get(ticketId);
     return res.json({ success: true, ticket: { ...ticket, replies: [] } });
   } catch (err: any) {
@@ -6420,7 +6877,7 @@ app.post('/api/support/tickets', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/support/tickets/:ticketId/reply', requireAuth, (req, res) => {
+app.post('/api/support/tickets/:ticketId/reply', requireAuth, async (req, res) => {
   try {
     const userId = (req as any).authUserId as string;
     const { ticketId } = req.params;
@@ -6434,13 +6891,40 @@ app.post('/api/support/tickets/:ticketId/reply', requireAuth, (req, res) => {
     const profile = getProfileById(userId);
     const nowIso = new Date().toISOString();
     const replyId = `trp_${generateUUID().replace(/-/g, '').slice(0, 18)}`;
+    const senderName = profile?.display_name || profile?.username || 'You';
 
     db.prepare(`
       INSERT INTO support_ticket_replies (id, ticket_id, sender_id, sender_role, sender_name, message, created_at)
       VALUES (?, ?, ?, 'user', ?, ?, ?)
-    `).run(replyId, ticketId, userId, profile?.display_name || profile?.username || 'You', cleanMsg, nowIso);
+    `).run(replyId, ticketId, userId, senderName, cleanMsg, nowIso);
 
     db.prepare("UPDATE support_tickets SET status = 'open', updated_at = ? WHERE id = ?").run(nowIso, ticketId);
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken) {
+      await Promise.all([
+        fsRestSetOrPatchDoc(
+          fbToken,
+          `support_tickets/${ticketId}/replies/${replyId}`,
+          {
+            id: replyId,
+            ticketId,
+            senderId: userId,
+            senderRole: 'user',
+            senderName,
+            message: cleanMsg,
+            createdAt: nowIso,
+          },
+          { timestampKeys: [] }
+        ).catch(() => false),
+        fsRestSetOrPatchDoc(
+          fbToken,
+          `support_tickets/${ticketId}`,
+          { updatedAt: nowIso },
+          { updateMask: ['updatedAt'], timestampKeys: [] }
+        ).catch(() => false),
+      ]);
+    }
 
     const reply = db.prepare('SELECT * FROM support_ticket_replies WHERE id = ?').get(replyId);
     return res.json({ success: true, reply });
@@ -7466,6 +7950,19 @@ function resolveEffectiveFbToken(req: express.Request, authUserId: string): stri
   return undefined;
 }
 
+function resolveHeaderOrCachedFbToken(req: express.Request, userId?: string): string | undefined {
+  if (userId) {
+    const resolved = resolveEffectiveFbToken(req, userId);
+    if (resolved) return resolved;
+  }
+  const rawHeaderFb = req.headers['x-firebase-token'];
+  const headerFb = typeof rawHeaderFb === 'string' ? rawHeaderFb.trim() : '';
+  if (headerFb && headerFb.split('.').length === 3) return headerFb;
+  const bearer = extractBearerToken(req);
+  if (bearer && bearer.split('.').length === 3) return bearer;
+  return undefined;
+}
+
 function buildFallbackPeerProfile(peerId: string, createdAtIso?: string) {
   const hint = getSnapshotPeerHint(peerId);
   const nowIso = createdAtIso || new Date().toISOString();
@@ -8082,14 +8579,50 @@ app.post('/api/relations/check-mutual', async (req, res) => {
 // ====================================================================
 // NOTIFICATIONS ENDPOINTS (SQLite Backed)
 // ====================================================================
-app.post('/api/notifications/list', (req, res) => {
+app.post('/api/notifications/list', async (req, res) => {
   try {
     const { userId } = req.body || {};
     if (!userId) return res.status(400).json({ error: 'userId is required' });
 
-    const rows = db
+    let rows = db
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100')
       .all(userId) as any[];
+
+    if (rows.length === 0) {
+      const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+      if (fbToken) {
+        const fsNotifs = await fsRestListAllCollection(fbToken, `users/${userId}/notifications`, 100).catch(() => []);
+        const nowStr = new Date().toISOString();
+        for (const n of fsNotifs) {
+          const d = n.data || {};
+          const actorJson = JSON.stringify({
+            id: d.actorId || 'system',
+            display_name: d.actorDisplayName || 'LiveConnect',
+            username: d.actorUsername || 'user',
+            avatar_url: d.actorAvatarUrl || null,
+          });
+          db.prepare(`
+            INSERT OR IGNORE INTO notifications (
+              id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            n.id,
+            userId,
+            String(d.actorId || 'system'),
+            String(d.type || 'message'),
+            String(d.title || 'Notification'),
+            String(d.message || ''),
+            d.referenceId || null,
+            actorJson,
+            d.isRead ? 1 : 0,
+            String(d.createdAt || nowStr)
+          );
+        }
+        if (fsNotifs.length > 0) {
+          rows = db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(userId) as any[];
+        }
+      }
+    }
 
     const notifications = rows
       .filter((r) => {
@@ -8125,37 +8658,72 @@ app.post('/api/notifications/list', (req, res) => {
   }
 });
 
-app.post('/api/notifications/mark-read', (req, res) => {
+app.post('/api/notifications/mark-read', async (req, res) => {
   try {
     const { userId, notificationId } = req.body || {};
     if (!userId || !notificationId) {
       return res.status(400).json({ error: 'userId and notificationId are required' });
     }
     db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(notificationId, userId);
+
+    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    if (fbToken) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${userId}/notifications/${notificationId}`,
+        { isRead: true },
+        { updateMask: ['isRead'] }
+      ).catch(() => false);
+    }
+
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to mark notification as read' });
   }
 });
 
-app.post('/api/notifications/mark-all-read', (req, res) => {
+app.post('/api/notifications/mark-all-read', async (req, res) => {
   try {
     const { userId } = req.body || {};
     if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const unreadRows = db
+      .prepare('SELECT id FROM notifications WHERE user_id = ? AND is_read = 0 LIMIT 100')
+      .all(userId) as Array<{ id: string }>;
     db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(userId);
+
+    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    if (fbToken && unreadRows.length > 0) {
+      void Promise.all(
+        unreadRows.map((r) =>
+          fsRestSetOrPatchDoc(
+            fbToken,
+            `users/${userId}/notifications/${r.id}`,
+            { isRead: true },
+            { updateMask: ['isRead'] }
+          ).catch(() => false)
+        )
+      );
+    }
+
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to mark all as read' });
   }
 });
 
-app.post('/api/notifications/delete', (req, res) => {
+app.post('/api/notifications/delete', async (req, res) => {
   try {
     const { userId, notificationId } = req.body || {};
     if (!userId || !notificationId) {
       return res.status(400).json({ error: 'userId and notificationId are required' });
     }
     db.prepare('DELETE FROM notifications WHERE id = ? AND user_id = ?').run(notificationId, userId);
+
+    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    if (fbToken) {
+      void fsRestDeleteDoc(fbToken, `users/${userId}/notifications/${notificationId}`).catch(() => false);
+    }
+
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to delete notification' });
@@ -8177,7 +8745,8 @@ app.post('/api/notifications/create', (req, res) => {
         return res.json({ success: true, muted: true, notification: null });
       }
     }
-    const newNotif = addNotification(userId, actorId, type, title, message, referenceId, actorMeta);
+    const actorToken = resolveHeaderOrCachedFbToken(req, String(actorId));
+    const newNotif = addNotification(userId, actorId, type, title, message, referenceId, actorMeta, actorToken);
     return res.json({ success: true, notification: newNotif });
   } catch {
     return res.status(500).json({ error: 'Failed to create notification' });
@@ -8289,8 +8858,34 @@ app.post('/api/calls/create', async (req, res) => {
       `Incoming ${call.call_type === 'video' ? 'Video' : 'Voice'} Call`,
       `${callerName} is calling you...`,
       call.id,
-      callerObj
+      callerObj,
+      fbToken || resolveHeaderOrCachedFbToken(req, String(call.caller_id))
     );
+
+    const effectiveCallerToken = fbToken || resolveHeaderOrCachedFbToken(req, String(call.caller_id));
+    if (effectiveCallerToken) {
+      const calleeProf = getProfileCachedOrDb(call.callee_id);
+      void fsRestSetOrPatchDoc(
+        effectiveCallerToken,
+        `calls/${call.id}`,
+        {
+          id: call.id,
+          callerId: call.caller_id,
+          calleeId: call.callee_id,
+          ...(call.callerDeviceId ? { callerDeviceId: String(call.callerDeviceId).slice(0, 128) } : {}),
+          ...(callerObj?.display_name ? { callerDisplayName: String(callerObj.display_name).slice(0, 80) } : {}),
+          ...(callerObj?.username ? { callerUsername: String(callerObj.username).slice(0, 32) } : {}),
+          ...(callerObj?.avatar_url ? { callerAvatarUrl: String(callerObj.avatar_url).slice(0, 1024) } : {}),
+          ...(calleeProf?.display_name ? { calleeDisplayName: String(calleeProf.display_name).slice(0, 80) } : {}),
+          ...(calleeProf?.username ? { calleeUsername: String(calleeProf.username).slice(0, 32) } : {}),
+          ...(calleeProf?.avatar_url ? { calleeAvatarUrl: String(calleeProf.avatar_url).slice(0, 1024) } : {}),
+          callType: call.call_type === 'video' ? 'video' : 'audio',
+          status: 'calling',
+          roomName,
+        },
+        { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
+      ).catch(() => false);
+    }
 
     return res.json({ success: true, call: newCall });
   } catch {
@@ -8339,7 +8934,7 @@ app.post('/api/calls/status', (req, res) => {
   }
 });
 
-app.post('/api/calls/action', (req, res) => {
+app.post('/api/calls/action', async (req, res) => {
   try {
     const { callId, action, userId, calleeDeviceId } = req.body || {};
     if (!callId || !action) {
@@ -8348,6 +8943,7 @@ app.post('/api/calls/action', (req, res) => {
 
     const nowIso = new Date().toISOString();
     let row = db.prepare('SELECT * FROM calls WHERE id = ?').get(callId) as any;
+    const prevStatus = row?.status;
 
     if (!row) {
       const status =
@@ -8406,6 +9002,36 @@ app.post('/api/calls/action', (req, res) => {
     }
 
     const call = formatCallRow(row)!;
+
+    const fbToken = resolveHeaderOrCachedFbToken(req, typeof userId === 'string' ? userId : undefined);
+    const isPrevTerminal = ['ended', 'rejected', 'cancelled', 'missed', 'failed'].includes(String(prevStatus || ''));
+    if (fbToken && row && row.caller_id !== 'unknown' && row.callee_id !== 'unknown' && !isPrevTerminal) {
+      if (action === 'ring' || action === 'accept') {
+        const fields: Record<string, any> = {
+          status: row.status,
+          ...(calleeDeviceId ? { calleeDeviceId: String(calleeDeviceId).slice(0, 128) } : {}),
+          ...(action === 'accept' ? { answeredAt: nowIso } : {}),
+        };
+        const mask = Object.keys(fields).concat(['updatedAt']);
+        void fsRestSetOrPatchDoc(fbToken, `calls/${callId}`, fields, {
+          updateMask: mask,
+          timestampKeys: ['answeredAt'],
+          serverTimestampKeys: ['updatedAt'],
+        }).catch(() => false);
+      } else if (['reject', 'cancel', 'end'].includes(action)) {
+        const fields: Record<string, any> = {
+          status: row.status,
+          ...(userId ? { endedBy: String(userId).slice(0, 128) } : {}),
+          endedAt: nowIso,
+        };
+        const mask = Object.keys(fields).concat(['updatedAt']);
+        void fsRestSetOrPatchDoc(fbToken, `calls/${callId}`, fields, {
+          updateMask: mask,
+          timestampKeys: ['endedAt'],
+          serverTimestampKeys: ['updatedAt'],
+        }).catch(() => false);
+      }
+    }
 
     const actionSignal = {
       id: `act_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
@@ -8585,12 +9211,12 @@ app.get('/api/webrtc/ice-servers', (_req, res) => {
   }
 });
 
-app.post('/api/calls/history', (req, res) => {
+app.post('/api/calls/history', async (req, res) => {
   try {
     const { userId } = req.body || {};
     if (!userId) return res.status(400).json({ error: 'userId is required' });
 
-    const rows = db
+    let rows = db
       .prepare(
         `SELECT c.* FROM calls c
          LEFT JOIN deleted_calls dc ON c.id = dc.call_id AND dc.user_id = ?
@@ -8599,13 +9225,70 @@ app.post('/api/calls/history', (req, res) => {
       )
       .all(userId, userId, userId) as any[];
 
+    if (rows.length === 0) {
+      const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+      if (fbToken) {
+        const [fsDeletedCalls, asCaller, asCallee] = await Promise.all([
+          fsRestListAllCollection(fbToken, `users/${userId}/deleted_calls`, 300).catch(() => []),
+          fsRestRunStructuredQuery(fbToken, 'calls', 'callerId', userId, 60).catch(() => []),
+          fsRestRunStructuredQuery(fbToken, 'calls', 'calleeId', userId, 60).catch(() => []),
+        ]);
+        const nowStr = new Date().toISOString();
+        for (const dc of fsDeletedCalls) {
+          const cid = String(dc.data?.callId || dc.id || '');
+          if (cid) {
+            db.prepare('INSERT OR IGNORE INTO deleted_calls (user_id, call_id, deleted_at) VALUES (?, ?, ?)').run(
+              userId,
+              cid,
+              String(dc.data?.deletedAt || nowStr)
+            );
+          }
+        }
+        const mergedMap = new Map<string, Record<string, any>>();
+        for (const c of [...asCaller, ...asCallee]) {
+          mergedMap.set(c.id, c.data || {});
+        }
+        for (const [cid, d] of mergedMap.entries()) {
+          if (!d.callerId || !d.calleeId) continue;
+          db.prepare(`
+            INSERT OR IGNORE INTO calls (
+              id, caller_id, callee_id, call_type, status, room_name,
+              caller_device_id, callee_device_id, started_at, answered_at, ended_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            cid,
+            String(d.callerId),
+            String(d.calleeId),
+            String(d.callType || 'audio'),
+            String(d.status || 'ended'),
+            String(d.roomName || `room_${cid}`),
+            d.callerDeviceId || null,
+            d.calleeDeviceId || null,
+            String(d.createdAt || nowStr),
+            d.answeredAt || null,
+            d.endedAt || null,
+            String(d.createdAt || nowStr),
+            String(d.updatedAt || d.createdAt || nowStr)
+          );
+        }
+        rows = db
+          .prepare(
+            `SELECT c.* FROM calls c
+             LEFT JOIN deleted_calls dc ON c.id = dc.call_id AND dc.user_id = ?
+             WHERE (c.caller_id = ? OR c.callee_id = ?) AND dc.call_id IS NULL
+             ORDER BY c.created_at DESC LIMIT 60`
+          )
+          .all(userId, userId, userId) as any[];
+      }
+    }
+
     return res.json({ calls: rows.map(formatCallRow) });
   } catch {
     return res.status(500).json({ error: 'Failed to get call history' });
   }
 });
 
-app.post('/api/calls/delete', (req, res) => {
+app.post('/api/calls/delete', async (req, res) => {
   try {
     const { callId, userId } = req.body || {};
     if (!callId || !userId) {
@@ -8616,13 +9299,24 @@ app.post('/api/calls/delete', (req, res) => {
       callId,
       new Date().toISOString()
     );
+
+    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    if (fbToken && /^[a-zA-Z0-9_-]{1,128}$/.test(String(callId))) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${userId}/deleted_calls/${callId}`,
+        { callId: String(callId) },
+        { serverTimestampKeys: ['deletedAt'], createOnly: true }
+      ).catch(() => false);
+    }
+
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to delete call history entry' });
   }
 });
 
-app.post('/api/calls/clear', (req, res) => {
+app.post('/api/calls/clear', async (req, res) => {
   try {
     const { userId } = req.body || {};
     if (!userId) return res.status(400).json({ error: 'userId required' });
@@ -8634,6 +9328,21 @@ app.post('/api/calls/clear', (req, res) => {
     for (const r of rows) {
       stmt.run(userId, r.id, nowIso);
     }
+
+    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    if (fbToken && rows.length > 0) {
+      void Promise.all(
+        rows.slice(0, 100).map((r) =>
+          fsRestSetOrPatchDoc(
+            fbToken,
+            `users/${userId}/deleted_calls/${r.id}`,
+            { callId: r.id },
+            { serverTimestampKeys: ['deletedAt'], createOnly: true }
+          ).catch(() => false)
+        )
+      );
+    }
+
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to clear call history' });
@@ -9390,7 +10099,7 @@ app.post('/api/messages/send', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/messages/list', requireAuth, (req, res) => {
+app.post('/api/messages/list', requireAuth, async (req, res) => {
   try {
     const viewerId = (req as any).authUserId as string;
     const { conversationId, candidateIds, otherUserId, aroundMessageId, limit } = req.body || {};
@@ -9426,6 +10135,24 @@ app.post('/api/messages/list', requireAuth, (req, res) => {
 
     const nowIso = new Date().toISOString();
     const safeLimit = Math.min(Math.max(Number(limit) || 250, 1), 500);
+    const fbToken = resolveEffectiveFbToken(req, viewerId);
+
+    // Sync cloud deleted_messages tombstones so deleted messages never return after deploys/restarts
+    if (fbToken) {
+      const fsDeleted = await fsRestListAllCollection(fbToken, `users/${viewerId}/deleted_messages`, 500).catch(() => []);
+      if (fsDeleted.length > 0) {
+        const insDel = db.prepare('INSERT OR IGNORE INTO deleted_messages (message_id, deleted_at) VALUES (?, ?)');
+        const delMsg = db.prepare('DELETE FROM messages WHERE id = ?');
+        for (const dm of fsDeleted) {
+          const mid = String(dm.data?.messageId || dm.id || '');
+          if (mid) {
+            insDel.run(mid, String(dm.data?.deletedAt || nowIso));
+            delMsg.run(mid);
+          }
+        }
+      }
+    }
+
     let rows: any[] = [];
 
     if (aroundMessageId && typeof aroundMessageId === 'string') {
@@ -9480,6 +10207,75 @@ app.post('/api/messages/list', requireAuth, (req, res) => {
         )
         .all(...allowedIds, nowIso, safeLimit) as any[];
       rows = latestDesc.reverse();
+    }
+
+    // Hydrate messages & clearedAt from Firestore inbox when SQLite has no messages after cold deploy
+    if (rows.length === 0 && fbToken) {
+      for (const cid of allowedIds) {
+        const [inboxDoc, fsMsgs] = await Promise.all([
+          fsRestGetDoc(fbToken, `users/${viewerId}/inbox/${cid}`).catch(() => null),
+          fsRestListAllCollection(fbToken, `users/${viewerId}/inbox/${cid}/messages`, safeLimit).catch(() => []),
+        ]);
+        if (inboxDoc?.clearedAt && typeof inboxDoc.clearedAt === 'string') {
+          if (!effectiveClearedAt || new Date(inboxDoc.clearedAt).getTime() > new Date(effectiveClearedAt).getTime()) {
+            effectiveClearedAt = inboxDoc.clearedAt;
+          }
+        }
+        if (fsMsgs.length > 0) {
+          db.prepare('INSERT OR IGNORE INTO conversations (id, type, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+            cid,
+            String(inboxDoc?.type || 'direct'),
+            inboxDoc?.name || null,
+            nowIso,
+            nowIso
+          );
+          db.prepare('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(
+            cid,
+            viewerId,
+            'member',
+            nowIso
+          );
+          for (const fm of fsMsgs) {
+            const d = fm.data || {};
+            const isDel = db.prepare('SELECT 1 FROM deleted_messages WHERE message_id = ? LIMIT 1').get(fm.id);
+            if (isDel) continue;
+            db.prepare(`
+              INSERT OR IGNORE INTO messages (
+                id, conversation_id, sender_id, content, reply_to_message_id,
+                reactions_json, mentions_json, media_type, cloudinary_public_id,
+                b2_file_id, b2_file_name, bubble_style, expires_at, is_read, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              fm.id,
+              cid,
+              String(d.senderId || viewerId),
+              String(d.content || ''),
+              d.replyToMessageId || null,
+              d.reactions ? JSON.stringify(d.reactions) : null,
+              d.mentions ? JSON.stringify(d.mentions) : null,
+              d.mediaType || null,
+              d.cloudinaryPublicId || null,
+              d.b2FileId || null,
+              d.b2FileName || null,
+              d.bubbleStyle || null,
+              d.expiresAt || null,
+              d.isRead ? 1 : 0,
+              String(d.createdAt || nowIso),
+              String(d.updatedAt || d.createdAt || nowIso)
+            );
+          }
+        }
+      }
+      const hydratedDesc = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN deleted_messages dm ON m.id = dm.message_id
+           WHERE m.conversation_id IN (${placeholders}) AND dm.message_id IS NULL
+             AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)
+           ORDER BY m.created_at DESC LIMIT ?`
+        )
+        .all(...allowedIds, nowIso, safeLimit) as any[];
+      rows = hydratedDesc.reverse();
     }
 
     const clearedMs = effectiveClearedAt ? new Date(effectiveClearedAt).getTime() : 0;
@@ -9799,7 +10595,7 @@ app.post('/api/messages/mark-read', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/messages/delete', requireAuth, (req, res) => {
+app.post('/api/messages/delete', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
     let body = req.body;
@@ -9811,27 +10607,45 @@ app.post('/api/messages/delete', requireAuth, (req, res) => {
       return res.status(400).json({ error: 'messageId required' });
     }
 
+    const nowIso = new Date().toISOString();
     const targetRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as any;
-    if (!targetRow) {
-      return res.json({ success: true, messageId, conversationId });
+    const resolvedConvId = targetRow?.conversation_id || (typeof conversationId === 'string' ? conversationId : '');
+
+    if (targetRow) {
+      const memberRow = db
+        .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
+        .get(targetRow.conversation_id, authUserId);
+      if (!memberRow) {
+        return res.status(403).json({ error: 'You are not a member of this conversation.' });
+      }
+      hardDeleteMessageRows([targetRow]);
+    } else {
+      db.prepare('INSERT OR IGNORE INTO deleted_messages (message_id, deleted_at) VALUES (?, ?)').run(messageId, nowIso);
     }
 
-    const memberRow = db
-      .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1')
-      .get(targetRow.conversation_id, authUserId);
-    if (!memberRow) {
-      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
+    if (fbToken && /^[a-zA-Z0-9_-]{1,128}$/.test(messageId)) {
+      await fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${authUserId}/deleted_messages/${messageId}`,
+        {
+          messageId,
+          ...(resolvedConvId ? { conversationId: resolvedConvId.slice(0, 128) } : {}),
+        },
+        { serverTimestampKeys: ['deletedAt'] }
+      ).catch(() => false);
+      if (resolvedConvId && /^[a-zA-Z0-9_-]{1,128}$/.test(resolvedConvId)) {
+        void fsRestDeleteDoc(fbToken, `users/${authUserId}/inbox/${resolvedConvId}/messages/${messageId}`).catch(() => false);
+      }
     }
 
-    hardDeleteMessageRows([targetRow]);
-
-    return res.json({ success: true, messageId, conversationId: targetRow.conversation_id });
+    return res.json({ success: true, messageId, conversationId: resolvedConvId || conversationId });
   } catch {
     return res.status(500).json({ error: 'Failed to delete message' });
   }
 });
 
-app.post('/api/messages/clear', requireAuth, (req, res) => {
+app.post('/api/messages/clear', requireAuth, async (req, res) => {
   try {
     const authUserId = (req as any).authUserId as string;
     let body = req.body;
@@ -9854,6 +10668,17 @@ app.post('/api/messages/clear', requireAuth, (req, res) => {
       conversationId,
       authUserId
     );
+
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
+    if (fbToken && /^[a-zA-Z0-9_-]{1,128}$/.test(conversationId)) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${authUserId}/inbox/${conversationId}`,
+        { clearedAt },
+        { updateMask: ['clearedAt', 'updatedAt'], timestampKeys: [], serverTimestampKeys: ['updatedAt'] }
+      ).catch(() => false);
+    }
+
     return res.json({ success: true, conversationId, clearedAt });
   } catch {
     return res.status(500).json({ error: 'Failed to clear conversation messages' });
@@ -10345,6 +11170,17 @@ app.post('/api/conversations/delete', requireAuth, (req, res) => {
         'UPDATE conversation_members SET is_pinned = 0, pinned_at = NULL, cleared_at = ? WHERE conversation_id = ? AND user_id = ?'
       ).run(clearedAt, conversationId, authUserId);
     }
+
+    const fbToken = resolveEffectiveFbToken(req, authUserId);
+    if (fbToken && /^[a-zA-Z0-9_-]{1,128}$/.test(conversationId)) {
+      void fsRestSetOrPatchDoc(
+        fbToken,
+        `users/${authUserId}/inbox/${conversationId}`,
+        { clearedAt },
+        { updateMask: ['clearedAt', 'updatedAt'], timestampKeys: [], serverTimestampKeys: ['updatedAt'] }
+      ).catch(() => false);
+    }
+
     return res.json({ success: true, conversationId });
   } catch {
     return res.status(500).json({ error: 'Failed to delete conversation' });
@@ -11024,16 +11860,35 @@ app.post('/api/conversations/batch/delete', requireAuth, (req, res) => {
 // ====================================================================
 // PROBLEM REPORTS ENDPOINT (SQLite Backed)
 // ====================================================================
-app.post('/api/reports/create', (req, res) => {
+app.post('/api/reports/create', async (req, res) => {
   try {
     const { userId, category, description } = req.body || {};
     if (!description || !String(description).trim()) {
       return res.status(400).json({ error: 'Please describe the problem.' });
     }
     const id = generateUUID();
+    const nowIso = new Date().toISOString();
+    const cleanCat = String(category || 'Bug').trim().slice(0, 64) || 'Bug';
+    const cleanDesc = String(description).trim().slice(0, 3000);
     db.prepare(
       'INSERT INTO problem_reports (id, user_id, category, description, status, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(id, userId || null, category || 'Bug', String(description).trim(), 'submitted', new Date().toISOString());
+    ).run(id, userId || null, cleanCat, cleanDesc, 'submitted', nowIso);
+
+    const fbToken = resolveHeaderOrCachedFbToken(req, typeof userId === 'string' ? userId : undefined);
+    if (fbToken && userId && /^[a-zA-Z0-9_-]{1,128}$/.test(String(userId))) {
+      await fsRestSetOrPatchDoc(
+        fbToken,
+        `problem_reports/${id}`,
+        {
+          id,
+          userId: String(userId),
+          category: cleanCat,
+          description: cleanDesc,
+          status: 'submitted',
+        },
+        { serverTimestampKeys: ['createdAt'], createOnly: true }
+      ).catch(() => false);
+    }
 
     return res.json({ success: true, reportId: id });
   } catch {
@@ -11188,6 +12043,7 @@ app.post('/api/reports/user', requireAuth, (req, res) => {
     );
 
     // Notify Family Owner & Admins anonymously when a Family message is reported (reporter hidden)
+    const fbToken = resolveEffectiveFbToken(req, reporterId);
     if (safeSource === 'family_chat' && safeFamilyId) {
       const admins = db
         .prepare("SELECT user_id FROM family_members WHERE family_id = ? AND status = 'active' AND role IN ('owner', 'admin')")
@@ -11195,17 +12051,67 @@ app.post('/api/reports/user', requireAuth, (req, res) => {
       const targetLabel = safeDisplayName || safeUsername || 'a member';
       for (const adm of admins) {
         if (adm.user_id === reportedUserId) continue;
+        const notifId = `notif_frep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const notifTitle = `Message Reported in ${safeFamilyName || 'Family'}`.slice(0, 160);
+        const notifMessage = `A member reported a message from ${targetLabel} (${String(category)}).`.slice(0, 1000);
         db.prepare(`
           INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, is_read, created_at)
           VALUES (?, ?, 'system', 'family_message_report', ?, ?, ?, 0, ?)
         `).run(
-          generateUUID(),
+          notifId,
           adm.user_id,
-          `Message Reported in ${safeFamilyName || 'Family'}`,
-          `A member reported a message from ${targetLabel} (${String(category)}).`,
+          notifTitle,
+          notifMessage,
           safeFamilyId,
           nowIso
         );
+        if (fbToken) {
+          void fsRestSetOrPatchDoc(
+            fbToken,
+            `users/${adm.user_id}/notifications/${notifId}`,
+            {
+              id: notifId,
+              userId: adm.user_id,
+              actorId: 'system',
+              type: 'family_message_report',
+              title: notifTitle,
+              message: notifMessage,
+              referenceId: safeFamilyId,
+              isRead: false,
+            },
+            { serverTimestampKeys: ['createdAt'], createOnly: true }
+          ).catch(() => false);
+        }
+      }
+    }
+
+    if (fbToken) {
+      const fsReportedUserId = resolvedReportedUserId.replace(/:/g, '_');
+      if (/^[a-zA-Z0-9_-]{1,128}$/.test(fsReportedUserId) && fsReportedUserId !== reporterId) {
+        void fsRestSetOrPatchDoc(
+          fbToken,
+          `user_reports/${safeReportId}`,
+          {
+            id: safeReportId,
+            reporterId,
+            reportedUserId: fsReportedUserId,
+            ...(safeUsername ? { reportedUsername: safeUsername } : {}),
+            ...(safeDisplayName ? { reportedDisplayName: safeDisplayName } : {}),
+            category: String(category),
+            ...(safeDetails ? { details: safeDetails } : {}),
+            source: safeSource,
+            targetType: safeTargetType,
+            ...(safeConvId ? { conversationId: safeConvId } : {}),
+            ...(safeFamilyId ? { familyId: safeFamilyId } : {}),
+            ...(safeFamilyName ? { familyName: safeFamilyName } : {}),
+            ...(cleanReportedMsgId ? { reportedMessageId: cleanReportedMsgId } : {}),
+            ...(safeMsgContent ? { reportedMessageContent: safeMsgContent } : {}),
+            ...(safeMsgMediaUrl ? { reportedMessageMediaUrl: safeMsgMediaUrl } : {}),
+            alsoBlocked: Boolean(alsoBlocked),
+            status: 'pending',
+          },
+          { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
+        ).catch(() => false);
       }
     }
 
@@ -11217,12 +12123,57 @@ app.post('/api/reports/user', requireAuth, (req, res) => {
 
 app.use('/api/families', createFamilyRouter(requireAuth));
 
-app.get('/api/reports/my-reports', requireAuth, (req, res) => {
+app.get('/api/reports/my-reports', requireAuth, async (req, res) => {
   try {
     const reporterId = (req as any).authUserId as string;
-    const rows = db
+    let rows = db
       .prepare('SELECT * FROM user_reports WHERE reporter_id = ? ORDER BY created_at DESC LIMIT 50')
-      .all(reporterId);
+      .all(reporterId) as any[];
+
+    if (rows.length === 0) {
+      const fbToken = resolveEffectiveFbToken(req, reporterId);
+      if (fbToken) {
+        const fsReps = await fsRestRunStructuredQuery(fbToken, 'user_reports', 'reporterId', reporterId, 50).catch(() => []);
+        const nowStr = new Date().toISOString();
+        for (const r of fsReps) {
+          const d = r.data || {};
+          db.prepare(`
+            INSERT OR IGNORE INTO user_reports (
+              id, reporter_id, reported_user_id, reported_username, reported_display_name,
+              category, details, source, conversation_id, family_id, family_name,
+              reported_message_id, reported_message_content, reported_message_media_url,
+              also_blocked, target_type, status, admin_id, admin_note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            r.id,
+            reporterId,
+            String(d.reportedUserId || 'unknown'),
+            d.reportedUsername || null,
+            d.reportedDisplayName || null,
+            String(d.category || 'other'),
+            d.details || null,
+            String(d.source || 'profile'),
+            d.conversationId || null,
+            d.familyId || null,
+            d.familyName || null,
+            d.reportedMessageId || null,
+            d.reportedMessageContent || null,
+            d.reportedMessageMediaUrl || null,
+            d.alsoBlocked ? 1 : 0,
+            String(d.targetType || 'user'),
+            String(d.status || 'pending'),
+            d.adminId || null,
+            d.adminNote || null,
+            String(d.createdAt || nowStr),
+            String(d.updatedAt || d.createdAt || nowStr)
+          );
+        }
+        if (fsReps.length > 0) {
+          rows = db.prepare('SELECT * FROM user_reports WHERE reporter_id = ? ORDER BY created_at DESC LIMIT 50').all(reporterId) as any[];
+        }
+      }
+    }
+
     return res.json({ reports: rows });
   } catch {
     return res.status(500).json({ error: 'Failed to load your reports' });
@@ -11666,11 +12617,50 @@ app.get('/api/verification-request/status', requireAuth, async (req, res) => {
     const userId = (req as any).authUserId as string;
     const liveRow = ((req as any).authUserRow as DbUserRow | undefined) || findUserById(userId);
     const profile = getProfileById(userId);
-    const isVerified = Boolean(liveRow?.is_verified || profile?.is_verified);
+    let isVerified = Boolean(liveRow?.is_verified || profile?.is_verified);
 
-    const latestRow = db
+    let latestRow = db
       .prepare('SELECT * FROM verification_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
       .get(userId) as any;
+
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken && !latestRow) {
+      const [fsReqs, privDoc] = await Promise.all([
+        fsRestRunStructuredQuery(fbToken, 'verification_requests', 'userId', userId, 10).catch(() => []),
+        !isVerified ? fsRestGetDoc(fbToken, `users/${userId}/private/info`).catch(() => null) : Promise.resolve(null),
+      ]);
+      const nowStr = new Date().toISOString();
+      for (const vr of fsReqs) {
+        const d = vr.data || {};
+        db.prepare(`
+          INSERT OR IGNORE INTO verification_requests (
+            id, user_id, full_name, reason, link, status, rejection_reason, reviewed_by, reviewed_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          vr.id,
+          userId,
+          String(d.fullName || ''),
+          String(d.reason || ''),
+          d.link || null,
+          String(d.status || 'pending'),
+          d.rejectionReason || null,
+          d.reviewedBy || null,
+          d.reviewedAt || null,
+          String(d.createdAt || nowStr),
+          String(d.updatedAt || d.createdAt || nowStr)
+        );
+      }
+      if (privDoc?.isVerified) {
+        isVerified = true;
+        db.prepare('UPDATE users SET is_verified = 1 WHERE id = ?').run(userId);
+        db.prepare('UPDATE profiles SET is_verified = 1 WHERE id = ?').run(userId);
+      }
+      if (fsReqs.length > 0) {
+        latestRow = db
+          .prepare('SELECT * FROM verification_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+          .get(userId) as any;
+      }
+    }
 
     let canRequest = true;
     let blockedReason: string | null = null;

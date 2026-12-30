@@ -4,6 +4,7 @@ import {
   doc,
   query,
   orderBy,
+  limit,
   onSnapshot,
   setDoc,
   serverTimestamp,
@@ -756,6 +757,25 @@ export function useMessages(
         orderBy('createdAt', 'asc')
       );
 
+      const unsubDeletedMsgs = onSnapshot(
+        query(collection(db, 'users', currentUserId, 'deleted_messages'), limit(500)),
+        (delSnap) => {
+          const ids: string[] = [];
+          delSnap.forEach((d) => {
+            if (d.id) {
+              ids.push(d.id);
+              fsMsgsCacheRef.current.delete(d.id);
+              apiMsgsCacheRef.current.delete(d.id);
+            }
+          });
+          if (ids.length > 0 && conversationId) {
+            recordMultipleDeletedMsgIds(conversationId, ids);
+            applyCombinedFirebaseSources();
+          }
+        },
+        () => {}
+      );
+
       const unsubMsgs = onSnapshot(
         msgQuery,
         (snap) => {
@@ -968,6 +988,7 @@ export function useMessages(
 
       return () => {
         unsubMsgs();
+        unsubDeletedMsgs();
         clearInterval(hybridPollInterval);
         typingUnsubs.forEach((u) => u());
         if (typeof window !== 'undefined') {
@@ -1573,11 +1594,15 @@ export function useMessages(
         apiMsgsCacheRef.current.delete(messageId);
         updateMessagesState((prev) => prev.filter((m) => m.id !== messageId));
 
-        if (isFirebaseSessionActive(currentUserId) && conversationId) {
-          await deleteMessageForAllFs(conversationId, messageId).catch(() => {});
-          if (!apiMsgIdsRef.current.has(messageId)) {
-            return true;
-          }
+        if (isFirebaseSessionActive(currentUserId) && conversationId && currentUserId) {
+          await Promise.allSettled([
+            setDoc(doc(db, 'users', currentUserId, 'deleted_messages', messageId), {
+              messageId,
+              conversationId,
+              deletedAt: new Date().toISOString(),
+            }),
+            deleteMessageForAllFs(conversationId, messageId),
+          ]);
         }
 
         msgBusRef.current?.postMessage({

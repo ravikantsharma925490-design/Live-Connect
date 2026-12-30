@@ -8,6 +8,8 @@ export const CLOUDINARY_CLIENT_SIZE_LIMITS = {
   'chat-photo': 2 * 1024 * 1024, // 2 MB
   'chat-video': 50 * 1024 * 1024, // 50 MB
   'chat-voice-note': 10 * 1024 * 1024, // 10 MB
+  'appeal-doc': 5 * 1024 * 1024, // 5 MB
+  'family-album': 5 * 1024 * 1024, // 5 MB
 } as const;
 
 export type CloudinaryMediaCategory = keyof typeof CLOUDINARY_CLIENT_SIZE_LIMITS;
@@ -17,6 +19,8 @@ export const CLOUDINARY_CLIENT_ERROR_MESSAGES = {
   'chat-photo': 'Photo size must be 2 MB or less.',
   'chat-video': 'Video size must be 50 MB or less.',
   'chat-voice-note': 'Voice note size must be 10 MB or less.',
+  'appeal-doc': 'Verification document size must be 5 MB or less.',
+  'family-album': 'Family album photo size must be 5 MB or less.',
 } as const;
 
 export function validateClientCloudinaryFileSize(
@@ -130,9 +134,91 @@ export async function compressProfileImageIfNeeded(
   });
 }
 
+export async function compressAlbumImageIfNeeded(
+  file: File,
+  maxBytes: number = 1400 * 1024
+): Promise<File> {
+  if (
+    file.type === 'image/gif' ||
+    file.type === 'image/svg+xml' ||
+    file.size <= 350 * 1024 ||
+    typeof document === 'undefined'
+  ) {
+    return file;
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    const objectUrl = URL.createObjectURL(file);
+
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      try {
+        const maxDim = 1600;
+        let width = img.naturalWidth || maxDim;
+        let height = img.naturalHeight || maxDim;
+        if (width > maxDim || height > maxDim) {
+          const scale = maxDim / Math.max(width, height);
+          width = Math.max(1, Math.round(width * scale));
+          height = Math.max(1, Math.round(height * scale));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const useWebp = detectCanvasWebpSupport(canvas);
+        const targetMime = useWebp ? 'image/webp' : 'image/jpeg';
+        const targetExt = useWebp ? '.webp' : '.jpg';
+
+        const tryEncode = (quality: number) => {
+          canvas.toBlob(
+            (blob) => {
+              if (!blob) {
+                resolve(file);
+                return;
+              }
+              if (blob.size <= maxBytes || quality <= 0.55) {
+                if (blob.size >= file.size && file.size <= CLOUDINARY_CLIENT_SIZE_LIMITS['family-album']) {
+                  resolve(file);
+                  return;
+                }
+                const compressedName = file.name.replace(/\.[^.]+$/, '') + targetExt;
+                resolve(new File([blob], compressedName, { type: targetMime }));
+              } else {
+                tryEncode(Math.max(0.55, quality - 0.12));
+              }
+            },
+            targetMime,
+            quality
+          );
+        };
+        tryEncode(0.84);
+      } catch {
+        resolve(file);
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+
+    img.src = objectUrl;
+  });
+}
+
 export interface CloudinaryUploadResponse {
   success: boolean;
   cloudinary_public_id: string;
+  b2_file_id?: string;
+  provider?: 'cloudinary' | 'b2' | 'local';
   url: string;
   secure_url: string;
   resource_type: string;

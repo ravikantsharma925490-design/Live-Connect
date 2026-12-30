@@ -47,6 +47,9 @@ import {
 } from '@/src/lib/family/constants';
 import {
   Family,
+  FamilyAlbumPhoto,
+  FamilyEvent,
+  FamilyEventRsvpStatus,
   FamilyInvite,
   FamilyJoinRequest,
   FamilyMember,
@@ -55,9 +58,14 @@ import {
   FamilyMessageType,
   FamilyMuteDuration,
   FamilyPinnedMessage,
+  FamilyPoll,
+  FamilyPollOption,
   FamilyRole,
+  FamilySharedList,
+  FamilySharedListItem,
   Profile,
 } from '@/src/types';
+import { deleteCloudinaryAsset } from '@/src/lib/cloudinaryClient';
 
 async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = await getAuthHeaders();
@@ -2326,5 +2334,633 @@ export async function notifyFamilyAdminsOfReportFs(params: {
     );
   } catch {
     // Silent fallback
+  }
+}
+
+// =========================================================================
+// FAMILY HUB: POLLS, EVENTS, SHARED LISTS & PHOTO ALBUM
+// =========================================================================
+
+function mapFsPoll(id: string, d: any): FamilyPoll {
+  const optionsRaw = Array.isArray(d.options) ? d.options : [];
+  const options: FamilyPollOption[] = optionsRaw
+    .map((o: any, idx: number) => ({
+      id: typeof o?.id === 'string' && o.id ? o.id : `opt_${idx + 1}`,
+      text: String(typeof o === 'string' ? o : o?.text || '').trim(),
+    }))
+    .filter((o: FamilyPollOption) => o.text.length > 0);
+  const votesRaw = d.votes && typeof d.votes === 'object' ? d.votes : {};
+  const votes: Record<string, string[]> = {};
+  for (const [optId, voters] of Object.entries(votesRaw)) {
+    if (Array.isArray(voters)) {
+      votes[optId] = voters.map((v) => String(v));
+    }
+  }
+  return {
+    id,
+    familyId: d.familyId || '',
+    creatorId: d.creatorId || '',
+    creatorName: d.creatorName || 'Member',
+    question: d.question || '',
+    options,
+    allowMultiple: Boolean(d.allowMultiple),
+    votes,
+    isClosed: Boolean(d.isClosed),
+    createdAt: tsToIso(d.createdAt),
+    updatedAt: tsToIso(d.updatedAt || d.createdAt),
+  };
+}
+
+function mapFsEvent(id: string, d: any): FamilyEvent {
+  const rsvpsRaw = d.rsvps && typeof d.rsvps === 'object' ? d.rsvps : {};
+  const rsvps: Record<string, FamilyEventRsvpStatus> = {};
+  for (const [uid, st] of Object.entries(rsvpsRaw)) {
+    if (st === 'going' || st === 'maybe' || st === 'not_going') {
+      rsvps[uid] = st;
+    }
+  }
+  return {
+    id,
+    familyId: d.familyId || '',
+    creatorId: d.creatorId || '',
+    creatorName: d.creatorName || 'Member',
+    title: d.title || '',
+    description: d.description || '',
+    location: d.location || '',
+    startsAt: d.startsAt || tsToIso(d.createdAt),
+    rsvps,
+    createdAt: tsToIso(d.createdAt),
+    updatedAt: tsToIso(d.updatedAt || d.createdAt),
+  };
+}
+
+function mapFsSharedList(id: string, d: any): FamilySharedList {
+  const itemsRaw = Array.isArray(d.items) ? d.items : [];
+  const items: FamilySharedListItem[] = itemsRaw
+    .map((it: any, idx: number) => ({
+      id: typeof it?.id === 'string' && it.id ? it.id : `item_${idx + 1}`,
+      text: String(it?.text || '').trim(),
+      done: Boolean(it?.done),
+      addedByName: typeof it?.addedByName === 'string' ? it.addedByName : undefined,
+    }))
+    .filter((it: FamilySharedListItem) => it.text.length > 0);
+  return {
+    id,
+    familyId: d.familyId || '',
+    creatorId: d.creatorId || '',
+    creatorName: d.creatorName || 'Member',
+    title: d.title || '',
+    items,
+    createdAt: tsToIso(d.createdAt),
+    updatedAt: tsToIso(d.updatedAt || d.createdAt),
+  };
+}
+
+function mapFsAlbumPhoto(id: string, d: any): FamilyAlbumPhoto {
+  return {
+    id,
+    familyId: d.familyId || '',
+    uploaderId: d.uploaderId || '',
+    uploaderName: d.uploaderName || 'Member',
+    uploaderAvatarUrl: d.uploaderAvatarUrl || null,
+    mediaUrl: d.mediaUrl || '',
+    cloudinaryPublicId: d.cloudinaryPublicId || null,
+    b2FileId: d.b2FileId || null,
+    caption: d.caption || '',
+    createdAt: tsToIso(d.createdAt),
+  };
+}
+
+// --- Polls ---
+
+export async function listFamilyPolls(userId: string, familyId: string): Promise<FamilyPoll[]> {
+  if (!isFirebaseSessionActive(userId)) {
+    const res = await apiJson<{ polls: FamilyPoll[] }>(`/api/families/${encodeURIComponent(familyId)}/polls`);
+    return res.polls || [];
+  }
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'families', familyId, 'polls'), orderBy('createdAt', 'desc'), limit(100))
+    );
+    return snap.docs.map((d) => mapFsPoll(d.id, d.data()));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `families/${familyId}/polls`);
+  }
+}
+
+export function subscribeFamilyPollsFs(
+  familyId: string,
+  onData: (polls: FamilyPoll[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'families', familyId, 'polls'), orderBy('createdAt', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => mapFsPoll(d.id, d.data())));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function createFamilyPoll(
+  user: Profile,
+  familyId: string,
+  payload: { question: string; options: string[]; allowMultiple?: boolean }
+): Promise<FamilyPoll> {
+  const question = payload.question.trim().slice(0, 240);
+  const cleanOptions = payload.options
+    .map((o) => o.trim().slice(0, 120))
+    .filter(Boolean)
+    .slice(0, 10);
+  if (!question) throw new Error('Poll question is required.');
+  if (cleanOptions.length < 2) throw new Error('Please add at least 2 poll options.');
+
+  if (!isFirebaseSessionActive(user.id)) {
+    const res = await apiJson<{ poll: FamilyPoll }>(`/api/families/${encodeURIComponent(familyId)}/polls`, {
+      method: 'POST',
+      body: JSON.stringify({
+        question,
+        options: cleanOptions,
+        allowMultiple: Boolean(payload.allowMultiple),
+      }),
+    });
+    return res.poll;
+  }
+
+  const pollId = `fpoll_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+  const nowIso = new Date().toISOString();
+  const creatorName = user.display_name || user.username || 'Member';
+  const options: FamilyPollOption[] = cleanOptions.map((text, idx) => ({ id: `opt_${idx + 1}`, text }));
+  const pollObj: FamilyPoll = {
+    id: pollId,
+    familyId,
+    creatorId: user.id,
+    creatorName,
+    question,
+    options,
+    allowMultiple: Boolean(payload.allowMultiple),
+    votes: {},
+    isClosed: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await setDoc(doc(db, 'families', familyId, 'polls', pollId), pollObj);
+    await writeFsSystemMessage(familyId, `${creatorName} created a poll: "${question.slice(0, 80)}"`).catch(() => {});
+    return pollObj;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `families/${familyId}/polls/${pollId}`);
+  }
+}
+
+export async function voteFamilyPoll(
+  userId: string,
+  familyId: string,
+  poll: FamilyPoll,
+  optionId: string
+): Promise<Record<string, string[]>> {
+  if (poll.isClosed) throw new Error('This poll is closed.');
+
+  if (!isFirebaseSessionActive(userId)) {
+    const res = await apiJson<{ votes: Record<string, string[]> }>(
+      `/api/families/${encodeURIComponent(familyId)}/polls/${encodeURIComponent(poll.id)}/vote`,
+      { method: 'POST', body: JSON.stringify({ optionId }) }
+    );
+    return res.votes || {};
+  }
+
+  const nextVotes: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(poll.votes || {})) {
+    nextVotes[k] = Array.isArray(v) ? [...v] : [];
+  }
+  const currentlySelected = (nextVotes[optionId] || []).includes(userId);
+  if (!poll.allowMultiple) {
+    for (const key of Object.keys(nextVotes)) {
+      nextVotes[key] = nextVotes[key].filter((uid) => uid !== userId);
+    }
+    if (!currentlySelected) {
+      nextVotes[optionId] = [...(nextVotes[optionId] || []), userId];
+    }
+  } else {
+    const current = nextVotes[optionId] || [];
+    nextVotes[optionId] = currentlySelected
+      ? current.filter((uid) => uid !== userId)
+      : [...current, userId];
+  }
+
+  try {
+    await updateDoc(doc(db, 'families', familyId, 'polls', poll.id), {
+      votes: nextVotes,
+      updatedAt: new Date().toISOString(),
+    });
+    return nextVotes;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/polls/${poll.id}`);
+  }
+}
+
+export async function toggleCloseFamilyPoll(
+  userId: string,
+  familyId: string,
+  pollId: string,
+  isClosed: boolean
+): Promise<void> {
+  if (!isFirebaseSessionActive(userId)) {
+    await apiJson(`/api/families/${encodeURIComponent(familyId)}/polls/${encodeURIComponent(pollId)}/close`, {
+      method: 'POST',
+      body: JSON.stringify({ isClosed }),
+    });
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'families', familyId, 'polls', pollId), {
+      isClosed,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/polls/${pollId}`);
+  }
+}
+
+export async function deleteFamilyPoll(userId: string, familyId: string, pollId: string): Promise<void> {
+  if (!isFirebaseSessionActive(userId)) {
+    await apiJson(`/api/families/${encodeURIComponent(familyId)}/polls/${encodeURIComponent(pollId)}`, {
+      method: 'DELETE',
+    });
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'families', familyId, 'polls', pollId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `families/${familyId}/polls/${pollId}`);
+  }
+}
+
+// --- Events ---
+
+export async function listFamilyEvents(userId: string, familyId: string): Promise<FamilyEvent[]> {
+  if (!isFirebaseSessionActive(userId)) {
+    const res = await apiJson<{ events: FamilyEvent[] }>(`/api/families/${encodeURIComponent(familyId)}/events`);
+    return res.events || [];
+  }
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'families', familyId, 'events'), orderBy('startsAt', 'asc'), limit(100))
+    );
+    return snap.docs.map((d) => mapFsEvent(d.id, d.data()));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `families/${familyId}/events`);
+  }
+}
+
+export function subscribeFamilyEventsFs(
+  familyId: string,
+  onData: (events: FamilyEvent[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'families', familyId, 'events'), orderBy('startsAt', 'asc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => mapFsEvent(d.id, d.data())));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function createFamilyEvent(
+  user: Profile,
+  familyId: string,
+  payload: { title: string; description?: string; location?: string; startsAt: string }
+): Promise<FamilyEvent> {
+  const title = payload.title.trim().slice(0, 140);
+  const description = (payload.description || '').trim().slice(0, 600);
+  const location = (payload.location || '').trim().slice(0, 200);
+  const startsAt = payload.startsAt.trim().slice(0, 64);
+  if (!title || !startsAt) throw new Error('Event title and date/time are required.');
+
+  if (!isFirebaseSessionActive(user.id)) {
+    const res = await apiJson<{ event: FamilyEvent }>(`/api/families/${encodeURIComponent(familyId)}/events`, {
+      method: 'POST',
+      body: JSON.stringify({ title, description, location, startsAt }),
+    });
+    return res.event;
+  }
+
+  const eventId = `fevt_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+  const nowIso = new Date().toISOString();
+  const creatorName = user.display_name || user.username || 'Member';
+  const eventObj: FamilyEvent = {
+    id: eventId,
+    familyId,
+    creatorId: user.id,
+    creatorName,
+    title,
+    description,
+    location,
+    startsAt,
+    rsvps: { [user.id]: 'going' },
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await setDoc(doc(db, 'families', familyId, 'events', eventId), eventObj);
+    await writeFsSystemMessage(familyId, `${creatorName} scheduled an event: "${title.slice(0, 80)}"`).catch(() => {});
+    return eventObj;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `families/${familyId}/events/${eventId}`);
+  }
+}
+
+export async function rsvpFamilyEvent(
+  userId: string,
+  familyId: string,
+  event: FamilyEvent,
+  status: FamilyEventRsvpStatus | 'none'
+): Promise<Record<string, FamilyEventRsvpStatus>> {
+  if (!isFirebaseSessionActive(userId)) {
+    const res = await apiJson<{ rsvps: Record<string, FamilyEventRsvpStatus> }>(
+      `/api/families/${encodeURIComponent(familyId)}/events/${encodeURIComponent(event.id)}/rsvp`,
+      { method: 'POST', body: JSON.stringify({ status }) }
+    );
+    return res.rsvps || {};
+  }
+
+  const nextRsvps: Record<string, FamilyEventRsvpStatus> = { ...(event.rsvps || {}) };
+  if (status === 'none') {
+    delete nextRsvps[userId];
+  } else {
+    nextRsvps[userId] = status;
+  }
+
+  try {
+    await updateDoc(doc(db, 'families', familyId, 'events', event.id), {
+      rsvps: nextRsvps,
+      updatedAt: new Date().toISOString(),
+    });
+    return nextRsvps;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/events/${event.id}`);
+  }
+}
+
+export async function deleteFamilyEvent(userId: string, familyId: string, eventId: string): Promise<void> {
+  if (!isFirebaseSessionActive(userId)) {
+    await apiJson(`/api/families/${encodeURIComponent(familyId)}/events/${encodeURIComponent(eventId)}`, {
+      method: 'DELETE',
+    });
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'families', familyId, 'events', eventId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `families/${familyId}/events/${eventId}`);
+  }
+}
+
+// --- Shared Lists ---
+
+export async function listFamilyLists(userId: string, familyId: string): Promise<FamilySharedList[]> {
+  if (!isFirebaseSessionActive(userId)) {
+    const res = await apiJson<{ lists: FamilySharedList[] }>(`/api/families/${encodeURIComponent(familyId)}/lists`);
+    return res.lists || [];
+  }
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'families', familyId, 'lists'), orderBy('updatedAt', 'desc'), limit(100))
+    );
+    return snap.docs.map((d) => mapFsSharedList(d.id, d.data()));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `families/${familyId}/lists`);
+  }
+}
+
+export function subscribeFamilyListsFs(
+  familyId: string,
+  onData: (lists: FamilySharedList[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'families', familyId, 'lists'), orderBy('updatedAt', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => mapFsSharedList(d.id, d.data())));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function createFamilyList(
+  user: Profile,
+  familyId: string,
+  payload: { title: string; items?: Array<{ text: string }> }
+): Promise<FamilySharedList> {
+  const title = payload.title.trim().slice(0, 120);
+  if (!title) throw new Error('List title is required.');
+
+  if (!isFirebaseSessionActive(user.id)) {
+    const res = await apiJson<{ list: FamilySharedList }>(`/api/families/${encodeURIComponent(familyId)}/lists`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return res.list;
+  }
+
+  const listId = `flist_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+  const nowIso = new Date().toISOString();
+  const creatorName = user.display_name || user.username || 'Member';
+  const items: FamilySharedListItem[] = (payload.items || [])
+    .map((it, idx) => ({
+      id: `item_${Date.now()}_${idx}`,
+      text: String(it.text || '').trim().slice(0, 160),
+      done: false,
+      addedByName: creatorName,
+    }))
+    .filter((it) => it.text.length > 0)
+    .slice(0, 100);
+
+  const listObj: FamilySharedList = {
+    id: listId,
+    familyId,
+    creatorId: user.id,
+    creatorName,
+    title,
+    items,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await setDoc(doc(db, 'families', familyId, 'lists', listId), listObj);
+    return listObj;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `families/${familyId}/lists/${listId}`);
+  }
+}
+
+export async function updateFamilyList(
+  userId: string,
+  familyId: string,
+  list: FamilySharedList,
+  updates: { title?: string; items?: FamilySharedListItem[] }
+): Promise<FamilySharedList> {
+  const nextTitle = updates.title !== undefined ? updates.title.trim().slice(0, 120) : list.title;
+  if (!nextTitle) throw new Error('List title cannot be empty.');
+  const nextItems = (updates.items !== undefined ? updates.items : list.items).slice(0, 100);
+
+  if (!isFirebaseSessionActive(userId)) {
+    const res = await apiJson<{ list: FamilySharedList }>(
+      `/api/families/${encodeURIComponent(familyId)}/lists/${encodeURIComponent(list.id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ title: nextTitle, items: nextItems }),
+      }
+    );
+    return res.list;
+  }
+
+  const updatedAt = new Date().toISOString();
+  try {
+    await updateDoc(doc(db, 'families', familyId, 'lists', list.id), {
+      title: nextTitle,
+      items: nextItems,
+      updatedAt,
+    });
+    return { ...list, title: nextTitle, items: nextItems, updatedAt };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/lists/${list.id}`);
+  }
+}
+
+export async function deleteFamilyList(userId: string, familyId: string, listId: string): Promise<void> {
+  if (!isFirebaseSessionActive(userId)) {
+    await apiJson(`/api/families/${encodeURIComponent(familyId)}/lists/${encodeURIComponent(listId)}`, {
+      method: 'DELETE',
+    });
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'families', familyId, 'lists', listId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `families/${familyId}/lists/${listId}`);
+  }
+}
+
+// --- Photo Album ---
+
+export async function listFamilyAlbumPhotos(userId: string, familyId: string): Promise<FamilyAlbumPhoto[]> {
+  if (!isFirebaseSessionActive(userId)) {
+    const res = await apiJson<{ photos: FamilyAlbumPhoto[] }>(
+      `/api/families/${encodeURIComponent(familyId)}/albums`
+    );
+    return res.photos || [];
+  }
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'families', familyId, 'albums'), orderBy('createdAt', 'desc'), limit(200))
+    );
+    return snap.docs.map((d) => mapFsAlbumPhoto(d.id, d.data()));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `families/${familyId}/albums`);
+  }
+}
+
+export function subscribeFamilyAlbumFs(
+  familyId: string,
+  onData: (photos: FamilyAlbumPhoto[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'families', familyId, 'albums'), orderBy('createdAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => mapFsAlbumPhoto(d.id, d.data())));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function addFamilyAlbumPhoto(
+  user: Profile,
+  familyId: string,
+  payload: {
+    mediaUrl: string;
+    cloudinaryPublicId?: string | null;
+    b2FileId?: string | null;
+    caption?: string;
+  }
+): Promise<FamilyAlbumPhoto> {
+  const mediaUrl = payload.mediaUrl.trim().slice(0, 1024);
+  if (!mediaUrl) throw new Error('Photo URL is required.');
+  const cloudinaryPublicId = payload.cloudinaryPublicId?.trim().slice(0, 256) || null;
+  const b2FileId = payload.b2FileId?.trim().slice(0, 256) || null;
+  const caption = (payload.caption || '').trim().slice(0, 300);
+
+  if (!isFirebaseSessionActive(user.id)) {
+    const res = await apiJson<{ photo: FamilyAlbumPhoto }>(
+      `/api/families/${encodeURIComponent(familyId)}/albums`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mediaUrl, cloudinaryPublicId, b2FileId, caption }),
+      }
+    );
+    return res.photo;
+  }
+
+  const itemId = `fph_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
+  const nowIso = new Date().toISOString();
+  const uploaderName = user.display_name || user.username || 'Member';
+  const photoObj: FamilyAlbumPhoto = {
+    id: itemId,
+    familyId,
+    uploaderId: user.id,
+    uploaderName,
+    uploaderAvatarUrl: user.avatar_url || null,
+    mediaUrl,
+    cloudinaryPublicId,
+    b2FileId,
+    caption,
+    createdAt: nowIso,
+  };
+
+  try {
+    await setDoc(doc(db, 'families', familyId, 'albums', itemId), photoObj);
+    return photoObj;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `families/${familyId}/albums/${itemId}`);
+  }
+}
+
+export async function deleteFamilyAlbumPhoto(
+  userId: string,
+  familyId: string,
+  photo: FamilyAlbumPhoto
+): Promise<void> {
+  if (!isFirebaseSessionActive(userId)) {
+    await apiJson(
+      `/api/families/${encodeURIComponent(familyId)}/albums/${encodeURIComponent(photo.id)}`,
+      { method: 'DELETE' }
+    );
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'families', familyId, 'albums', photo.id));
+    const assetPid = photo.cloudinaryPublicId || photo.b2FileId;
+    if (assetPid) {
+      void deleteCloudinaryAsset(assetPid, 'image');
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `families/${familyId}/albums/${photo.id}`);
   }
 }

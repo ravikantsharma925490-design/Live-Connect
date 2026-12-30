@@ -13,6 +13,8 @@ export const CLOUDINARY_SIZE_LIMITS = {
   'chat-photo': 2 * 1024 * 1024, // 2 MB
   'chat-video': 50 * 1024 * 1024, // 50 MB
   'chat-voice-note': 10 * 1024 * 1024, // 10 MB
+  'appeal-doc': 5 * 1024 * 1024, // 5 MB
+  'family-album': 5 * 1024 * 1024, // 5 MB
 } as const;
 
 export type CloudinaryMediaCategory = keyof typeof CLOUDINARY_SIZE_LIMITS;
@@ -22,6 +24,8 @@ export const CLOUDINARY_SIZE_ERROR_MESSAGES = {
   'chat-photo': 'Photo size must be 2 MB or less.',
   'chat-video': 'Video size must be 50 MB or less.',
   'chat-voice-note': 'Voice note size must be 10 MB or less.',
+  'appeal-doc': 'Verification document size must be 5 MB or less.',
+  'family-album': 'Family album photo size must be 5 MB or less.',
 } as const;
 
 export function validateCloudinaryFileSize(
@@ -85,6 +89,10 @@ export function buildCloudinaryFolder(
       return `LiveConnect/chat/videos/${cid}`;
     case 'chat-voice-note':
       return `LiveConnect/chat/voice-notes/${cid}`;
+    case 'appeal-doc':
+      return `LiveConnect/appeals/${uid}`;
+    case 'family-album':
+      return `LiveConnect/family/albums/${cid}`;
     default:
       return `LiveConnect/chat/general/${cid}`;
   }
@@ -107,6 +115,7 @@ function resolveExtensionFromMime(mimeType: string, category: CloudinaryMediaCat
   if (t.includes('webp')) return 'webp';
   if (t.includes('png')) return 'png';
   if (t.includes('gif')) return 'gif';
+  if (t.includes('pdf')) return 'pdf';
   if (t.includes('jpeg') || t.includes('jpg')) return 'jpg';
   if (t.includes('mp3') || t.includes('mpeg')) return 'mp3';
   if (t.includes('webm')) return 'webm';
@@ -134,7 +143,7 @@ export async function uploadBufferToCloudinary(options: {
   }
 
   const folder = buildCloudinaryFolder(category, userId, conversationId);
-  const resourceType = category === 'chat-video' ? 'video' : category === 'chat-voice-note' ? 'raw' : 'image';
+  const resourceType = category === 'chat-video' ? 'video' : (category === 'chat-voice-note' || (category === 'appeal-doc' && mimeType.includes('pdf'))) ? 'raw' : 'image';
   const ext = resolveExtensionFromMime(mimeType, category);
   const fileId = `${category}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}.${ext}`;
 

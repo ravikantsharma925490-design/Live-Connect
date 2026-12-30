@@ -23,6 +23,8 @@ import {
   DbUserRow,
   DbProfileRow,
   isAccountHiddenStatus,
+  isAccountDeleted,
+  recordDeletedAccountTombstone,
 } from './db';
 import { maskPhoneNumber } from './friendsHelpers';
 import {
@@ -39,7 +41,11 @@ import {
   fsRestSetOrPatchDoc,
   fsRestDeleteDoc,
 } from './firestoreRest';
-import { getCloudinaryStorageUsage, CloudinaryStorageUsage } from './cloudinaryService';
+import {
+  getCloudinaryStorageUsage,
+  CloudinaryStorageUsage,
+  deleteAssetFromCloudinary,
+} from './cloudinaryService';
 import { getB2StorageUsage, B2StorageUsage } from './b2Service';
 
 export interface FirebaseJwtClaims {
@@ -501,6 +507,8 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null, force = 
   if (!force && Date.now() - lastFsSnapshotSyncAt < FS_SNAPSHOT_SYNC_TTL_MS) return;
   try {
     const [
+      fsDeletedAccounts,
+      fsAdmins,
       fsProfiles,
       fsFamilies,
       fsUserReports,
@@ -514,8 +522,10 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null, force = 
       fsTickets,
       fsAnnouncements,
     ] = await Promise.all([
+      fsRestListAllCollection(idToken, 'deleted_accounts', 1000),
+      fsRestListAllCollection(idToken, 'admins', 200),
       fsRestListAllCollection(idToken, 'public_profiles', 2000),
-      fsRestListCollection(idToken, 'families', 250),
+      fsRestListAllCollection(idToken, 'families', 500),
       fsRestListCollection(idToken, 'user_reports', 250),
       fsRestListCollection(idToken, 'problem_reports', 200),
       fsRestListCollection(idToken, 'appeals', 250),
@@ -531,10 +541,32 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null, force = 
 
     const nowIso = new Date().toISOString();
 
+    const deletedUids = new Set<string>();
+    for (const del of fsDeletedAccounts) {
+      const d = del.data || {};
+      const uid = String(d.userId || del.id);
+      if (!uid) continue;
+      deletedUids.add(uid);
+      if (!isAccountDeleted(uid)) {
+        recordDeletedAccountTombstone({
+          userId: uid,
+          email: null,
+          deletedBy: String(d.deletedBy || 'admin'),
+          reason: typeof d.reason === 'string' ? d.reason : 'deleted_sync',
+          deletedAt: typeof d.deletedAt === 'string' ? d.deletedAt : nowIso,
+        });
+      }
+      if (findUserById(uid) || getProfileById(uid)) {
+        try {
+          deleteAccountCompletely(uid, false);
+        } catch {}
+      }
+    }
+
     for (const p of fsProfiles) {
       const d = p.data;
       const uid = String(d.id || p.id);
-      if (!uid) continue;
+      if (!uid || deletedUids.has(uid) || isAccountDeleted(uid)) continue;
       const createdAt = typeof d.createdAt === 'string' ? d.createdAt : nowIso;
       const updatedAt = typeof d.updatedAt === 'string' ? d.updatedAt : nowIso;
       const lastSeen = typeof d.lastSeen === 'string' ? d.lastSeen : updatedAt;
@@ -579,6 +611,30 @@ async function syncFirestoreSnapshotIfAvailable(idToken: string | null, force = 
         );
       } else if (d.isVerified !== undefined && !existingProf.is_verified && d.isVerified) {
         db.prepare('UPDATE profiles SET is_verified = 1 WHERE id = ?').run(uid);
+      }
+    }
+
+    for (const adm of fsAdmins) {
+      const d = adm.data || {};
+      const uid = String(d.id || d.uid || adm.id);
+      const roleVal = String(d.role || '').trim();
+      if (!uid || deletedUids.has(uid) || isAccountDeleted(uid)) continue;
+      if (!['super_admin', 'moderator', 'support'].includes(roleVal)) continue;
+      const legacyRole = roleVal === 'super_admin' ? 'admin' : roleVal === 'moderator' ? 'moderator' : 'user';
+      const email = typeof d.email === 'string' && d.email.trim() ? d.email.trim().toLowerCase() : null;
+      const existing = findUserById(uid);
+      if (existing) {
+        db.prepare('UPDATE users SET admin_role = ?, role = ?, updated_at = ? WHERE id = ?').run(
+          roleVal,
+          legacyRole,
+          nowIso,
+          uid
+        );
+      } else if (email) {
+        db.prepare(`
+          INSERT OR IGNORE INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, created_at, updated_at)
+          VALUES (?, ?, NULL, 1, '{}', ?, ?, ?, ?, ?)
+        `).run(uid, email, legacyRole, roleVal, nowIso, nowIso, nowIso);
       }
     }
 
@@ -1284,9 +1340,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
 
   function readRetentionDaysSafe(): number {
     const raw = String(process.env.CLOUD_MEDIA_RETENTION_DAYS ?? '').trim();
-    if (!raw) return 30;
+    if (!raw) return 0;
     const parsed = Number(raw);
-    if (!Number.isFinite(parsed) || parsed < 0) return 30;
+    if (!Number.isFinite(parsed) || parsed < 0) return 0;
     return Math.floor(parsed);
   }
 
@@ -1926,10 +1982,25 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         reason,
       });
 
+      const fbUid = getCallerFirestoreUid(req);
+      const deletedNow = new Date().toISOString();
       deleteAccountCompletely(userId, false);
+      recordDeletedAccountTombstone({
+        userId,
+        email: target.email || null,
+        deletedBy: adminId,
+        reason: reason.slice(0, 300),
+        deletedAt: deletedNow,
+      });
       deps.invalidateTokenCachesForUser(userId);
 
-      await Promise.all([
+      await Promise.allSettled([
+        fsRestSetOrPatchDoc(idToken, `deleted_accounts/${userId}`, {
+          userId,
+          deletedBy: fbUid,
+          reason: reason.slice(0, 300),
+          deletedAt: deletedNow,
+        }),
         fsRestDeleteDoc(idToken, `public_profiles/${userId}`),
         fsRestDeleteDoc(idToken, `users/${userId}/private/info`),
         prof?.username ? fsRestDeleteDoc(idToken, `usernames/${prof.username.toLowerCase()}`) : Promise.resolve(false),
@@ -2049,8 +2120,21 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           } else if (cleanAction === 'delete') {
             const prof = getProfileById(uid);
             deleteAccountCompletely(uid, false);
+            recordDeletedAccountTombstone({
+              userId: uid,
+              email: target.email || null,
+              deletedBy: adminId,
+              reason: cleanReason.slice(0, 300),
+              deletedAt: nowIso,
+            });
             deps.invalidateTokenCachesForUser(uid);
-            await Promise.all([
+            await Promise.allSettled([
+              fsRestSetOrPatchDoc(idToken, `deleted_accounts/${uid}`, {
+                userId: uid,
+                deletedBy: fbUid,
+                reason: cleanReason.slice(0, 300),
+                deletedAt: nowIso,
+              }),
               fsRestDeleteDoc(idToken, `public_profiles/${uid}`),
               fsRestDeleteDoc(idToken, `users/${uid}/private/info`),
               prof?.username
@@ -2446,6 +2530,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         { updateMask: ['status', 'adminId', 'adminNote', 'updatedAt'] }
       );
 
+      const fbUid = getCallerFirestoreUid(req);
       let moderationResult: any = null;
       let messageDeleted = false;
 
@@ -2474,33 +2559,100 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           db.prepare('DELETE FROM messages WHERE id = ?').run(msgId);
           messageDeleted = true;
         }
+        const delReason = adminNote || `Deleted reported message ${msgId}`;
         writeAuditLog({
           adminId,
           targetUserId: report.reported_user_id,
           action: 'report_delete_message',
-          reason: adminNote || `Deleted reported message ${msgId}`,
+          reason: delReason,
           details: { reportId, msgId, familyId: report.family_id || null },
+        });
+        mirrorAuditLogToFirestore(idToken, fbUid, {
+          targetUserId: report.reported_user_id,
+          action: 'report_delete_message',
+          reason: delReason,
         });
       } else if (action === 'warn_user' || action === 'suspend_user' || action === 'ban_user') {
         const mappedAction =
           action === 'warn_user' ? 'warn' : action === 'suspend_user' ? 'suspend' : 'permanent_ban';
+        const modReason = adminNote || `Action taken from safety report (${report.category})`;
         moderationResult = await executeModerationAction({
           adminId,
           targetUserId: report.reported_user_id,
           action: mappedAction,
-          reason: adminNote || `Action taken from safety report (${report.category})`,
+          reason: modReason,
           ruleBroken: 'community_guidelines',
           durationDays: durationDays ? Number(durationDays) : 7,
           onStatusUpdated: deps.onStatusUpdated,
         });
         deps.invalidateTokenCachesForUser(report.reported_user_id);
+
+        await fsRestSetOrPatchDoc(
+          idToken,
+          `users/${report.reported_user_id}/private/info`,
+          {
+            status: moderationResult.statusApplied,
+            strikeCount: moderationResult.strikeCount,
+            banReason: moderationResult.user.ban_reason || '',
+            ruleBroken: moderationResult.user.rule_broken || '',
+            banUntil: moderationResult.user.ban_until || '',
+            bannedUntil: moderationResult.user.ban_until || '',
+            updatedAt: nowIso,
+          },
+          {
+            updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil', 'updatedAt'],
+          }
+        );
+        if (moderationResult.banId) {
+          const bRow = db.prepare('SELECT * FROM bans WHERE id = ? LIMIT 1').get(moderationResult.banId) as any;
+          if (bRow) {
+            mirrorBanToFirestore(idToken, fbUid, {
+              id: bRow.id,
+              userId: report.reported_user_id,
+              actionType: bRow.action_type,
+              statusApplied: bRow.status_applied,
+              reason: bRow.reason,
+              ruleBroken: bRow.rule_broken,
+              strikeNumber: bRow.strike_number,
+              banUntil: bRow.ban_until,
+              isActive: Boolean(bRow.is_active),
+            });
+          }
+        }
+        if (mappedAction === 'warn') {
+          const latestWarn = db
+            .prepare('SELECT * FROM user_warnings WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+            .get(report.reported_user_id) as any;
+          if (latestWarn) {
+            mirrorWarningToFirestore(idToken, fbUid, {
+              id: latestWarn.id,
+              userId: report.reported_user_id,
+              reason: latestWarn.reason,
+              ruleBroken: latestWarn.rule_broken,
+              acknowledged: Boolean(latestWarn.acknowledged),
+              createdAt: latestWarn.created_at,
+            });
+          }
+        }
+        mirrorAuditLogToFirestore(idToken, fbUid, {
+          targetUserId: report.reported_user_id,
+          action: mappedAction === 'permanent_ban' ? 'ban' : mappedAction,
+          reason: modReason,
+        });
       } else {
+        const resAction = action === 'reject' ? 'report_rejected' : 'report_resolved';
+        const resReason = adminNote || `Report ${reportId} marked ${nextStatus}`;
         writeAuditLog({
           adminId,
           targetUserId: report.reported_user_id,
-          action: action === 'reject' ? 'report_rejected' : 'report_resolved',
-          reason: adminNote || `Report ${reportId} marked ${nextStatus}`,
+          action: resAction,
+          reason: resReason,
           details: { reportId, category: report.category },
+        });
+        mirrorAuditLogToFirestore(idToken, fbUid, {
+          targetUserId: report.reported_user_id,
+          action: resAction,
+          reason: resReason,
         });
       }
 
@@ -2522,7 +2674,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.get('/families', requireRoles('super_admin'), async (req, res) => {
     try {
       const idToken = (req as any).firebaseIdToken as string | null;
-      await syncFirestoreSnapshotIfAvailable(idToken);
+      await syncFirestoreSnapshotIfAvailable(idToken, true);
 
       const q = String(req.query.q || '').trim().toLowerCase();
       const rows = db
@@ -2756,6 +2908,11 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         reason: cleanReason,
         details: { familyId, familyName: fam.name },
       });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: fam.owner_id || familyId,
+        action: nextSuspended ? 'suspend_family' : 'unsuspend_family',
+        reason: cleanReason,
+      });
 
       return res.json({ success: true, isSuspended: nextSuspended });
     } catch (err: any) {
@@ -2775,6 +2932,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       const members = db
         .prepare('SELECT user_id FROM family_members WHERE family_id = ?')
         .all(familyId) as Array<{ user_id: string }>;
+      const albumAssets = db
+        .prepare('SELECT cloudinary_public_id, b2_file_id FROM family_albums WHERE family_id = ?')
+        .all(familyId) as Array<{ cloudinary_public_id: string | null; b2_file_id: string | null }>;
 
       db.exec('BEGIN');
       try {
@@ -2783,6 +2943,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         db.prepare('DELETE FROM family_messages WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM family_requests WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM family_invites WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_polls WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_events WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_lists WHERE family_id = ?').run(familyId);
+        db.prepare('DELETE FROM family_albums WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM family_members WHERE family_id = ?').run(familyId);
         db.prepare('DELETE FROM families WHERE id = ?').run(familyId);
         db.exec('COMMIT');
@@ -2791,20 +2955,39 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         throw e;
       }
 
+      for (const asset of albumAssets) {
+        const pid = asset.cloudinary_public_id || asset.b2_file_id;
+        if (pid) deleteAssetFromCloudinary(pid, 'image').catch(() => {});
+      }
+
       if (fam.invite_code) {
         await fsRestDeleteDoc(idToken, `family_invite_links/${fam.invite_code}`);
       }
       await Promise.all(
         members.slice(0, 50).map((m) => fsRestDeleteDoc(idToken, `users/${m.user_id}/family_memberships/${familyId}`))
       );
+      if (idToken) {
+        for (const sub of ['members', 'requests', 'messages', 'polls', 'events', 'lists', 'albums']) {
+          const docs = await fsRestListAllCollection(idToken, `families/${familyId}/${sub}`, 200).catch(() => []);
+          await Promise.allSettled(
+            docs.map((item) => fsRestDeleteDoc(idToken, `families/${familyId}/${sub}/${item.id}`))
+          );
+        }
+      }
       await fsRestDeleteDoc(idToken, `families/${familyId}`);
 
+      const delReason = String(req.body?.reason || `Deleted Family "${fam.name}"`);
       writeAuditLog({
         adminId,
         targetUserId: fam.owner_id || familyId,
         action: 'delete_family',
-        reason: String(req.body?.reason || `Deleted Family "${fam.name}"`),
+        reason: delReason,
         details: { familyId, familyName: fam.name },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: fam.owner_id || familyId,
+        action: 'delete_family',
+        reason: delReason,
       });
 
       return res.json({ success: true });
@@ -2858,12 +3041,18 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         ),
       ]);
 
+      const remReason = `Removed user from Family "${fam.name}"`;
       writeAuditLog({
         adminId,
         targetUserId: userId,
         action: 'family_remove_member',
-        reason: `Removed user from Family "${fam.name}"`,
+        reason: remReason,
         details: { familyId },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: userId,
+        action: 'family_remove_member',
+        reason: remReason,
       });
 
       return res.json({ success: true, memberCount: cnt });
@@ -2951,12 +3140,18 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           : Promise.resolve(false),
       ]);
 
+      const transferReason = `Transferred ownership of "${fam.name}" to ${targetMember.display_name || newOwnerId}`;
       writeAuditLog({
         adminId,
         targetUserId: newOwnerId,
         action: 'family_transfer_owner',
-        reason: `Transferred ownership of "${fam.name}" to ${targetMember.display_name || newOwnerId}`,
+        reason: transferReason,
         details: { familyId, previousOwnerId: prevOwnerId, newOwnerId },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: newOwnerId,
+        action: 'family_transfer_owner',
+        reason: transferReason,
       });
 
       return res.json({ success: true, ownerId: newOwnerId });
@@ -3120,6 +3315,11 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         action: isEnabled ? 'maintenance_enabled' : 'maintenance_disabled',
         reason: cleanMessage,
       });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'system_maintenance',
+        action: isEnabled ? 'maintenance_enabled' : 'maintenance_disabled',
+        reason: cleanMessage,
+      });
 
       return res.json({ success: true, maintenanceMode: isEnabled, maintenanceMessage: cleanMessage });
     } catch (err: any) {
@@ -3137,14 +3337,20 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
 
       await syncAppConfigToFirestore(idToken, adminId);
 
+      const offReason = isEnabled
+        ? 'Enabled Official Chat access for Moderators'
+        : 'Disabled Official Chat access for Moderators';
       writeAuditLog({
         adminId,
         targetUserId: 'official_chat',
         action: 'official_chat_access_updated',
-        reason: isEnabled
-          ? 'Enabled Official Chat access for Moderators'
-          : 'Disabled Official Chat access for Moderators',
+        reason: offReason,
         details: { officialChatModeratorsEnabled: isEnabled },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'official_chat',
+        action: 'official_chat_access_updated',
+        reason: offReason,
       });
 
       return res.json({ success: true, officialChatModeratorsEnabled: isEnabled });
@@ -3165,12 +3371,18 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       setAppSetting('social_media_handles', JSON.stringify(validation.handles), adminId);
       await syncAppConfigToFirestore(idToken, adminId);
 
+      const shReason = `Updated ${validation.handles.length} social media handle(s)`;
       writeAuditLog({
         adminId,
         targetUserId: 'social_media_handles',
         action: 'update_social_handles',
-        reason: `Updated ${validation.handles.length} social media handle(s)`,
+        reason: shReason,
         details: { handles: validation.handles.map((h) => ({ id: h.id, name: h.name, url: h.url, enabled: h.enabled })) },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'social_media_handles',
+        action: 'update_social_handles',
+        reason: shReason,
       });
 
       return res.json({ success: true, socialMediaHandles: validation.handles });
@@ -3195,12 +3407,18 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
 
       await syncAppConfigToFirestore(idToken, adminId);
 
+      const warnCfgReason = `Auto-${nextAction} after ${nextThreshold} warnings`;
       writeAuditLog({
         adminId,
         targetUserId: 'system_settings',
         action: 'update_warning_settings',
-        reason: `Auto-${nextAction} after ${nextThreshold} warnings`,
+        reason: warnCfgReason,
         details: { nextThreshold, nextAction, nextDays },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'system_settings',
+        action: 'update_warning_settings',
+        reason: warnCfgReason,
       });
 
       return res.json({
@@ -3295,8 +3513,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         { updateMask: ['status', 'adminNote', 'updatedAt'] }
       );
 
+      const fbUid = getCallerFirestoreUid(req);
       if (decision === 'approved') {
-        await executeModerationAction({
+        const restoreRes = await executeModerationAction({
           adminId,
           targetUserId: appeal.user_id,
           action: 'restore',
@@ -3310,6 +3529,27 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           { status: 'active', banReason: '', banUntil: '', bannedUntil: '', restoredNoticePending: true, updatedAt: nowIso },
           { updateMask: ['status', 'banReason', 'banUntil', 'bannedUntil', 'restoredNoticePending', 'updatedAt'] }
         );
+        if (restoreRes.banId) {
+          const bRow = db.prepare('SELECT * FROM bans WHERE id = ? LIMIT 1').get(restoreRes.banId) as any;
+          if (bRow) {
+            mirrorBanToFirestore(idToken, fbUid, {
+              id: bRow.id,
+              userId: appeal.user_id,
+              actionType: bRow.action_type,
+              statusApplied: bRow.status_applied,
+              reason: bRow.reason,
+              ruleBroken: bRow.rule_broken,
+              strikeNumber: bRow.strike_number,
+              banUntil: bRow.ban_until,
+              isActive: Boolean(bRow.is_active),
+            });
+          }
+        }
+        mirrorAuditLogToFirestore(idToken, fbUid, {
+          targetUserId: appeal.user_id,
+          action: 'restore',
+          reason: adminNote,
+        });
       } else {
         writeAuditLog({
           adminId,
@@ -3317,6 +3557,11 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           action: 'appeal_rejected',
           reason: adminNote,
           details: { appealId },
+        });
+        mirrorAuditLogToFirestore(idToken, fbUid, {
+          targetUserId: appeal.user_id,
+          action: 'appeal_rejected',
+          reason: adminNote,
         });
       }
 
@@ -3595,6 +3840,11 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           estimatedRecipients: initialEstimate,
         },
       });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'official_chat',
+        action: 'official_chat_sent',
+        reason: previewText.slice(0, 180),
+      });
 
       // Fan out push/in-app notifications asynchronously in batches so admin request never blocks
       setImmediate(() => {
@@ -3639,14 +3889,20 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       // Delete Firestore document so it vanishes immediately for all users
       await fsRestDeleteDoc(idToken, `official_messages/${messageId}`);
 
+      const delOfficialReason = existing.text
+        ? `Deleted official message: "${String(existing.text).slice(0, 120)}"`
+        : 'Deleted official image message for everyone';
       writeAuditLog({
         adminId: adminRow.id,
         targetUserId: 'official_chat',
         action: 'official_chat_deleted',
-        reason: existing.text
-          ? `Deleted official message: "${String(existing.text).slice(0, 120)}"`
-          : 'Deleted official image message for everyone',
+        reason: delOfficialReason,
         details: { messageId },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'official_chat',
+        action: 'official_chat_deleted',
+        reason: delOfficialReason,
       });
 
       return res.json({ success: true, messageId });
@@ -3658,8 +3914,39 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // ------------------------------------------------------------------
   // FEATURE 12: BANNED WORDS FILTER (Super Admin)
   // ------------------------------------------------------------------
-  router.get('/banned-words', requireRoles('super_admin'), (_req, res) => {
-    return res.json({ words: listBannedWords() });
+  router.get('/banned-words', requireRoles('super_admin'), async (req, res) => {
+    try {
+      const idToken = (req as any).firebaseIdToken as string | null;
+      if (idToken && idToken.split('.').length === 3) {
+        const fsWords = await fsRestListAllCollection(idToken, 'banned_words', 250).catch(() => []);
+        const nowIso = new Date().toISOString();
+        for (const item of fsWords) {
+          const d = item.data || {};
+          const wid = String(d.id || item.id);
+          const word = String(d.word || '').trim().slice(0, 80);
+          if (!wid || word.length < 2) continue;
+          const wordLower = String(d.wordLower || word.toLowerCase()).trim().toLowerCase();
+          const mode = d.matchMode === 'exact' ? 'exact' : 'substring';
+          const act = d.action === 'flag' ? 'flag' : 'block';
+          db.prepare(
+            `INSERT OR IGNORE INTO banned_words (id, word, word_lower, match_mode, action, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            wid,
+            word,
+            wordLower,
+            mode,
+            act,
+            typeof d.createdBy === 'string' ? d.createdBy : 'firestore_sync',
+            typeof d.createdAt === 'string' ? d.createdAt : nowIso,
+            typeof d.updatedAt === 'string' ? d.updatedAt : nowIso
+          );
+        }
+      }
+      return res.json({ words: listBannedWords() });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load banned words' });
+    }
   });
 
   router.post('/banned-words', requireRoles('super_admin'), async (req, res) => {
@@ -3698,11 +3985,17 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         updatedAt: nowIso,
       });
 
+      const addBwReason = `Added blocked word "${cleanWord}" (${mode}, ${act})`;
       writeAuditLog({
         adminId,
         targetUserId: 'banned_words',
         action: 'banned_word_added',
-        reason: `Added blocked word "${cleanWord}" (${mode}, ${act})`,
+        reason: addBwReason,
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'banned_words',
+        action: 'banned_word_added',
+        reason: addBwReason,
       });
 
       return res.json({ success: true, word: db.prepare('SELECT * FROM banned_words WHERE id = ?').get(id) });
@@ -3745,11 +4038,17 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         updatedAt: nowIso,
       });
 
+      const updBwReason = `Updated blocked word "${cleanWord}" (${mode}, ${act})`;
       writeAuditLog({
         adminId,
         targetUserId: 'banned_words',
         action: 'banned_word_updated',
-        reason: `Updated blocked word "${cleanWord}" (${mode}, ${act})`,
+        reason: updBwReason,
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'banned_words',
+        action: 'banned_word_updated',
+        reason: updBwReason,
       });
 
       return res.json({ success: true, word: db.prepare('SELECT * FROM banned_words WHERE id = ?').get(wordId) });
@@ -3770,11 +4069,17 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       db.prepare('DELETE FROM banned_words WHERE id = ?').run(wordId);
       await fsRestDeleteDoc(idToken, `banned_words/${wordId}`);
 
+      const delBwReason = `Removed blocked word "${existing.word}"`;
       writeAuditLog({
         adminId,
         targetUserId: 'banned_words',
         action: 'banned_word_removed',
-        reason: `Removed blocked word "${existing.word}"`,
+        reason: delBwReason,
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: 'banned_words',
+        action: 'banned_word_removed',
+        reason: delBwReason,
       });
 
       return res.json({ success: true });
@@ -3786,7 +4091,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // ------------------------------------------------------------------
   // FEATURE 13: ADMIN ROLES MANAGEMENT (Super Admin only)
   // ------------------------------------------------------------------
-  router.get('/roles', requireRoles('super_admin'), (_req, res) => {
+  router.get('/roles', requireRoles('super_admin'), async (req, res) => {
+    const idToken = (req as any).firebaseIdToken as string | null;
+    await syncFirestoreSnapshotIfAvailable(idToken, true);
     const staff = db
       .prepare(`
         SELECT u.id, u.email, u.role, u.admin_role, u.is_verified, u.created_at,
@@ -3855,23 +4162,31 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         await fsRestDeleteDoc(idToken, `admins/${target.id}`);
       } else {
         await fsRestSetOrPatchDoc(idToken, `admins/${target.id}`, {
+          id: target.id,
           uid: target.id,
           email: target.email,
           role: nextAdminRole,
-          assignedBy: adminId,
+          assignedBy: getCallerFirestoreUid(req),
           updatedAt: nowIso,
         });
       }
 
+      const roleAction = nextAdminRole === 'none' ? 'admin_role_removed' : 'admin_role_assigned';
+      const roleReason =
+        nextAdminRole === 'none'
+          ? `Removed admin access from ${target.email}`
+          : `Assigned role "${nextAdminRole}" to ${target.email}`;
       writeAuditLog({
         adminId,
         targetUserId: target.id,
-        action: nextAdminRole === 'none' ? 'admin_role_removed' : 'admin_role_assigned',
-        reason:
-          nextAdminRole === 'none'
-            ? `Removed admin access from ${target.email}`
-            : `Assigned role "${nextAdminRole}" to ${target.email}`,
+        action: roleAction,
+        reason: roleReason,
         details: { nextAdminRole },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: target.id,
+        action: roleAction,
+        reason: roleReason,
       });
 
       return res.json({ success: true, userId: target.id, adminRole: nextAdminRole });
@@ -3898,20 +4213,44 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         `)
         .all() as any[];
 
-      const tickets = rows
-        .filter((t) => statusFilter === 'all' || t.status === statusFilter)
-        .map((t) => {
-          const replies = db
-            .prepare('SELECT * FROM support_ticket_replies WHERE ticket_id = ? ORDER BY created_at ASC')
-            .all(t.id);
-          return {
-            ...t,
-            username: t.live_username || t.username || 'user',
-            display_name: t.live_display_name || t.display_name || t.user_email || 'User',
-            is_verified: Boolean(t.is_verified),
-            replies,
-          };
-        });
+      const filteredRows = rows.filter((t) => statusFilter === 'all' || t.status === statusFilter);
+      if (idToken && idToken.split('.').length === 3 && filteredRows.length > 0) {
+        await Promise.all(
+          filteredRows.slice(0, 40).map(async (t) => {
+            const fsReplies = await fsRestListCollection(idToken, `support_tickets/${t.id}/replies`, 50).catch(() => []);
+            for (const r of fsReplies) {
+              const d = r.data || {};
+              const rid = String(d.id || r.id);
+              if (!rid || !d.message) continue;
+              db.prepare(`
+                INSERT OR IGNORE INTO support_ticket_replies (id, ticket_id, sender_id, sender_role, sender_name, message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+              `).run(
+                rid,
+                t.id,
+                String(d.senderId || 'admin'),
+                String(d.senderRole || 'admin'),
+                String(d.senderName || 'LiveConnect Support'),
+                String(d.message),
+                typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString()
+              );
+            }
+          })
+        );
+      }
+
+      const tickets = filteredRows.map((t) => {
+        const replies = db
+          .prepare('SELECT * FROM support_ticket_replies WHERE ticket_id = ? ORDER BY created_at ASC')
+          .all(t.id);
+        return {
+          ...t,
+          username: t.live_username || t.username || 'user',
+          display_name: t.live_display_name || t.display_name || t.user_email || 'User',
+          is_verified: Boolean(t.is_verified),
+          replies,
+        };
+      });
 
       return res.json({ tickets });
     } catch (err: any) {
@@ -3924,6 +4263,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       const adminRow = (req as any).adminUserRow as DbUserRow;
       const adminRole = (req as any).adminRole as AdminPanelRole;
       const idToken = (req as any).firebaseIdToken as string | null;
+      const fbUid = getCallerFirestoreUid(req);
       const { ticketId } = req.params;
       const { message, closeTicket } = req.body || {};
 
@@ -3934,6 +4274,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       if (!cleanMsg) return res.status(400).json({ error: 'Reply message is required.' });
 
       const replyId = `trep_${generateId().replace(/-/g, '').slice(0, 18)}`;
+      const notifId = `notif_sup_${generateId().replace(/-/g, '').slice(0, 16)}`;
       const nowIso = new Date().toISOString();
       const senderName = adminRole === 'super_admin' ? 'LiveConnect Admin' : 'LiveConnect Support';
 
@@ -3953,7 +4294,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at)
         VALUES (?, ?, ?, 'support_reply', ?, ?, ?, ?, 0, ?)
       `).run(
-        `notif_sup_${generateId().replace(/-/g, '').slice(0, 16)}`,
+        notifId,
         ticket.user_id,
         adminRow.id,
         `Support Reply: ${ticket.subject}`,
@@ -3963,26 +4304,59 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         nowIso
       );
 
-      await fsRestSetOrPatchDoc(
-        idToken,
-        `support_tickets/${ticketId}/replies/${replyId}`,
-        {
-          id: replyId,
-          ticketId,
-          senderId: adminRow.id,
-          senderRole: 'admin',
-          senderName,
-          message: cleanMsg,
-          createdAt: nowIso,
-        }
-      );
+      await Promise.all([
+        fsRestSetOrPatchDoc(
+          idToken,
+          `support_tickets/${ticketId}/replies/${replyId}`,
+          {
+            id: replyId,
+            ticketId,
+            senderId: fbUid,
+            senderRole: 'admin',
+            senderName,
+            message: cleanMsg,
+            createdAt: nowIso,
+          },
+          { timestampKeys: [] }
+        ),
+        fsRestSetOrPatchDoc(
+          idToken,
+          `support_tickets/${ticketId}`,
+          { status: nextStatus, updatedAt: nowIso },
+          { updateMask: ['status', 'updatedAt'], timestampKeys: [] }
+        ),
+        fsRestSetOrPatchDoc(
+          idToken,
+          `users/${ticket.user_id}/notifications/${notifId}`,
+          {
+            id: notifId,
+            userId: ticket.user_id,
+            actorId: fbUid,
+            actorDisplayName: senderName,
+            actorUsername: 'support',
+            actorAvatarUrl: '/icon.svg',
+            type: 'support_reply',
+            title: `Support Reply: ${ticket.subject}`,
+            message: cleanMsg.slice(0, 500),
+            referenceId: ticketId,
+            isRead: false,
+          },
+          { serverTimestampKeys: ['createdAt'] }
+        ),
+      ]);
 
+      const supReason = `Replied to support ticket "${ticket.subject}"`;
       writeAuditLog({
         adminId: adminRow.id,
         targetUserId: ticket.user_id,
         action: 'support_ticket_reply',
-        reason: `Replied to support ticket "${ticket.subject}"`,
+        reason: supReason,
         details: { ticketId, closed: Boolean(closeTicket) },
+      });
+      mirrorAuditLogToFirestore(idToken, fbUid, {
+        targetUserId: ticket.user_id,
+        action: 'support_ticket_reply',
+        reason: supReason,
       });
 
       const replies = db
@@ -4018,15 +4392,22 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         idToken,
         `support_tickets/${ticketId}`,
         { status, updatedAt: nowIso },
-        { updateMask: ['status', 'updatedAt'] }
+        { updateMask: ['status', 'updatedAt'], timestampKeys: [] }
       );
 
+      const tktAction = status === 'closed' ? 'support_ticket_closed' : 'support_ticket_reopened';
+      const tktReason = `Marked ticket "${ticket.subject}" as ${status}`;
       writeAuditLog({
         adminId,
         targetUserId: ticket.user_id,
-        action: status === 'closed' ? 'support_ticket_closed' : 'support_ticket_reopened',
-        reason: `Marked ticket "${ticket.subject}" as ${status}`,
+        action: tktAction,
+        reason: tktReason,
         details: { ticketId },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: ticket.user_id,
+        action: tktAction,
+        reason: tktReason,
       });
 
       return res.json({ success: true, status });
@@ -4211,12 +4592,18 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         idToken,
       });
 
+      const appReason = `Approved verification request from ${reqRow.full_name}`;
       writeAuditLog({
         adminId,
         targetUserId: reqRow.user_id,
         action: 'verification_request_approved',
-        reason: `Approved verification request from ${reqRow.full_name}`,
+        reason: appReason,
         details: { requestId, fullName: reqRow.full_name },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: reqRow.user_id,
+        action: 'verification_request_approved',
+        reason: appReason,
       });
 
       return res.json({ success: true, status: 'approved', userId: reqRow.user_id });
@@ -4274,12 +4661,18 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         idToken,
       });
 
+      const rejReason = rejectionReason || `Rejected verification request from ${reqRow.full_name}`;
       writeAuditLog({
         adminId,
         targetUserId: reqRow.user_id,
         action: 'verification_request_rejected',
-        reason: rejectionReason || `Rejected verification request from ${reqRow.full_name}`,
+        reason: rejReason,
         details: { requestId, fullName: reqRow.full_name, rejectionReason },
+      });
+      mirrorAuditLogToFirestore(idToken, getCallerFirestoreUid(req), {
+        targetUserId: reqRow.user_id,
+        action: 'verification_request_rejected',
+        reason: rejReason,
       });
 
       return res.json({ success: true, status: 'rejected', rejectionReason });
