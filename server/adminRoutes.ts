@@ -944,7 +944,11 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // Middleware 1: Resolve caller identity and return strict 404 to non-admins
   router.use(async (req, res, next) => {
     try {
-      const bearer = deps.extractBearerToken(req);
+      const rawFbHeader = req.headers['x-firebase-token'];
+      const fbHeaderToken = typeof rawFbHeader === 'string' && rawFbHeader.trim().split('.').length === 3
+        ? rawFbHeader.trim()
+        : null;
+      const bearer = deps.extractBearerToken(req) || fbHeaderToken;
       if (!bearer) {
         return res.status(404).json({ error: 'Not Found' });
       }
@@ -958,6 +962,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           userRow = ensureAdminUserSyncedFromClaims(claims);
         }
       } else {
+        if (fbHeaderToken) {
+          claims = await deps.verifyFirebaseClaims(fbHeaderToken);
+        }
         const uid = await deps.verifyAuthToken(bearer);
         if (uid) userRow = findUserById(uid);
       }
@@ -975,7 +982,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       (req as any).adminUserId = userRow.id;
       (req as any).adminRole = adminRole;
       (req as any).firebaseClaims = claims;
-      (req as any).firebaseIdToken = bearer.split('.').length === 3 ? bearer : null;
+      (req as any).firebaseIdToken = bearer.split('.').length === 3 ? bearer : fbHeaderToken;
       return next();
     } catch {
       return res.status(404).json({ error: 'Not Found' });
@@ -1874,8 +1881,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       await fsRestSetOrPatchDoc(
         idToken,
         `users/${userId}/private/info`,
-        { forceLogoutAfter: nowIso, updatedAt: nowIso },
-        { updateMask: ['forceLogoutAfter', 'updatedAt'] }
+        { forceLogoutAfter: nowIso },
+        { updateMask: ['forceLogoutAfter'], serverTimestampKeys: ['updatedAt'] }
       );
 
       const forceReason = String(req.body?.reason || 'Forced session logout by Super Admin');
@@ -2114,8 +2121,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
             await fsRestSetOrPatchDoc(
               idToken,
               `users/${uid}/private/info`,
-              { forceLogoutAfter: nowIso, updatedAt: nowIso },
-              { updateMask: ['forceLogoutAfter', 'updatedAt'] }
+              { forceLogoutAfter: nowIso },
+              { updateMask: ['forceLogoutAfter'], serverTimestampKeys: ['updatedAt'] }
             );
           } else if (cleanAction === 'delete') {
             const prof = getProfileById(uid);
@@ -2161,10 +2168,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
                 ruleBroken: modRes.user.rule_broken || '',
                 banUntil: modRes.user.ban_until || '',
                 bannedUntil: modRes.user.ban_until || '',
-                updatedAt: nowIso,
               },
               {
-                updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil', 'updatedAt'],
+                updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil'],
+                serverTimestampKeys: ['updatedAt'],
               }
             );
             if (modRes.banId) {
@@ -2260,7 +2267,6 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       deps.invalidateTokenCachesForUser(userId);
 
       // Sync moderation status to Firestore user private doc if possible
-      const nowIso = new Date().toISOString();
       await fsRestSetOrPatchDoc(
         idToken,
         `users/${userId}/private/info`,
@@ -2271,10 +2277,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           ruleBroken: result.user.rule_broken || '',
           banUntil: result.user.ban_until || '',
           bannedUntil: result.user.ban_until || '',
-          updatedAt: nowIso,
         },
         {
-          updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil', 'updatedAt'],
+          updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil'],
+          serverTimestampKeys: ['updatedAt'],
         }
       );
 
@@ -2400,8 +2406,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         fsRestSetOrPatchDoc(
           idToken,
           `users/${warnRow.user_id}/private/info`,
-          { strikeCount: nextStrikes, updatedAt: nowIso },
-          { updateMask: ['strikeCount', 'updatedAt'] }
+          { strikeCount: nextStrikes },
+          { updateMask: ['strikeCount'], serverTimestampKeys: ['updatedAt'] }
         ),
       ]);
 
@@ -2525,9 +2531,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           status: nextStatus === 'rejected' ? 'dismissed' : 'resolved',
           adminId,
           adminNote: adminNote || '',
-          updatedAt: nowIso,
         },
-        { updateMask: ['status', 'adminId', 'adminNote', 'updatedAt'] }
+        { updateMask: ['status', 'adminId', 'adminNote'], serverTimestampKeys: ['updatedAt'] }
       );
 
       const fbUid = getCallerFirestoreUid(req);
@@ -2597,10 +2602,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
             ruleBroken: moderationResult.user.rule_broken || '',
             banUntil: moderationResult.user.ban_until || '',
             bannedUntil: moderationResult.user.ban_until || '',
-            updatedAt: nowIso,
           },
           {
-            updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil', 'updatedAt'],
+            updateMask: ['status', 'strikeCount', 'banReason', 'ruleBroken', 'banUntil', 'bannedUntil'],
+            serverTimestampKeys: ['updatedAt'],
           }
         );
         if (moderationResult.banId) {
@@ -3509,8 +3514,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       await fsRestSetOrPatchDoc(
         idToken,
         `appeals/${appealId}`,
-        { status: decision, adminNote, updatedAt: nowIso },
-        { updateMask: ['status', 'adminNote', 'updatedAt'] }
+        { status: decision, adminNote },
+        { updateMask: ['status', 'adminNote'], serverTimestampKeys: ['updatedAt'] }
       );
 
       const fbUid = getCallerFirestoreUid(req);
@@ -3526,8 +3531,11 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         await fsRestSetOrPatchDoc(
           idToken,
           `users/${appeal.user_id}/private/info`,
-          { status: 'active', banReason: '', banUntil: '', bannedUntil: '', restoredNoticePending: true, updatedAt: nowIso },
-          { updateMask: ['status', 'banReason', 'banUntil', 'bannedUntil', 'restoredNoticePending', 'updatedAt'] }
+          { status: 'active', banReason: '', banUntil: '', bannedUntil: '', restoredNoticePending: true },
+          {
+            updateMask: ['status', 'banReason', 'banUntil', 'bannedUntil', 'restoredNoticePending'],
+            serverTimestampKeys: ['updatedAt'],
+          }
         );
         if (restoreRes.banId) {
           const bRow = db.prepare('SELECT * FROM bans WHERE id = ? LIMIT 1').get(restoreRes.banId) as any;
@@ -3686,7 +3694,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
               isRead: false,
               createdAt,
             },
-            timestampKeys: ['createdAt'],
+              serverTimestampKeys: ['createdAt'],
           };
         });
         await fsRestCommitBatchWrites(idToken, writeOps);
@@ -4764,7 +4772,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
               isRead: false,
               createdAt,
             },
-            timestampKeys: ['createdAt'],
+              serverTimestampKeys: ['createdAt'],
           };
         });
         await fsRestCommitBatchWrites(idToken, writeOps);

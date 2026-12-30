@@ -5,20 +5,43 @@ let cachedFsConfig: { projectId: string; databaseId: string; apiKey?: string } |
 
 export function getFirestoreConfig(): { projectId: string; databaseId: string; apiKey?: string } | null {
   if (cachedFsConfig) return cachedFsConfig;
-  try {
-    const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
-    if (!fs.existsSync(cfgPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    if (!raw?.projectId) return null;
+  const candidates = [
+    path.join(process.cwd(), 'firebase-applet-config.json'),
+    ...(typeof __dirname !== 'undefined'
+      ? [
+          path.resolve(__dirname, 'firebase-applet-config.json'),
+          path.resolve(__dirname, '..', 'firebase-applet-config.json'),
+        ]
+      : []),
+  ];
+  for (const cfgPath of candidates) {
+    try {
+      if (!fs.existsSync(cfgPath)) continue;
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (!raw?.projectId) continue;
+      cachedFsConfig = {
+        projectId: String(raw.projectId),
+        databaseId: String(raw.firestoreDatabaseId || '(default)'),
+        ...(raw.apiKey ? { apiKey: String(raw.apiKey) } : {}),
+      };
+      return cachedFsConfig;
+    } catch {
+      // try next path
+    }
+  }
+  const envProjectId = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (envProjectId) {
     cachedFsConfig = {
-      projectId: String(raw.projectId),
-      databaseId: String(raw.firestoreDatabaseId || '(default)'),
-      ...(raw.apiKey ? { apiKey: String(raw.apiKey) } : {}),
+      projectId: envProjectId,
+      databaseId: (process.env.FIREBASE_DATABASE_ID || process.env.VITE_FIREBASE_DATABASE_ID || '(default)').trim(),
+      ...((process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY || '').trim()
+        ? { apiKey: (process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY || '').trim() }
+        : {}),
     };
     return cachedFsConfig;
-  } catch {
-    return null;
   }
+  console.warn('[FirestoreRest] Missing firebase-applet-config.json and FIREBASE_PROJECT_ID env var — Firestore REST disabled!');
+  return null;
 }
 
 export function fromFsValue(val: any): any {
@@ -95,21 +118,30 @@ export async function fsRestListCollection(
   collectionPath: string,
   pageSize = 200
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!base || !idToken || idToken.split('.').length !== 3) return [];
+  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return [];
   try {
     const cleanPath = collectionPath.replace(/^\/+/, '');
     const resp = await fetch(`${base}/${cleanPath}?pageSize=${Math.min(300, pageSize)}`, {
-      headers: { Authorization: `Bearer ${idToken}` },
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
+      },
     });
-    if (!resp.ok) return [];
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      console.warn(`[FirestoreRest] LIST failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+      return [];
+    }
     const json = (await resp.json()) as { documents?: any[] };
     const docs = Array.isArray(json.documents) ? json.documents : [];
     return docs
       .map((d) => parseFsDoc(d))
       .filter(Boolean)
       .map((d) => ({ id: d!.id, data: d!.data }));
-  } catch {
+  } catch (err: any) {
+    console.warn(`[FirestoreRest] LIST error on ${collectionPath}:`, err?.message || err);
     return [];
   }
 }
@@ -255,8 +287,13 @@ export async function fsRestDeleteDoc(
         ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
       },
     });
+    if (!resp.ok && resp.status !== 404) {
+      const errBody = await resp.text().catch(() => '');
+      console.warn(`[FirestoreRest] DELETE failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+    }
     return resp.ok;
-  } catch {
+  } catch (err: any) {
+    console.warn(`[FirestoreRest] DELETE error on ${docPath}:`, err?.message || err);
     return false;
   }
 }
@@ -333,8 +370,9 @@ export async function fsRestListAllCollection(
   collectionPath: string,
   maxTotal = 5000
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!base || !idToken || idToken.split('.').length !== 3) return [];
+  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return [];
   const cleanPath = collectionPath.replace(/^\/+/, '');
   const results: Array<{ id: string; data: Record<string, any> }> = [];
   let pageToken = '';
@@ -346,9 +384,16 @@ export async function fsRestListAllCollection(
         pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
       }`;
       const resp = await fetch(url, {
-        headers: { Authorization: `Bearer ${idToken}` },
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
+        },
       });
-      if (!resp.ok) break;
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        console.warn(`[FirestoreRest] LIST_ALL failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+        break;
+      }
       const json = (await resp.json()) as { documents?: any[]; nextPageToken?: string };
       const docs = Array.isArray(json.documents) ? json.documents : [];
       for (const d of docs) {
@@ -360,15 +405,20 @@ export async function fsRestListAllCollection(
       if (!json.nextPageToken || docs.length === 0) break;
       pageToken = json.nextPageToken;
     }
-  } catch {
-    // Return partial collected docs on network interruption
+  } catch (err: any) {
+    console.warn(`[FirestoreRest] LIST_ALL error on ${cleanPath}:`, err?.message || err);
   }
   return results;
 }
 
 export async function fsRestCommitBatchWrites(
   idToken: string | null | undefined,
-  ops: Array<{ docPath: string; fields: Record<string, any>; timestampKeys?: string[] }>
+  ops: Array<{
+    docPath: string;
+    fields: Record<string, any>;
+    timestampKeys?: string[];
+    serverTimestampKeys?: string[];
+  }>
 ): Promise<number> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
@@ -384,19 +434,27 @@ export async function fsRestCommitBatchWrites(
     const chunk = ops.slice(i, i + BATCH_SIZE);
     const writes = chunk.map((op) => {
       const cleanPath = op.docPath.replace(/^\/+/, '');
+      const serverTsSet = new Set(op.serverTimestampKeys || []);
       const tsSet = new Set(op.timestampKeys || ['createdAt', 'updatedAt']);
       const fields: Record<string, any> = {};
       for (const [k, v] of Object.entries(op.fields)) {
-        if (v !== undefined) {
+        if (v !== undefined && !serverTsSet.has(k)) {
           fields[k] = toFsValue(v, tsSet, k);
         }
       }
-      return {
+      const writeOp: Record<string, any> = {
         update: {
           name: `${docPrefix}/${cleanPath}`,
           fields,
         },
       };
+      if (serverTsSet.size > 0) {
+        writeOp.updateTransforms = Array.from(serverTsSet).map((fieldPath) => ({
+          fieldPath,
+          setToServerValue: 'REQUEST_TIME',
+        }));
+      }
+      return writeOp;
     });
 
     try {
@@ -405,14 +463,21 @@ export async function fsRestCommitBatchWrites(
         headers: {
           Authorization: `Bearer ${idToken}`,
           'Content-Type': 'application/json',
+          ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
         },
         body: JSON.stringify({ writes }),
       });
       if (resp.ok) {
         succeeded += chunk.length;
+      } else {
+        const errBody = await resp.text().catch(() => '');
+        const samplePath = chunk[0]?.docPath || 'unknown';
+        console.warn(
+          `[FirestoreRest] BATCH_COMMIT failed (${resp.status}) count=${chunk.length} sample=${samplePath}: ${errBody.slice(0, 260)}`
+        );
       }
-    } catch {
-      // Continue remaining batches on single batch error
+    } catch (err: any) {
+      console.warn(`[FirestoreRest] BATCH_COMMIT error count=${chunk.length}:`, err?.message || err);
     }
   }
 

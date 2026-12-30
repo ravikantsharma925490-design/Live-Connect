@@ -130,6 +130,9 @@ function computeUnreadCount(familyId: string, userId: string, lastReadAt: string
 function resolveReqFbToken(req: express.Request, userId?: string): string | undefined {
   const headerTok = (req as any).firebaseAuthToken as string | undefined;
   if (headerTok && headerTok.split('.').length === 3) return headerTok;
+  const rawFbHeader = req.headers['x-firebase-token'];
+  const fbHeaderTok = typeof rawFbHeader === 'string' ? rawFbHeader.trim() : '';
+  if (fbHeaderTok && fbHeaderTok.split('.').length === 3) return fbHeaderTok;
   if (userId) {
     const cached = getCachedUserFirebaseToken(userId)?.idToken;
     if (cached && cached.split('.').length === 3) return cached;
@@ -842,7 +845,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 2. Create Family
-  router.post('/', (req, res) => {
+  router.post('/', async (req, res) => {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
@@ -927,7 +930,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const fbToken = resolveReqFbToken(req, userId);
       if (fbToken) {
-        void fsRestCommitBatchWrites(fbToken, [
+        const committedCount = await fsRestCommitBatchWrites(fbToken, [
           {
             docPath: `families/${familyId}`,
             fields: {
@@ -1021,6 +1024,9 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
             timestampKeys: ['createdAt', 'updatedAt'],
           },
         ]);
+        if (committedCount === 0) {
+          console.warn(`[FamilyCreate] Firestore batch write returned 0 for family ${familyId}`);
+        }
       }
 
       return res.json({

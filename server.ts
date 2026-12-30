@@ -6120,6 +6120,16 @@ app.post('/api/appeals', requireAuth, appealRateLimiter, async (req, res) => {
   }
 });
 
+// Per-boot hydration guards so each user/conversation pulls from Firestore once per deploy/restart
+// even if SQLite already received 1+ new rows before older records were loaded.
+const bootHydratedAppeals = new Set<string>();
+const bootHydratedOfficialChat = new Set<string>();
+const bootHydratedOfficialMessages = { done: false };
+const bootHydratedSupportTickets = new Set<string>();
+const bootHydratedNotifications = new Set<string>();
+const bootHydratedCalls = new Set<string>();
+const bootHydratedConvMessages = new Set<string>();
+
 // Get Current User's Appeals
 app.get('/api/appeals/me', requireAuth, async (req, res) => {
   try {
@@ -6128,34 +6138,33 @@ app.get('/api/appeals/me', requireAuth, async (req, res) => {
       .prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
       .all(userId) as any[];
 
-    if (rows.length === 0) {
-      const fbToken = resolveEffectiveFbToken(req, userId);
-      if (fbToken) {
-        const fsAppeals = await fsRestRunStructuredQuery(fbToken, 'appeals', 'userId', userId, 20).catch(() => []);
-        for (const a of fsAppeals) {
-          const d = a.data || {};
-          const nowStr = new Date().toISOString();
-          db.prepare(`
-            INSERT OR IGNORE INTO appeals (
-              id, user_id, ban_id, reason, verification_doc_url, verification_doc_name,
-              status, admin_note, decision_due_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-          `).run(
-            a.id,
-            userId,
-            d.banId || null,
-            String(d.reason || ''),
-            d.verificationDocUrl || null,
-            String(d.status || 'pending'),
-            d.adminNote || null,
-            d.decisionDueAt || null,
-            String(d.createdAt || nowStr),
-            String(d.updatedAt || d.createdAt || nowStr)
-          );
-        }
-        if (fsAppeals.length > 0) {
-          rows = db.prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at DESC LIMIT 20').all(userId) as any[];
-        }
+    const fbToken = resolveEffectiveFbToken(req, userId);
+    if (fbToken && (rows.length === 0 || !bootHydratedAppeals.has(userId))) {
+      bootHydratedAppeals.add(userId);
+      const fsAppeals = await fsRestRunStructuredQuery(fbToken, 'appeals', 'userId', userId, 20).catch(() => []);
+      for (const a of fsAppeals) {
+        const d = a.data || {};
+        const nowStr = new Date().toISOString();
+        db.prepare(`
+          INSERT OR IGNORE INTO appeals (
+            id, user_id, ban_id, reason, verification_doc_url, verification_doc_name,
+            status, admin_note, decision_due_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+        `).run(
+          a.id,
+          userId,
+          d.banId || null,
+          String(d.reason || ''),
+          d.verificationDocUrl || null,
+          String(d.status || 'pending'),
+          d.adminNote || null,
+          d.decisionDueAt || null,
+          String(d.createdAt || nowStr),
+          String(d.updatedAt || d.createdAt || nowStr)
+        );
+      }
+      if (fsAppeals.length > 0) {
+        rows = db.prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at DESC LIMIT 20').all(userId) as any[];
       }
     }
 
@@ -6528,10 +6537,14 @@ app.get('/api/official-chat', requireAuth, async (req, res) => {
 
     const fbToken = resolveEffectiveFbToken(req, userId);
     if (fbToken) {
+      const needGlobalMsgs = allRows.length === 0 || !bootHydratedOfficialMessages.done;
+      const needUserOfficial = !bootHydratedOfficialChat.has(userId);
+      if (needGlobalMsgs) bootHydratedOfficialMessages.done = true;
+      if (needUserOfficial) bootHydratedOfficialChat.add(userId);
       const [fsMsgs, fsState, fsDeleted] = await Promise.all([
-        allRows.length === 0 ? fsRestListAllCollection(fbToken, 'official_messages', 300).catch(() => []) : Promise.resolve([]),
-        !stateRow ? fsRestGetDoc(fbToken, `users/${userId}/official_chat_state/state`).catch(() => null) : Promise.resolve(null),
-        deletedRows.length === 0 ? fsRestListAllCollection(fbToken, `users/${userId}/official_deleted_messages`, 300).catch(() => []) : Promise.resolve([]),
+        needGlobalMsgs ? fsRestListAllCollection(fbToken, 'official_messages', 300).catch(() => []) : Promise.resolve([]),
+        (!stateRow || needUserOfficial) ? fsRestGetDoc(fbToken, `users/${userId}/official_chat_state/state`).catch(() => null) : Promise.resolve(null),
+        (deletedRows.length === 0 || needUserOfficial) ? fsRestListAllCollection(fbToken, `users/${userId}/official_deleted_messages`, 300).catch(() => []) : Promise.resolve([]),
       ]);
 
       if (fsMsgs.length > 0) {
@@ -6757,7 +6770,8 @@ app.get('/api/support/tickets', requireAuth, async (req, res) => {
       .all(userId) as any[];
 
     const fbToken = resolveEffectiveFbToken(req, userId);
-    if (tickets.length === 0 && fbToken) {
+    if (fbToken && (tickets.length === 0 || !bootHydratedSupportTickets.has(userId))) {
+      bootHydratedSupportTickets.add(userId);
       const fsTickets = await fsRestRunStructuredQuery(fbToken, 'support_tickets', 'userId', userId, 50).catch(() => []);
       const userRow = (req as any).authUserRow as DbUserRow | undefined;
       const profile = getProfileById(userId);
@@ -7943,6 +7957,11 @@ function resolveEffectiveFbToken(req: express.Request, authUserId: string): stri
   if (explicitFbToken && explicitFbToken.split('.').length === 3) {
     return explicitFbToken;
   }
+  const rawHeaderFb = req.headers['x-firebase-token'];
+  const headerFb = typeof rawHeaderFb === 'string' ? rawHeaderFb.trim() : '';
+  if (headerFb && headerFb.split('.').length === 3) {
+    return headerFb;
+  }
   const cached = getCachedUserFirebaseToken(authUserId);
   if (cached && cached.uid === authUserId && cached.idToken.split('.').length === 3) {
     return cached.idToken;
@@ -8588,39 +8607,38 @@ app.post('/api/notifications/list', async (req, res) => {
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100')
       .all(userId) as any[];
 
-    if (rows.length === 0) {
-      const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
-      if (fbToken) {
-        const fsNotifs = await fsRestListAllCollection(fbToken, `users/${userId}/notifications`, 100).catch(() => []);
-        const nowStr = new Date().toISOString();
-        for (const n of fsNotifs) {
-          const d = n.data || {};
-          const actorJson = JSON.stringify({
-            id: d.actorId || 'system',
-            display_name: d.actorDisplayName || 'LiveConnect',
-            username: d.actorUsername || 'user',
-            avatar_url: d.actorAvatarUrl || null,
-          });
-          db.prepare(`
-            INSERT OR IGNORE INTO notifications (
-              id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            n.id,
-            userId,
-            String(d.actorId || 'system'),
-            String(d.type || 'message'),
-            String(d.title || 'Notification'),
-            String(d.message || ''),
-            d.referenceId || null,
-            actorJson,
-            d.isRead ? 1 : 0,
-            String(d.createdAt || nowStr)
-          );
-        }
-        if (fsNotifs.length > 0) {
-          rows = db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(userId) as any[];
-        }
+    const notifFbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    if (notifFbToken && (rows.length === 0 || !bootHydratedNotifications.has(String(userId)))) {
+      bootHydratedNotifications.add(String(userId));
+      const fsNotifs = await fsRestListAllCollection(notifFbToken, `users/${userId}/notifications`, 100).catch(() => []);
+      const nowStr = new Date().toISOString();
+      for (const n of fsNotifs) {
+        const d = n.data || {};
+        const actorJson = JSON.stringify({
+          id: d.actorId || 'system',
+          display_name: d.actorDisplayName || 'LiveConnect',
+          username: d.actorUsername || 'user',
+          avatar_url: d.actorAvatarUrl || null,
+        });
+        db.prepare(`
+          INSERT OR IGNORE INTO notifications (
+            id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          n.id,
+          userId,
+          String(d.actorId || 'system'),
+          String(d.type || 'message'),
+          String(d.title || 'Notification'),
+          String(d.message || ''),
+          d.referenceId || null,
+          actorJson,
+          d.isRead ? 1 : 0,
+          String(d.createdAt || nowStr)
+        );
+      }
+      if (fsNotifs.length > 0) {
+        rows = db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(userId) as any[];
       }
     }
 
@@ -9225,61 +9243,60 @@ app.post('/api/calls/history', async (req, res) => {
       )
       .all(userId, userId, userId) as any[];
 
-    if (rows.length === 0) {
-      const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
-      if (fbToken) {
-        const [fsDeletedCalls, asCaller, asCallee] = await Promise.all([
-          fsRestListAllCollection(fbToken, `users/${userId}/deleted_calls`, 300).catch(() => []),
-          fsRestRunStructuredQuery(fbToken, 'calls', 'callerId', userId, 60).catch(() => []),
-          fsRestRunStructuredQuery(fbToken, 'calls', 'calleeId', userId, 60).catch(() => []),
-        ]);
-        const nowStr = new Date().toISOString();
-        for (const dc of fsDeletedCalls) {
-          const cid = String(dc.data?.callId || dc.id || '');
-          if (cid) {
-            db.prepare('INSERT OR IGNORE INTO deleted_calls (user_id, call_id, deleted_at) VALUES (?, ?, ?)').run(
-              userId,
-              cid,
-              String(dc.data?.deletedAt || nowStr)
-            );
-          }
-        }
-        const mergedMap = new Map<string, Record<string, any>>();
-        for (const c of [...asCaller, ...asCallee]) {
-          mergedMap.set(c.id, c.data || {});
-        }
-        for (const [cid, d] of mergedMap.entries()) {
-          if (!d.callerId || !d.calleeId) continue;
-          db.prepare(`
-            INSERT OR IGNORE INTO calls (
-              id, caller_id, callee_id, call_type, status, room_name,
-              caller_device_id, callee_device_id, started_at, answered_at, ended_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
+    const callsFbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    if (callsFbToken && (rows.length === 0 || !bootHydratedCalls.has(String(userId)))) {
+      bootHydratedCalls.add(String(userId));
+      const [fsDeletedCalls, asCaller, asCallee] = await Promise.all([
+        fsRestListAllCollection(callsFbToken, `users/${userId}/deleted_calls`, 300).catch(() => []),
+        fsRestRunStructuredQuery(callsFbToken, 'calls', 'callerId', userId, 60).catch(() => []),
+        fsRestRunStructuredQuery(callsFbToken, 'calls', 'calleeId', userId, 60).catch(() => []),
+      ]);
+      const nowStr = new Date().toISOString();
+      for (const dc of fsDeletedCalls) {
+        const cid = String(dc.data?.callId || dc.id || '');
+        if (cid) {
+          db.prepare('INSERT OR IGNORE INTO deleted_calls (user_id, call_id, deleted_at) VALUES (?, ?, ?)').run(
+            userId,
             cid,
-            String(d.callerId),
-            String(d.calleeId),
-            String(d.callType || 'audio'),
-            String(d.status || 'ended'),
-            String(d.roomName || `room_${cid}`),
-            d.callerDeviceId || null,
-            d.calleeDeviceId || null,
-            String(d.createdAt || nowStr),
-            d.answeredAt || null,
-            d.endedAt || null,
-            String(d.createdAt || nowStr),
-            String(d.updatedAt || d.createdAt || nowStr)
+            String(dc.data?.deletedAt || nowStr)
           );
         }
-        rows = db
-          .prepare(
-            `SELECT c.* FROM calls c
-             LEFT JOIN deleted_calls dc ON c.id = dc.call_id AND dc.user_id = ?
-             WHERE (c.caller_id = ? OR c.callee_id = ?) AND dc.call_id IS NULL
-             ORDER BY c.created_at DESC LIMIT 60`
-          )
-          .all(userId, userId, userId) as any[];
       }
+      const mergedMap = new Map<string, Record<string, any>>();
+      for (const c of [...asCaller, ...asCallee]) {
+        mergedMap.set(c.id, c.data || {});
+      }
+      for (const [cid, d] of mergedMap.entries()) {
+        if (!d.callerId || !d.calleeId) continue;
+        db.prepare(`
+          INSERT OR IGNORE INTO calls (
+            id, caller_id, callee_id, call_type, status, room_name,
+            caller_device_id, callee_device_id, started_at, answered_at, ended_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          cid,
+          String(d.callerId),
+          String(d.calleeId),
+          String(d.callType || 'audio'),
+          String(d.status || 'ended'),
+          String(d.roomName || `room_${cid}`),
+          d.callerDeviceId || null,
+          d.calleeDeviceId || null,
+          String(d.createdAt || nowStr),
+          d.answeredAt || null,
+          d.endedAt || null,
+          String(d.createdAt || nowStr),
+          String(d.updatedAt || d.createdAt || nowStr)
+        );
+      }
+      rows = db
+        .prepare(
+          `SELECT c.* FROM calls c
+           LEFT JOIN deleted_calls dc ON c.id = dc.call_id AND dc.user_id = ?
+           WHERE (c.caller_id = ? OR c.callee_id = ?) AND dc.call_id IS NULL
+           ORDER BY c.created_at DESC LIMIT 60`
+        )
+        .all(userId, userId, userId) as any[];
     }
 
     return res.json({ calls: rows.map(formatCallRow) });
@@ -10074,6 +10091,41 @@ app.post('/api/messages/send', requireAuth, async (req, res) => {
     else if (notifPreview.startsWith('[VIDEO:')) notifPreview = 'Sent a video';
     else if (notifPreview.startsWith('[STICKER:')) notifPreview = 'Sent a sticker';
 
+    const effectiveFbToken = resolveEffectiveFbToken(req, senderId);
+    if (!dupRow && effectiveFbToken && /^[a-zA-Z0-9_-]{1,128}$/.test(convId) && /^[a-zA-Z0-9_-]{1,128}$/.test(message.id)) {
+      const fsMsgPayload: Record<string, any> = {
+        id: message.id,
+        conversationId: convId,
+        senderId,
+        content: String(message.content || '').slice(0, 8000) || ' ',
+        isRead: false,
+        ...(senderProf?.display_name ? { senderDisplayName: String(senderProf.display_name).slice(0, 80) } : {}),
+        ...(senderProf?.username ? { senderUsername: String(senderProf.username).slice(0, 32) } : {}),
+        ...(senderProf?.avatar_url ? { senderAvatarUrl: String(senderProf.avatar_url).slice(0, 1024) } : {}),
+        ...(message.reply_to_message_id ? { replyToMessageId: String(message.reply_to_message_id).slice(0, 128) } : {}),
+        ...(message.media_type && message.media_type !== 'system' ? { mediaType: String(message.media_type).slice(0, 32) } : {}),
+        ...(message.cloudinary_public_id ? { cloudinaryPublicId: String(message.cloudinary_public_id).slice(0, 256) } : {}),
+        ...(message.b2_file_id ? { b2FileId: String(message.b2_file_id).slice(0, 256) } : {}),
+        ...(message.b2_file_name ? { b2FileName: String(message.b2_file_name).slice(0, 256) } : {}),
+        ...(senderBubbleStyle ? { bubbleStyle: String(senderBubbleStyle).slice(0, 32) } : {}),
+        ...(expiresAt ? { expiresAt: String(expiresAt).slice(0, 64) } : {}),
+      };
+      void fsRestSetOrPatchDoc(
+        effectiveFbToken,
+        `users/${senderId}/inbox/${convId}/messages/${message.id}`,
+        fsMsgPayload,
+        { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
+      ).catch(() => false);
+      if (targetRecipient && targetRecipient !== senderId && /^[a-zA-Z0-9_-]{1,128}$/.test(targetRecipient)) {
+        void fsRestSetOrPatchDoc(
+          effectiveFbToken,
+          `users/${targetRecipient}/inbox/${convId}/messages/${message.id}`,
+          fsMsgPayload,
+          { serverTimestampKeys: ['createdAt', 'updatedAt'], createOnly: true }
+        ).catch(() => false);
+      }
+    }
+
     if (targetRecipient && targetRecipient !== senderId) {
       const recipientMute = getConvMemberMuteState(convId, targetRecipient);
       if (!recipientMute.isMuted) {
@@ -10084,7 +10136,8 @@ app.post('/api/messages/send', requireAuth, async (req, res) => {
           `New message from ${senderName}`,
           notifPreview,
           convId,
-          senderProf
+          senderProf,
+          effectiveFbToken
         );
       }
     }
@@ -10209,8 +10262,10 @@ app.post('/api/messages/list', requireAuth, async (req, res) => {
       rows = latestDesc.reverse();
     }
 
-    // Hydrate messages & clearedAt from Firestore inbox when SQLite has no messages after cold deploy
-    if (rows.length === 0 && fbToken) {
+    // Hydrate messages & clearedAt from Firestore inbox once per server boot (or when SQLite is empty)
+    const convHydrateKey = `${viewerId}::${[...allowedIds].sort().join(',')}`;
+    if (fbToken && (rows.length === 0 || !bootHydratedConvMessages.has(convHydrateKey))) {
+      bootHydratedConvMessages.add(convHydrateKey);
       for (const cid of allowedIds) {
         const [inboxDoc, fsMsgs] = await Promise.all([
           fsRestGetDoc(fbToken, `users/${viewerId}/inbox/${cid}`).catch(() => null),
