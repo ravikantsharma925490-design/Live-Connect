@@ -1748,5 +1748,10 @@ service cloud.firestore {
       allow update: if false;
       allow delete: if isSuperAdmin() && isValidId(userId);
     }
+
+    // Server-only SQLite cloud mirror (firebase-admin SDK only — never accessible from clients)
+    match /_sqlite_mirror/{docId} {
+      allow read, write: if false;
+    }
   }
 }

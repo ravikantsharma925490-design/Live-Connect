@@ -216,7 +216,13 @@ export async function uploadBufferToCloudinary(options: {
     }
   }
 
-  // 4. Local Disk Fallback (when neither Cloudinary nor B2 succeeded)
+  // 4. Local Disk Fallback (development only — production must use Cloudinary or Backblaze B2)
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'Media upload failed: cloud storage (Cloudinary and Backblaze B2) is unavailable. Local disk fallback is disabled in production.'
+    );
+  }
+
   try {
     const uploadsDir = path.join(process.cwd(), 'uploads');
     if (!fs.existsSync(uploadsDir)) {

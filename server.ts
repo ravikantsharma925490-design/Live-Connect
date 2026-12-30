@@ -119,6 +119,10 @@ import {
   fsRestListAllCollection,
 } from './server/firestoreRest';
 import {
+  initCloudMirrorBeforeListen,
+  flushCloudMirrorOnShutdown,
+} from './server/cloudMirror';
+import {
   normalizePhoneToE164,
   computePhoneHash,
   computePhoneClaimKey,
@@ -12452,6 +12456,8 @@ app.post('/api/media/upload', async (req, res) => {
     let mediaUrl = `/api/media/file/${fileId}`;
     let storedInCloud = false;
 
+    const isProd = process.env.NODE_ENV === 'production';
+    let uploadErrMessage = '';
     try {
       const cRes = await uploadBufferToCloudinary({
         buffer,
@@ -12464,9 +12470,16 @@ app.post('/api/media/upload', async (req, res) => {
         mediaUrl = cRes.url;
         storedInCloud = true;
       }
-    } catch {}
+    } catch (err: any) {
+      uploadErrMessage = err?.message || 'Cloud storage upload failed.';
+    }
 
     if (!storedInCloud) {
+      if (isProd) {
+        return res.status(502).json({
+          error: uploadErrMessage || 'Cloud media upload failed (Cloudinary and Backblaze B2 unavailable). Please try again.',
+        });
+      }
       fs.writeFileSync(filePath, buffer);
       mediaFilesStore.set(fileId, {
         id: fileId,
@@ -12511,22 +12524,50 @@ app.post('/api/media/transcode', async (req, res) => {
 
     const mp3Buf = await transcodeAudioToMp3(inputBuf);
     const newFileId = `audio_transcoded_${Date.now()}_${Math.random().toString(36).substring(2, 9)}.mp3`;
-    const filePath = path.join(UPLOADS_DIR, newFileId);
-    fs.writeFileSync(filePath, mp3Buf);
+    const isProd = process.env.NODE_ENV === 'production';
 
-    mediaFilesStore.set(newFileId, {
-      id: newFileId,
-      buffer: mp3Buf,
-      mimeType: 'audio/mpeg',
-      fileName: newFileId,
-      size: mp3Buf.length,
-      createdAt: new Date().toISOString(),
-      mp3Buffer: mp3Buf,
-    });
+    let finalUrl = `/api/media/file/${newFileId}`;
+    let storedInCloud = false;
+    let uploadErrMessage = '';
+
+    try {
+      const cloudRes = await uploadBufferToCloudinary({
+        buffer: mp3Buf,
+        category: 'chat-voice-note',
+        userId: 'general',
+        mimeType: 'audio/mpeg',
+        fileName: newFileId,
+      });
+      if (cloudRes?.url && !cloudRes.url.startsWith('/api/media/file/')) {
+        finalUrl = cloudRes.url;
+        storedInCloud = true;
+      }
+    } catch (err: any) {
+      uploadErrMessage = err?.message || 'Cloud audio upload failed.';
+    }
+
+    if (!storedInCloud) {
+      if (isProd) {
+        return res.status(502).json({
+          error: uploadErrMessage || 'Cloud media upload failed (Cloudinary and Backblaze B2 unavailable). Please try again.',
+        });
+      }
+      const filePath = path.join(UPLOADS_DIR, newFileId);
+      fs.writeFileSync(filePath, mp3Buf);
+      mediaFilesStore.set(newFileId, {
+        id: newFileId,
+        buffer: mp3Buf,
+        mimeType: 'audio/mpeg',
+        fileName: newFileId,
+        size: mp3Buf.length,
+        createdAt: new Date().toISOString(),
+        mp3Buffer: mp3Buf,
+      });
+    }
 
     return res.json({
       success: true,
-      url: `/api/media/file/${newFileId}`,
+      url: finalUrl,
       fileId: newFileId,
       mimeType: 'audio/mpeg',
       size: mp3Buf.length,
@@ -12966,6 +13007,10 @@ async function startServer() {
   getSessionSigningSecret();
   const isProd = process.env.NODE_ENV === 'production';
 
+  // Restore SQLite from Firestore _sqlite_mirror BEFORE starting schedulers or listening on PORT.
+  // Throws and aborts startup if restore fails (or if FIREBASE_SERVICE_ACCOUNT is missing in production).
+  await initCloudMirrorBeforeListen(db);
+
   const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
   const cwdDist = path.resolve(process.cwd(), 'dist');
   const localDist = path.resolve(baseDir, 'dist');
@@ -13077,23 +13122,49 @@ async function startServer() {
     process.exit(1);
   });
 
-  const shutdown = () => {
+  let shutdownStarted = false;
+  const shutdown = (signal?: string) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    console.log(`[Server] Received ${signal || 'shutdown signal'} — draining pending cloud mirror writes...`);
     clearInterval(cleanupTimer);
-    const finish = () => process.exit(0);
-    if (viteServer) {
-      viteServer
-        .close()
-        .catch(() => {})
-        .finally(() => {
-          httpServer.close(finish);
-        });
-    } else {
-      httpServer.close(finish);
-    }
-    setTimeout(finish, 3000).unref?.();
+    clearTimeout(initialCloudCleanupTimer);
+    clearInterval(cloudMediaCleanupTimer);
+
+    const forceExitTimer = setTimeout(() => {
+      console.error('[Server] Forced exit after shutdown timeout.');
+      process.exit(1);
+    }, 18_000);
+    forceExitTimer.unref?.();
+
+    const closeHttp = () =>
+      new Promise<void>((resolve) => {
+        const done = () => resolve();
+        if (viteServer) {
+          viteServer
+            .close()
+            .catch(() => {})
+            .finally(() => {
+              httpServer.close(done);
+            });
+        } else {
+          httpServer.close(done);
+        }
+        setTimeout(done, 2000).unref?.();
+      });
+
+    closeHttp()
+      .then(() => flushCloudMirrorOnShutdown())
+      .catch((err) => {
+        console.error('[Server] Error flushing cloud mirror on shutdown:', err?.message || err);
+      })
+      .finally(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(0);
+      });
   };
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {
