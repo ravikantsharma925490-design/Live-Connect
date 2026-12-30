@@ -865,7 +865,7 @@ export function recordSecurityAlert(params: {
       params.title,
       notifMessage,
       id,
-      JSON.stringify({ id: 'system', display_name: 'LiveConnect Security', username: 'security' }),
+      JSON.stringify({ id: 'system', username: 'system', display_name: 'System', avatar_url: null }),
       nowIso
     );
   } catch {}

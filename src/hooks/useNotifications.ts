@@ -25,6 +25,11 @@ import {
   sanitizeOptionalStr,
 } from '@/src/lib/firebase/client';
 import { generateUUID } from '@/src/lib/utils';
+import {
+  OFFICIAL_NOTIF_TYPES,
+  isAnonymousAdminNoticeType,
+  sanitizeNotificationForUser,
+} from '@/src/lib/adminNotifications';
 
 export function useNotifications(
   currentUserId?: string,
@@ -62,16 +67,26 @@ export function useNotifications(
       if (res.ok) {
         const apiData = await res.json();
         const rawNotifs: AppNotification[] = (apiData.notifications || [])
-          .filter((n: any) => n && n.title !== 'LIVE_CALL_SIGNAL' && (!n.actor_id || !isBlocked?.(n.actor_id)))
-          .map((n: any) => ({
-            ...n,
-            is_read: Boolean(n.is_read),
-            actor: n.actor || {
-              id: n.actor_id,
-              display_name: 'User',
-              username: 'user',
-            },
-          }));
+          .filter(
+            (n: any) =>
+              n &&
+              n.title !== 'LIVE_CALL_SIGNAL' &&
+              (isAnonymousAdminNoticeType(n.type) ||
+                OFFICIAL_NOTIF_TYPES.has(String(n.type || '')) ||
+                !n.actor_id ||
+                !isBlocked?.(n.actor_id))
+          )
+          .map((n: any) =>
+            sanitizeNotificationForUser({
+              ...n,
+              is_read: Boolean(n.is_read),
+              actor: n.actor || {
+                id: n.actor_id,
+                display_name: 'User',
+                username: 'user',
+              },
+            })
+          );
 
         if (initialLoadDoneRef.current) {
           rawNotifs.forEach((notif) => {
@@ -98,7 +113,10 @@ export function useNotifications(
               notificationService.sendNotification({
                 title: notif.title || 'LiveConnect Notification',
                 body: notif.message || 'You have a new update',
-                icon: notif.type === 'official_chat' ? '/icon.svg' : notif.actor?.avatar_url || '/icon.svg',
+                icon:
+                  notif.type === 'official_chat' || isAnonymousAdminNoticeType(notif.type)
+                    ? '/icon.svg'
+                    : notif.actor?.avatar_url || '/icon.svg',
                 tag: `notif-${notif.id}`,
                 category,
               });
@@ -140,30 +158,34 @@ export function useNotifications(
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             if (!d || d.title === 'LIVE_CALL_SIGNAL') return;
-            if (d.actorId && isBlocked?.(d.actorId)) return;
+            const bypassBlock =
+              isAnonymousAdminNoticeType(d.type) || OFFICIAL_NOTIF_TYPES.has(String(d.type || ''));
+            if (!bypassBlock && d.actorId && isBlocked?.(d.actorId)) return;
             const createdAt = tsToIso(d.createdAt);
-            list.push({
-              id: docSnap.id,
-              user_id: d.userId || currentUserId,
-              actor_id: d.actorId || '',
-              type: d.type,
-              title: d.title,
-              message: d.message,
-              reference_id: d.referenceId || null,
-              is_read: Boolean(d.isRead),
-              created_at: createdAt,
-              actor: {
-                id: d.actorId || '',
-                display_name: d.actorDisplayName || d.actorUsername || 'User',
-                username: d.actorUsername || 'user',
-                avatar_url: d.actorAvatarUrl || null,
-                bio: null,
-                is_online: false,
-                last_seen: createdAt,
+            list.push(
+              sanitizeNotificationForUser({
+                id: docSnap.id,
+                user_id: d.userId || currentUserId,
+                actor_id: d.actorId || '',
+                type: d.type,
+                title: d.title,
+                message: d.message,
+                reference_id: d.referenceId || null,
+                is_read: Boolean(d.isRead),
                 created_at: createdAt,
-                updated_at: createdAt,
-              },
-            });
+                actor: {
+                  id: d.actorId || '',
+                  display_name: d.actorDisplayName || d.actorUsername || 'User',
+                  username: d.actorUsername || 'user',
+                  avatar_url: d.actorAvatarUrl || null,
+                  bio: null,
+                  is_online: false,
+                  last_seen: createdAt,
+                  created_at: createdAt,
+                  updated_at: createdAt,
+                },
+              })
+            );
           });
 
           if (initialLoadDoneRef.current) {
@@ -191,7 +213,10 @@ export function useNotifications(
                 notificationService.sendNotification({
                   title: notif.title || 'LiveConnect Notification',
                   body: notif.message || 'You have a new update',
-                  icon: notif.type === 'official_chat' ? '/icon.svg' : notif.actor?.avatar_url || '/icon.svg',
+                  icon:
+                    notif.type === 'official_chat' || isAnonymousAdminNoticeType(notif.type)
+                      ? '/icon.svg'
+                      : notif.actor?.avatar_url || '/icon.svg',
                   tag: `notif-${notif.id}`,
                   category,
                 });
@@ -349,6 +374,9 @@ export function useNotifications(
       referenceId?: string;
       actorMeta?: Profile;
     }) => {
+      if (isAnonymousAdminNoticeType(params.type) || OFFICIAL_NOTIF_TYPES.has(String(params.type || ''))) {
+        return;
+      }
       if (auth.currentUser && auth.currentUser.uid === params.actorId) {
         const notifId = `nf_${generateUUID().replace(/-/g, '').slice(0, 20)}`;
         try {
@@ -387,7 +415,13 @@ export function useNotifications(
   );
 
   const visibleNotifications = isBlocked
-    ? notifications.filter((n) => !n.actor_id || !isBlocked(n.actor_id))
+    ? notifications.filter(
+        (n) =>
+          isAnonymousAdminNoticeType(n.type) ||
+          OFFICIAL_NOTIF_TYPES.has(String(n.type || '')) ||
+          !n.actor_id ||
+          !isBlocked(n.actor_id)
+      )
     : notifications;
   const unreadCount = visibleNotifications.filter((n) => !n.is_read).length;
 

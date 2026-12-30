@@ -4269,7 +4269,6 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.post('/tickets/:ticketId/reply', requireRoles('super_admin', 'support'), async (req, res) => {
     try {
       const adminRow = (req as any).adminUserRow as DbUserRow;
-      const adminRole = (req as any).adminRole as AdminPanelRole;
       const idToken = (req as any).firebaseIdToken as string | null;
       const fbUid = getCallerFirestoreUid(req);
       const { ticketId } = req.params;
@@ -4284,7 +4283,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       const replyId = `trep_${generateId().replace(/-/g, '').slice(0, 18)}`;
       const notifId = `notif_sup_${generateId().replace(/-/g, '').slice(0, 16)}`;
       const nowIso = new Date().toISOString();
-      const senderName = adminRole === 'super_admin' ? 'LiveConnect Admin' : 'LiveConnect Support';
+      const senderName = 'Support Team';
 
       db.prepare(
         'INSERT INTO support_ticket_replies (id, ticket_id, sender_id, sender_role, sender_name, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -4297,18 +4296,17 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         ticketId
       );
 
-      // Notify user in-app about support reply
+      // Notify user in-app about support reply (never expose admin identity)
       db.prepare(`
         INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at)
-        VALUES (?, ?, ?, 'support_reply', ?, ?, ?, ?, 0, ?)
+        VALUES (?, ?, 'support_team', 'support_reply', ?, ?, ?, ?, 0, ?)
       `).run(
         notifId,
         ticket.user_id,
-        adminRow.id,
         `Support Reply: ${ticket.subject}`,
         cleanMsg.slice(0, 500),
         ticketId,
-        JSON.stringify({ id: adminRow.id, username: 'support', display_name: senderName, avatar_url: null }),
+        JSON.stringify({ id: 'support_team', username: 'support_team', display_name: 'Support Team', avatar_url: null }),
         nowIso
       );
 
@@ -4319,7 +4317,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           {
             id: replyId,
             ticketId,
-            senderId: fbUid,
+            senderId: 'support_team',
             senderRole: 'admin',
             senderName,
             message: cleanMsg,
@@ -4339,10 +4337,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
           {
             id: notifId,
             userId: ticket.user_id,
-            actorId: fbUid,
-            actorDisplayName: senderName,
-            actorUsername: 'support',
-            actorAvatarUrl: '/icon.svg',
+            actorId: 'support_team',
+            actorDisplayName: 'Support Team',
+            actorUsername: 'support_team',
             type: 'support_reply',
             title: `Support Reply: ${ticket.subject}`,
             message: cleanMsg.slice(0, 500),
@@ -4438,17 +4435,16 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
     const notifId = generateId();
     const nowIso = new Date().toISOString();
     const actorPayload = {
-      id: 'official_liveconnect',
-      username: 'liveconnect',
-      display_name: 'LiveConnect',
-      avatar_url: '/icon.svg',
-      is_verified: true,
+      id: 'system',
+      username: 'system',
+      display_name: 'System',
+      avatar_url: null,
     };
 
     try {
       db.prepare(`
         INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at)
-        VALUES (?, ?, 'official_liveconnect', ?, ?, ?, ?, ?, 0, ?)
+        VALUES (?, ?, 'system', ?, ?, ?, ?, ?, 0, ?)
       `).run(
         notifId,
         params.userId,
@@ -4467,10 +4463,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       {
         id: notifId,
         userId: params.userId,
-        actorId: 'official_liveconnect',
-        actorDisplayName: 'LiveConnect',
-        actorUsername: 'liveconnect',
-        actorAvatarUrl: '/icon.svg',
+        actorId: 'system',
+        actorDisplayName: 'System',
+        actorUsername: 'system',
         type: params.type,
         title: params.title,
         message: params.message,

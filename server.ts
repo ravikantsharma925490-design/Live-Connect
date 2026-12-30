@@ -93,6 +93,11 @@ import {
   startModerationScheduler,
   writeAuditLog,
   formatRuleLabel,
+  OFFICIAL_NOTIFICATION_TYPES,
+  RESERVED_SYSTEM_ACTOR_IDS,
+  isNonUserAdminNotificationType,
+  sanitizeServerNotificationActor,
+  sanitizeLegacyAdminNotifications,
 } from './server/moderationService';
 import {
   uploadBufferToCloudinary,
@@ -6824,9 +6829,15 @@ app.get('/api/support/tickets', requireAuth, async (req, res) => {
     }
 
     const enriched = tickets.map((t) => {
-      const replies = db
-        .prepare('SELECT * FROM support_ticket_replies WHERE ticket_id = ? ORDER BY created_at ASC')
-        .all(t.id);
+      const replies = (
+        db
+          .prepare('SELECT * FROM support_ticket_replies WHERE ticket_id = ? ORDER BY created_at ASC')
+          .all(t.id) as any[]
+      ).map((rep) =>
+        rep.sender_role === 'admin'
+          ? { ...rep, sender_id: 'support_team', sender_name: 'Support Team' }
+          : rep
+      );
       return { ...t, replies };
     });
 
@@ -8618,12 +8629,19 @@ app.post('/api/notifications/list', async (req, res) => {
       const nowStr = new Date().toISOString();
       for (const n of fsNotifs) {
         const d = n.data || {};
-        const actorJson = JSON.stringify({
-          id: d.actorId || 'system',
-          display_name: d.actorDisplayName || 'LiveConnect',
-          username: d.actorUsername || 'user',
-          avatar_url: d.actorAvatarUrl || null,
-        });
+        const notifType = String(d.type || 'message');
+        const sanitized = sanitizeServerNotificationActor(notifType);
+        const actorId = sanitized ? sanitized.actor_id : String(d.actorId || 'system');
+        const actorJson = JSON.stringify(
+          sanitized
+            ? sanitized.actor
+            : {
+                id: d.actorId || 'system',
+                display_name: d.actorDisplayName || 'LiveConnect',
+                username: d.actorUsername || 'user',
+                avatar_url: d.actorAvatarUrl || null,
+              }
+        );
         db.prepare(`
           INSERT OR IGNORE INTO notifications (
             id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at
@@ -8631,8 +8649,8 @@ app.post('/api/notifications/list', async (req, res) => {
         `).run(
           n.id,
           userId,
-          String(d.actorId || 'system'),
-          String(d.type || 'message'),
+          actorId,
+          notifType,
           String(d.title || 'Notification'),
           String(d.message || ''),
           d.referenceId || null,
@@ -8648,17 +8666,35 @@ app.post('/api/notifications/list', async (req, res) => {
 
     const notifications = rows
       .filter((r) => {
-        const isModerationNotif = String(r.type || '').startsWith('account_') || r.type === 'appeal_update';
-        if (isModerationNotif) return true;
+        if (isNonUserAdminNotificationType(r.type) || OFFICIAL_NOTIFICATION_TYPES.has(String(r.type || ''))) {
+          return true;
+        }
         if (r.actor_id && (isBlocked(userId, r.actor_id) || isTargetUserHidden(r.actor_id))) return false;
         return true;
       })
       .map((r) => {
+        const sanitized = sanitizeServerNotificationActor(r.type);
+        if (sanitized) {
+          return {
+            id: r.id,
+            user_id: r.user_id,
+            actor_id: sanitized.actor_id,
+            type: r.type,
+            title: r.title,
+            message: r.message,
+            reference_id: r.reference_id,
+            is_read: Boolean(r.is_read),
+            created_at: r.created_at,
+            actor: sanitized.actor,
+          };
+        }
         let actor = null;
         if (r.actor_json) {
           try { actor = JSON.parse(r.actor_json); } catch {}
         }
-        if (!actor && r.actor_id && r.actor_id !== 'system_moderation') actor = getProfileCachedOrDb(r.actor_id);
+        if (!actor && r.actor_id && !RESERVED_SYSTEM_ACTOR_IDS.has(String(r.actor_id))) {
+          actor = getProfileCachedOrDb(r.actor_id);
+        }
         return {
           id: r.id,
           user_id: r.user_id,
@@ -8758,6 +8794,16 @@ app.post('/api/notifications/create', (req, res) => {
     if (!userId || !actorId || !type) {
       return res.status(400).json({ error: 'userId, actorId, and type are required' });
     }
+    const cleanType = String(type);
+    const cleanActorId = String(actorId).trim();
+    const isAllowedSystemReport = cleanType === 'family_message_report' && cleanActorId === 'system';
+    if (
+      isNonUserAdminNotificationType(cleanType) ||
+      OFFICIAL_NOTIFICATION_TYPES.has(cleanType) ||
+      (RESERVED_SYSTEM_ACTOR_IDS.has(cleanActorId) && !isAllowedSystemReport)
+    ) {
+      return res.status(403).json({ error: 'Forbidden notification type or sender' });
+    }
     if (isBlocked(userId, actorId)) {
       return res.status(403).json({ error: 'Cannot notify a blocked user' });
     }
@@ -8768,7 +8814,16 @@ app.post('/api/notifications/create', (req, res) => {
       }
     }
     const actorToken = resolveHeaderOrCachedFbToken(req, String(actorId));
-    const newNotif = addNotification(userId, actorId, type, title, message, referenceId, actorMeta, actorToken);
+    const newNotif = addNotification(
+      userId,
+      actorId,
+      type,
+      title,
+      message,
+      referenceId,
+      isAllowedSystemReport ? { id: 'system', display_name: 'System', username: 'system', avatar_url: null } : actorMeta,
+      actorToken
+    );
     return res.json({ success: true, notification: newNotif });
   } catch {
     return res.status(500).json({ error: 'Failed to create notification' });
@@ -13010,6 +13065,14 @@ async function startServer() {
   // Restore SQLite from Firestore _sqlite_mirror BEFORE starting schedulers or listening on PORT.
   // Throws and aborts startup if restore fails (or if FIREBASE_SERVICE_ACCOUNT is missing in production).
   await initCloudMirrorBeforeListen(db);
+  // One-time idempotent cleanup so old saved admin/moderation/support notices never expose admin identity.
+  // Runs after cloud mirror init so triggers mirror cleaned rows automatically to _sqlite_mirror.
+  const sanitizedCounts = sanitizeLegacyAdminNotifications(db);
+  if (sanitizedCounts.systemUpdated > 0 || sanitizedCounts.supportUpdated > 0) {
+    console.log(
+      `[Notifications] Sanitized legacy admin notices (system=${sanitizedCounts.systemUpdated}, support=${sanitizedCounts.supportUpdated}).`
+    );
+  }
 
   const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
   const cwdDist = path.resolve(process.cwd(), 'dist');

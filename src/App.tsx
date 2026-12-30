@@ -42,6 +42,7 @@ import { PwaUpdateToast } from '@/src/components/pwa/PwaUpdateToast';
 import { usePwaLifecycle } from '@/src/hooks/usePwaLifecycle';
 import { TermsConditions } from '@/src/components/legal/TermsConditions';
 import { PrivacyPolicy } from '@/src/components/legal/PrivacyPolicy';
+import { LegalModal } from '@/src/components/legal/LegalModal';
 import { DeleteAccountPage } from '@/src/components/legal/DeleteAccountPage';
 import { OnboardingScreen } from '@/src/components/auth/OnboardingScreen';
 import { VerifyEmailLinkScreen } from '@/src/components/auth/VerifyEmailLinkScreen';
@@ -297,6 +298,7 @@ function LiveConnectApp() {
   } = useNotifications(readyUserId, socialRelations.isBlocked, checkConversationMuted);
 
   const [isNotificationOpen, setIsNotificationOpen] = useState(false);
+  const [isGuidelinesOpen, setIsGuidelinesOpen] = useState(false);
 
   // Automatically refresh profile when a verification approval notification arrives
   const seenVerificationNotifRef = React.useRef<Set<string>>(new Set());
@@ -902,6 +904,11 @@ function LiveConnectApp() {
   useBackHandler(
     isNotificationOpen,
     () => setIsNotificationOpen(false),
+    BACK_PRIORITY.MODAL
+  );
+  useBackHandler(
+    isGuidelinesOpen,
+    () => setIsGuidelinesOpen(false),
     BACK_PRIORITY.MODAL
   );
   useBackHandler(
@@ -1574,6 +1581,16 @@ function LiveConnectApp() {
           setAddFriendsInitialRequests(true);
           setShowAddFriends(true);
         }}
+        onOpenGuidelines={() => {
+          setIsNotificationOpen(false);
+          setIsGuidelinesOpen(true);
+        }}
+      />
+
+      <LegalModal
+        isOpen={isGuidelinesOpen}
+        onClose={() => setIsGuidelinesOpen(false)}
+        initialTab="terms"
       />
 
       {/* Deep-Link ?joinFamily=<code> Invite Confirmation Modal */}

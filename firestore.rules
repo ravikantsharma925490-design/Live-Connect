@@ -459,23 +459,51 @@ service cloud.firestore {
              isOptionalString(data, 'actorDisplayName', 80) &&
              isOptionalString(data, 'actorUsername', 32) &&
              isOptionalString(data, 'actorAvatarUrl', 1024) &&
-             data.type in [
-               'follow', 'follow_back', 'follow_request', 'follow_request_accepted',
-               'friend_request', 'friend_accepted',
-               'message', 'call_audio', 'call_video',
-               'account_warning', 'account_restricted', 'account_suspended',
-               'account_disabled', 'account_restored', 'appeal_update',
-               'family_invite', 'family_message', 'family_mention',
-               'family_join_request', 'family_join_approved', 'family_join_rejected',
-               'family_message_report', 'family_deleted',
-               'announcement', 'official_chat', 'support_reply',
-               'verification_approved', 'verification_rejected'
-             ] &&
-             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
-             data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
-             isOptionalString(data, 'referenceId', 128) &&
-             data.isRead is bool &&
-             data.createdAt is timestamp;
+               data.type in [
+                 'follow', 'follow_back', 'follow_request', 'follow_request_accepted',
+                 'friend_request', 'friend_accepted',
+                 'message', 'call_audio', 'call_video',
+                 'account_warning', 'account_restricted', 'account_suspended',
+                 'account_disabled', 'account_restored', 'appeal_update',
+                 'family_invite', 'family_message', 'family_mention',
+                 'family_join_request', 'family_join_approved', 'family_join_rejected',
+                 'family_message_report', 'family_deleted',
+                 'announcement', 'official_chat', 'support_reply',
+                 'verification_approved', 'verification_rejected',
+                 'security_alert'
+               ] &&
+               data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+               data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
+               isOptionalString(data, 'referenceId', 128) &&
+               data.isRead is bool &&
+               data.createdAt is timestamp;
+    }
+
+    function isSystemOnlyNotifType(t) {
+      return t in [
+        'account_warning', 'account_restricted', 'account_suspended',
+        'account_disabled', 'account_restored', 'appeal_update',
+        'verification_approved', 'verification_rejected', 'security_alert'
+      ];
+    }
+
+    function isSupportNotifType(t) {
+      return t == 'support_reply';
+    }
+
+    function isOfficialNotifType(t) {
+      return t in ['announcement', 'official_chat'];
+    }
+
+    function isUserNotifType(t) {
+      return t in [
+        'follow', 'follow_back', 'follow_request', 'follow_request_accepted',
+        'friend_request', 'friend_accepted',
+        'message', 'call_audio', 'call_video',
+        'family_invite', 'family_message', 'family_mention',
+        'family_join_request', 'family_join_approved', 'family_join_rejected',
+        'family_deleted'
+      ];
     }
 
     function isValidProblemReport(data, reportId) {
@@ -1176,10 +1204,27 @@ service cloud.firestore {
       allow list: if isOwner(userId);
       allow create: if isEmailVerified() && isValidId(userId) && isValidId(notificationId) &&
                        isValidNotification(incoming(), userId, notificationId) && (
-                         (incoming().actorId == request.auth.uid && !isBlockedPair(request.auth.uid, userId)) ||
-                         isStaff() ||
-                         (incoming().type == 'family_message_report' && incoming().actorId == 'system' &&
-                          !('actorDisplayName' in incoming()) && !('actorUsername' in incoming()) && !('actorAvatarUrl' in incoming()))
+                         (isUserNotifType(incoming().type) &&
+                          incoming().actorId == request.auth.uid &&
+                          !isBlockedPair(request.auth.uid, userId) &&
+                          (!('actorDisplayName' in incoming()) ||
+                           !(incoming().actorDisplayName in ['System', 'Support Team', 'LiveConnect Safety']))) ||
+                         (isSystemOnlyNotifType(incoming().type) &&
+                          isStaff() &&
+                          incoming().actorId == 'system' &&
+                          (!('actorAvatarUrl' in incoming()) || incoming().actorAvatarUrl == null)) ||
+                         (isSupportNotifType(incoming().type) &&
+                          isStaff() &&
+                          incoming().actorId == 'support_team' &&
+                          (!('actorAvatarUrl' in incoming()) || incoming().actorAvatarUrl == null)) ||
+                         (isOfficialNotifType(incoming().type) &&
+                          isStaff() &&
+                          incoming().actorId == 'official_liveconnect') ||
+                         (incoming().type == 'family_message_report' &&
+                          incoming().actorId == 'system' &&
+                          !('actorDisplayName' in incoming()) &&
+                          !('actorUsername' in incoming()) &&
+                          !('actorAvatarUrl' in incoming()))
                        ) &&
                        incoming().createdAt == request.time;
       allow update: if isEmailVerified() && isOwner(userId) && isValidId(userId) && isValidId(notificationId) &&

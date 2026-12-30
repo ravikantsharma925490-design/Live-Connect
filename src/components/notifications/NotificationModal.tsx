@@ -18,6 +18,8 @@ import {
   UserPlus,
   UserCheck,
   ShieldAlert,
+  AlertTriangle,
+  Info,
 } from 'lucide-react';
 import { VerifiedBadge } from '@/src/components/ui/VerifiedBadge';
 import { AppNotification, Profile, UserRelationStatus } from '@/src/types';
@@ -25,6 +27,12 @@ import { cn, getAvatarColor, getInitials } from '@/src/lib/utils';
 import { useLanguage } from '@/src/lib/LanguageContext';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 import { getFriendlyFamilyError } from '@/src/lib/family/constants';
+import {
+  getNoticeSenderLabel,
+  isAnonymousAdminNoticeType,
+  isRuleBrokenNotice,
+  isSupportNoticeType,
+} from '@/src/lib/adminNotifications';
 
 interface NotificationModalProps {
   isOpen: boolean;
@@ -47,6 +55,7 @@ interface NotificationModalProps {
   getRelationStatus?: (userId: string) => UserRelationStatus;
   relationsLoading?: boolean;
   onOpenFriendRequests?: () => void;
+  onOpenGuidelines?: () => void;
 }
 
 export const NotificationModal: React.FC<NotificationModalProps> = ({
@@ -66,6 +75,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   getRelationStatus,
   relationsLoading = false,
   onOpenFriendRequests,
+  onOpenGuidelines,
 }) => {
   const { t } = useLanguage();
   const [handledInvites, setHandledInvites] = useState<Record<string, 'accepted' | 'declined' | 'busy'>>({});
@@ -105,8 +115,16 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
         return <VerifiedBadge size="xs" />;
       case 'support_reply':
         return <LifeBuoy className="w-4 h-4 text-emerald-500" />;
+      case 'account_warning':
+      case 'account_restricted':
+      case 'account_suspended':
+      case 'account_disabled':
+        return <AlertTriangle className="w-4 h-4 text-amber-500" />;
+      case 'account_restored':
+      case 'appeal_update':
+        return <Info className="w-4 h-4 text-blue-500" />;
       case 'verification_approved':
-        return <VerifiedBadge size="xs" />;
+        return <Info className="w-4 h-4 text-blue-500" />;
       case 'verification_rejected':
         return <XCircle className="w-4 h-4 text-rose-500" />;
       case 'security_alert':
@@ -195,6 +213,15 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
           ) : (
             notifications.map((notif) => {
               const actor = notif.actor;
+              const isAnonymousAdminNotice = isAnonymousAdminNoticeType(notif.type);
+              const senderLabel = getNoticeSenderLabel(notif.type);
+              const showGuidelinesButton = isRuleBrokenNotice(notif) && Boolean(onOpenGuidelines);
+              const isWarningOrRestriction =
+                notif.type === 'account_warning' ||
+                notif.type === 'account_restricted' ||
+                notif.type === 'account_suspended' ||
+                notif.type === 'account_disabled' ||
+                notif.type === 'security_alert';
               const isFriendRequest = notif.type === 'friend_request';
               const requesterId = isFriendRequest
                 ? notif.actor_id && notif.actor_id !== 'system' && notif.actor_id !== 'official_liveconnect'
@@ -204,7 +231,9 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
               const canOpenActorProfile = Boolean(
                 onSelectUser &&
                   actor &&
+                  !isAnonymousAdminNotice &&
                   notif.actor_id !== 'system' &&
+                  notif.actor_id !== 'support_team' &&
                   notif.actor_id !== 'official_liveconnect' &&
                   notif.type !== 'official_chat' &&
                   !notif.type.startsWith('family_')
@@ -264,9 +293,27 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                       canOpenActorProfile && 'cursor-pointer transition-transform active:scale-95'
                     )}
                   >
-                    {notif.type === 'official_chat' ||
-                    notif.type === 'verification_approved' ||
-                    notif.type === 'verification_rejected' ? (
+                    {isAnonymousAdminNotice ? (
+                      <div
+                        className={cn(
+                          'w-10 h-10 rounded-2xl flex items-center justify-center border shadow-sm',
+                          isSupportNoticeType(notif.type)
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-600 dark:text-emerald-400'
+                            : isWarningOrRestriction
+                              ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-600 dark:text-amber-400'
+                              : 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-900 text-blue-600 dark:text-blue-400'
+                        )}
+                        aria-label={senderLabel || 'System'}
+                      >
+                        {isSupportNoticeType(notif.type) ? (
+                          <LifeBuoy className="w-5 h-5" />
+                        ) : isWarningOrRestriction ? (
+                          <AlertTriangle className="w-5 h-5" />
+                        ) : (
+                          <Info className="w-5 h-5" />
+                        )}
+                      </div>
+                    ) : notif.type === 'official_chat' ? (
                       <img
                         src="/icon.svg"
                         alt="LiveConnect"
@@ -291,9 +338,11 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                         {getInitials(actor?.display_name || 'User')}
                       </div>
                     )}
-                    <div className="absolute -bottom-1 -end-1 p-1 rounded-full bg-white dark:bg-neutral-900 shadow-sm">
-                      {getNotificationIcon(notif.type)}
-                    </div>
+                    {!isAnonymousAdminNotice && (
+                      <div className="absolute -bottom-1 -end-1 p-1 rounded-full bg-white dark:bg-neutral-900 shadow-sm">
+                        {getNotificationIcon(notif.type)}
+                      </div>
+                    )}
                   </div>
 
                   {/* Body */}
@@ -316,6 +365,12 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                           {formatTime(notif.created_at)}
                         </span>
                       </div>
+
+                      {senderLabel && (
+                        <p className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 mt-0.5">
+                          From: {senderLabel}
+                        </p>
+                      )}
 
                       <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-0.5 leading-snug">
                         {notif.message}
@@ -565,8 +620,25 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                         </button>
                       )}
 
+                      {showGuidelinesButton && onOpenGuidelines && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!notif.is_read) onMarkAsRead(notif.id);
+                            onOpenGuidelines();
+                            onClose();
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-semibold rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-900 hover:bg-amber-100 dark:hover:bg-amber-900/60 transition-colors cursor-pointer"
+                        >
+                          View Community Guidelines
+                        </button>
+                      )}
+
                       {actor &&
+                        !isAnonymousAdminNotice &&
                         notif.actor_id !== 'system' &&
+                        notif.actor_id !== 'support_team' &&
                         notif.actor_id !== 'official_liveconnect' &&
                         notif.type !== 'official_chat' &&
                         notif.type !== 'friend_request' &&
@@ -586,7 +658,9 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                       )}
 
                       {actor &&
+                        !isAnonymousAdminNotice &&
                         notif.actor_id !== 'system' &&
+                        notif.actor_id !== 'support_team' &&
                         notif.actor_id !== 'official_liveconnect' &&
                         notif.type !== 'official_chat' &&
                         notif.type !== 'friend_request' &&

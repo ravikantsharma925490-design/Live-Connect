@@ -44,6 +44,97 @@ export function formatRuleLabel(ruleBroken?: string | null): string {
   return RULE_LABELS[ruleBroken] || ruleBroken;
 }
 
+export const SYSTEM_NOTIFICATION_TYPES = new Set<string>([
+  'account_warning',
+  'account_restricted',
+  'account_suspended',
+  'account_disabled',
+  'account_restored',
+  'appeal_update',
+  'verification_approved',
+  'verification_rejected',
+  'security_alert',
+]);
+
+export const SUPPORT_NOTIFICATION_TYPES = new Set<string>(['support_reply']);
+
+export const OFFICIAL_NOTIFICATION_TYPES = new Set<string>(['announcement', 'official_chat']);
+
+export const RESERVED_SYSTEM_ACTOR_IDS = new Set<string>([
+  'system',
+  'support_team',
+  'official_liveconnect',
+  'system_safety',
+  'system_scheduler',
+  'system_moderation',
+]);
+
+export const SYSTEM_ACTOR = Object.freeze({
+  id: 'system',
+  username: 'system',
+  display_name: 'System',
+  avatar_url: null,
+});
+
+export const SUPPORT_TEAM_ACTOR = Object.freeze({
+  id: 'support_team',
+  username: 'support_team',
+  display_name: 'Support Team',
+  avatar_url: null,
+});
+
+export function isNonUserAdminNotificationType(type?: string | null): boolean {
+  const t = String(type || '');
+  return SYSTEM_NOTIFICATION_TYPES.has(t) || SUPPORT_NOTIFICATION_TYPES.has(t);
+}
+
+export function sanitizeServerNotificationActor(type?: string | null): {
+  actor_id: string;
+  actor: { id: string; username: string; display_name: string; avatar_url: null };
+} | null {
+  const t = String(type || '');
+  if (SUPPORT_NOTIFICATION_TYPES.has(t)) {
+    return { actor_id: 'support_team', actor: { ...SUPPORT_TEAM_ACTOR } };
+  }
+  if (SYSTEM_NOTIFICATION_TYPES.has(t)) {
+    return { actor_id: 'system', actor: { ...SYSTEM_ACTOR } };
+  }
+  return null;
+}
+
+export function sanitizeLegacyAdminNotifications(targetDb: typeof db = db): {
+  systemUpdated: number;
+  supportUpdated: number;
+} {
+  const systemTypes = Array.from(SYSTEM_NOTIFICATION_TYPES);
+  const placeholders = systemTypes.map(() => '?').join(', ');
+  const systemActorJson = JSON.stringify(SYSTEM_ACTOR);
+  const supportActorJson = JSON.stringify(SUPPORT_TEAM_ACTOR);
+
+  const sysRes = targetDb
+    .prepare(
+      `UPDATE notifications
+       SET actor_id = 'system', actor_json = ?
+       WHERE type IN (${placeholders})
+         AND (actor_id != 'system' OR actor_json IS NULL OR actor_json != ?)`
+    )
+    .run(systemActorJson, ...systemTypes, systemActorJson) as { changes?: number };
+
+  const supRes = targetDb
+    .prepare(
+      `UPDATE notifications
+       SET actor_id = 'support_team', actor_json = ?
+       WHERE type = 'support_reply'
+         AND (actor_id != 'support_team' OR actor_json IS NULL OR actor_json != ?)`
+    )
+    .run(supportActorJson, supportActorJson) as { changes?: number };
+
+  return {
+    systemUpdated: Number(sysRes?.changes || 0),
+    supportUpdated: Number(supRes?.changes || 0),
+  };
+}
+
 // Render-safe IPv4 SMTP transporter
 export function createModerationTransporter() {
   const targetHost = process.env.SMTP_HOST || 'smtp.gmail.com';
@@ -155,6 +246,8 @@ export function buildModerationTemplate(params: {
   let notificationType = 'account_warning';
   let ctaLabel = 'Review Account Status';
 
+  const formattedActionDate = new Date().toLocaleDateString('en-US', { dateStyle: 'medium' });
+
   if (kind === 'warning') {
     accent = '#D97706';
     badgeLabel = `Strike ${strikeCount} · Warning`;
@@ -163,7 +256,7 @@ export function buildModerationTemplate(params: {
       'Your account received an official warning. Repeated violations can lead to messaging restrictions, temporary suspension, or permanent removal.';
     subject = `Official Warning: LiveConnect (@${username})`;
     notificationTitle = 'Account Warning Issued';
-    notificationMessage = `Rule: ${ruleTitle}. Reason: ${reason}. Please review our Community Guidelines.`;
+    notificationMessage = `Rule: ${ruleTitle}. Reason: ${reason}. Date: ${formattedActionDate}. Please review our Community Guidelines.`;
     notificationType = 'account_warning';
   } else if (kind === 'restricted') {
     accent = '#EA580C';
@@ -173,7 +266,7 @@ export function buildModerationTemplate(params: {
       'Some features such as sending new direct messages, starting calls, and following new users have been temporarily restricted.';
     subject = `Account Restricted: LiveConnect (@${username})`;
     notificationTitle = 'Account Features Restricted';
-    notificationMessage = `Messaging & calling restricted${formattedEndDate ? ` until ${formattedEndDate}` : ''}. Reason: ${reason}`;
+    notificationMessage = `Messaging & calling restricted${formattedEndDate ? ` until ${formattedEndDate}` : ''}. Rule: ${ruleTitle}. Reason: ${reason}. Date: ${formattedActionDate}.`;
     notificationType = 'account_restricted';
   } else if (kind === 'suspend') {
     accent = '#DC2626';
@@ -183,7 +276,7 @@ export function buildModerationTemplate(params: {
       'Your account is temporarily invisible to others and all active sessions have been signed out. Your data has been preserved safely.';
     subject = `Your account has been suspended - LiveConnect (@${username})`;
     notificationTitle = 'Account Suspended';
-    notificationMessage = `Suspended${formattedEndDate ? ` until ${formattedEndDate}` : ''}. Rule: ${ruleTitle}. Request a review if you think this is a mistake.`;
+    notificationMessage = `Suspended${formattedEndDate ? ` until ${formattedEndDate}` : ''}. Rule: ${ruleTitle}. Reason: ${reason}. Date: ${formattedActionDate}. Request a review if you think this is a mistake.`;
     notificationType = 'account_suspended';
     ctaLabel = 'Request Review / Appeal';
   } else if (kind === 'permanent_ban') {
@@ -194,7 +287,7 @@ export function buildModerationTemplate(params: {
       'Due to repeated or severe violations of our safety policies, your LiveConnect account has been permanently disabled and all active sessions revoked.';
     subject = `Account Permanently Disabled - LiveConnect (@${username})`;
     notificationTitle = 'Account Permanently Disabled';
-    notificationMessage = `Rule: ${ruleTitle}. Data scheduled for deletion${formattedDeletionDate ? ` on ${formattedDeletionDate}` : ' in 30 days'} unless an appeal is approved.`;
+    notificationMessage = `Rule: ${ruleTitle}. Reason: ${reason}. Date: ${formattedActionDate}. Data scheduled for deletion${formattedDeletionDate ? ` on ${formattedDeletionDate}` : ' in 30 days'} unless an appeal is approved.`;
     notificationType = 'account_disabled';
     ctaLabel = 'Submit Final Appeal';
   } else if (kind === 'restore') {
@@ -295,25 +388,20 @@ export async function sendModerationEmail(toEmail: string, template: RenderedMod
 
 function insertTargetUserSystemNotification(
   targetUserId: string,
-  adminId: string,
+  _adminId: string,
   template: RenderedModerationTemplate,
   referenceId?: string
 ) {
   const nowIso = new Date().toISOString();
   const notifId = `notif_mod_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const systemActor = {
-    id: adminId || 'system_safety',
-    username: 'liveconnect_safety',
-    display_name: 'LiveConnect Safety',
-    avatar_url: null,
-  };
+  const systemActor = { ...SYSTEM_ACTOR };
   db.prepare(`
     INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, actor_json, is_read, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
   `).run(
     notifId,
     targetUserId,
-    adminId || 'system_safety',
+    'system',
     template.notificationType,
     template.notificationTitle,
     template.notificationMessage,
