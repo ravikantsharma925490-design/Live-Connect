@@ -666,11 +666,16 @@ export function useCall(currentUser?: Profile | null) {
               category: 'call',
             });
 
-            fetch('/api/calls/action', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ callId: foundCall.id, action: 'ring', userId: currentUser.id }),
-            }).catch(() => {});
+            void getAuthHeaders()
+              .catch(() => ({}))
+              .then((authHeaders) =>
+                fetch('/api/calls/action', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', ...authHeaders },
+                  body: JSON.stringify({ callId: foundCall.id, action: 'ring' }),
+                })
+              )
+              .catch(() => {});
           }
         } catch {
           // ignore hybrid incoming poll error
@@ -886,11 +891,16 @@ export function useCall(currentUser?: Profile | null) {
               category: 'call',
             });
 
-            fetch('/api/calls/action', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ callId: foundCall.id, action: 'ring', userId: currentUser.id }),
-            }).catch(() => {});
+            void getAuthHeaders()
+              .catch(() => ({}))
+              .then((authHeaders) =>
+                fetch('/api/calls/action', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', ...authHeaders },
+                  body: JSON.stringify({ callId: foundCall.id, action: 'ring' }),
+                })
+              )
+              .catch(() => {});
           }
         } else if (incomingCallRef.current) {
           if (Date.now() - incomingCallReceivedAtRef.current > 45000) {
@@ -907,9 +917,10 @@ export function useCall(currentUser?: Profile | null) {
             return;
           }
 
+          const statusAuthHeaders = await getAuthHeaders().catch(() => ({}));
           const statusRes = await fetch('/api/calls/status', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...statusAuthHeaders },
             body: JSON.stringify({ callId: incomingCallRef.current.id }),
           });
           if (statusRes.ok) {
@@ -1001,9 +1012,10 @@ export function useCall(currentUser?: Profile | null) {
       const apiCancelPoll = setInterval(async () => {
         if (incomingCallRef.current?.id !== incomingId) return;
         try {
+          const pollAuthHeaders = await getAuthHeaders().catch(() => ({}));
           const res = await fetch('/api/calls/status', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...pollAuthHeaders },
             body: JSON.stringify({ callId: incomingId }),
           });
           if (!res.ok) return;
@@ -1143,9 +1155,10 @@ export function useCall(currentUser?: Profile | null) {
       if (Date.now() < statusBackoffUntil) return;
       statusPollInFlight = true;
       try {
+        const pollAuthHeaders = await getAuthHeaders().catch(() => ({}));
         const res = await fetch('/api/calls/status', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...pollAuthHeaders },
           body: JSON.stringify({ callId }),
         });
         if (res.status === 429) {
@@ -1504,11 +1517,16 @@ export function useCall(currentUser?: Profile | null) {
             callId: newCall.id,
           });
 
-          fetch('/api/calls/action', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ callId: newCall.id, action: 'cancel', userId: currentUser.id }),
-          }).catch(() => {});
+          void getAuthHeaders()
+            .catch(() => ({}))
+            .then((authHeaders) =>
+              fetch('/api/calls/action', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...authHeaders },
+                body: JSON.stringify({ callId: newCall.id, action: 'cancel' }),
+              })
+            )
+            .catch(() => {});
         }
 
         updateCallInHistory(currentUser.id, newCall.id, {
@@ -1622,16 +1640,20 @@ export function useCall(currentUser?: Profile | null) {
         }
       }
 
-      fetch('/api/calls/action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          callId: callToAnswer.id,
-          action: 'accept',
-          userId: currentUser.id,
-          calleeDeviceId,
-        }),
-      }).catch(() => {});
+      void getAuthHeaders()
+        .catch(() => ({}))
+        .then((authHeaders) =>
+          fetch('/api/calls/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({
+              callId: callToAnswer.id,
+              action: 'accept',
+              calleeDeviceId,
+            }),
+          })
+        )
+        .catch(() => {});
     }
 
     try {
@@ -1676,11 +1698,16 @@ export function useCall(currentUser?: Profile | null) {
         }
       }
 
-      fetch('/api/calls/action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ callId: callToReject.id, action: 'reject', userId: currentUser?.id }),
-      }).catch(() => {});
+      void getAuthHeaders()
+        .catch(() => ({}))
+        .then((authHeaders) =>
+          fetch('/api/calls/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ callId: callToReject.id, action: 'reject' }),
+          })
+        )
+        .catch(() => {});
     }
 
     if (currentUser?.id) {
@@ -1755,11 +1782,16 @@ export function useCall(currentUser?: Profile | null) {
         }
       }
 
-      fetch('/api/calls/action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ callId: callToCancel.id, action: 'cancel', userId: currentUser?.id }),
-      }).catch(() => {});
+      void getAuthHeaders()
+        .catch(() => ({}))
+        .then((authHeaders) =>
+          fetch('/api/calls/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ callId: callToCancel.id, action: 'cancel' }),
+          })
+        )
+        .catch(() => {});
     }
 
     if (currentUser?.id) {
@@ -1839,11 +1871,16 @@ export function useCall(currentUser?: Profile | null) {
         }
       }
 
-      fetch('/api/calls/action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ callId: callToEnd.id, action: 'end', userId: currentUser?.id }),
-      }).catch(() => {});
+      void getAuthHeaders()
+        .catch(() => ({}))
+        .then((authHeaders) =>
+          fetch('/api/calls/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ callId: callToEnd.id, action: 'end' }),
+          })
+        )
+        .catch(() => {});
     }
 
     if (currentUser?.id) {

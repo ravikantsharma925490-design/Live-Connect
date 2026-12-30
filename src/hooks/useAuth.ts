@@ -498,7 +498,6 @@ export function useAuth() {
               ...headers,
             },
             body: JSON.stringify({
-              userId,
               updates: {
                 username: activePub.username,
                 display_name: activePub.display_name,
@@ -1294,8 +1293,8 @@ export function useAuth() {
 
     const cleanUsername = details.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
     const authToken = auth.currentUser
-      ? await auth.currentUser.getIdToken().catch(() => getStoredToken())
-      : getStoredToken();
+      ? await auth.currentUser.getIdToken().catch(() => getStoredToken() || session?.access_token || '')
+      : getStoredToken() || session?.access_token || '';
 
     if (isFirebaseSessionActive(targetUser.id)) {
       const prep = await preparePhoneForSaveApi(
@@ -1323,7 +1322,6 @@ export function useAuth() {
       method: 'POST',
       headers: buildAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
-        userId: targetUser.id,
         username: cleanUsername,
         displayName: details.displayName,
         country: details.country,
@@ -1799,7 +1797,7 @@ export function useAuth() {
               const upRes = await fetch('/api/auth/update-profile', {
                 method: 'POST',
                 headers: buildAuthHeaders(idTok, { 'Content-Type': 'application/json' }),
-                body: JSON.stringify({ userId: user.id, updates }),
+                body: JSON.stringify({ updates }),
                 signal: controller.signal,
               });
               const upData = await upRes.json().catch(() => null);
@@ -1823,8 +1821,8 @@ export function useAuth() {
     try {
       const res = await fetch('/api/auth/update-profile', {
         method: 'POST',
-        headers: buildAuthHeaders(token, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ userId: user.id, updates }),
+        headers: buildAuthHeaders(token || session?.access_token || '', { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ updates }),
       });
 
       const data = await res.json();

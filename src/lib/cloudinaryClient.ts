@@ -33,6 +33,7 @@ export function validateClientCloudinaryFileSize(
   }
 }
 
+import { getAuthHeaders } from '@/src/lib/authHeader';
 import { deleteCachedMediaUrl, saveMediaBlobToLocalCache } from './localMediaCache';
 
 export function extractCloudinaryPublicIdFromUrl(url: string | null | undefined): string | null {
@@ -259,10 +260,12 @@ export async function uploadMediaToCloudinary(options: {
   const finalName = fileName || (fileOrBlob as File).name || 'attachment.bin';
 
   // 3. Send Request to Secure Backend API
+  const authHeaders = await getAuthHeaders().catch(() => ({}));
   const response = await fetch('/api/cloudinary/upload', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders,
     },
     body: JSON.stringify({
       base64Data,
@@ -297,10 +300,12 @@ export async function deleteCloudinaryAsset(
   if (!publicId) return true;
 
   try {
+    const authHeaders = await getAuthHeaders().catch(() => ({}));
     const response = await fetch('/api/cloudinary/delete', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...authHeaders,
       },
       body: JSON.stringify({
         cloudinary_public_id: publicId,

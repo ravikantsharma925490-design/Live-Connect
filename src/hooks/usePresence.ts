@@ -19,57 +19,71 @@ import {
   tsToIso,
 } from '@/src/lib/firebase/client';
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 export function usePresence(currentUserId?: string) {
   const [onlineUsers, setOnlineUsers] = useState<Record<string, { is_online: boolean; last_seen: string }>>({});
   // Re-evaluation tick every 10 seconds to auto-expire stale heartbeats
   const [, setTick] = useState(0);
   const presenceBusRef = useRef<BroadcastChannel | null>(null);
+  const authHeadersRef = useRef<Record<string, string>>({});
 
-  // Send offline beacon
-  const sendOfflineStatus = useCallback((userId: string, skipRestFallback = false) => {
-    if (!userId) return;
-    const now = new Date().toISOString();
-
-    if (isFirebaseSessionActive(userId)) {
-      updateDoc(doc(db, 'public_profiles', userId), {
-        isOnline: false,
-        lastSeen: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
-      return;
+  const getSyncPresenceAuthHeaders = useCallback((): Record<string, string> => {
+    const cached = authHeadersRef.current;
+    if (cached.Authorization) return cached;
+    if (typeof window !== 'undefined') {
+      try {
+        const token = localStorage.getItem('liveconnect_session_token');
+        if (token) return { Authorization: `Bearer ${token}` };
+      } catch {}
     }
-
-    if (skipRestFallback) return;
-
-    try {
-      const payload = JSON.stringify({ userId });
-      if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
-        const blob = new Blob([payload], { type: 'application/json' });
-        navigator.sendBeacon(resolveServerUrl('/api/presence/offline'), blob);
-      } else {
-        fetch('/api/presence/offline', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload,
-          keepalive: true,
-        }).catch(() => {});
-      }
-    } catch {
-      // ignore
-    }
-
-    try {
-      presenceBusRef.current?.postMessage({
-        type: 'PRESENCE_UPDATE',
-        userId,
-        is_online: false,
-        last_seen: now,
-      });
-    } catch {
-      // ignore
-    }
+    return {};
   }, []);
+
+  // Send offline status using fetch with keepalive (supports Authorization header)
+  const sendOfflineStatus = useCallback(
+    (userId: string, skipRestFallback = false) => {
+      if (!userId) return;
+      const now = new Date().toISOString();
+
+      if (isFirebaseSessionActive(userId)) {
+        updateDoc(doc(db, 'public_profiles', userId), {
+          isOnline: false,
+          lastSeen: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        return;
+      }
+
+      if (skipRestFallback) return;
+
+      const authHeaders = getSyncPresenceAuthHeaders();
+      if (authHeaders.Authorization) {
+        try {
+          fetch(resolveServerUrl('/api/presence/offline'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({}),
+            keepalive: true,
+          }).catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        presenceBusRef.current?.postMessage({
+          type: 'PRESENCE_UPDATE',
+          userId,
+          is_online: false,
+          last_seen: now,
+        });
+      } catch {
+        // ignore
+      }
+    },
+    [getSyncPresenceAuthHeaders]
+  );
 
   // Send online heartbeat
   const sendOnlineHeartbeat = useCallback((userId: string) => {
@@ -83,15 +97,19 @@ export function usePresence(currentUserId?: string) {
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     } else {
-      try {
-        fetch('/api/presence/heartbeat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId }),
-        }).catch(() => {});
-      } catch {
-        // ignore
-      }
+      void getAuthHeaders()
+        .then((authHeaders) => {
+          authHeadersRef.current = authHeaders;
+          if (!authHeaders.Authorization) return;
+          return fetch('/api/presence/heartbeat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({}),
+          });
+        })
+        .catch(() => {
+          // ignore
+        });
     }
 
     setOnlineUsers((prev) => ({

@@ -9,6 +9,7 @@ import {
   CloudinaryMediaCategory,
   CLOUDINARY_CLIENT_ERROR_MESSAGES,
 } from './cloudinaryClient';
+import { getAuthHeaders } from './authHeader';
 import { saveMediaBlobToLocalCache } from './localMediaCache';
 
 export interface UploadMediaResult {
@@ -211,10 +212,12 @@ export async function uploadMediaToServer(
     const approximateSizeBytes = Math.round((base64Data.length * 3) / 4);
     validateClientCloudinaryFileSize(approximateSizeBytes, targetCategory);
 
+    const authHeaders = await getAuthHeaders().catch(() => ({}));
     const response = await fetch('/api/cloudinary/upload', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...authHeaders,
       },
       body: JSON.stringify({
         base64Data,

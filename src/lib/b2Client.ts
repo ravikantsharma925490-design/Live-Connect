@@ -3,6 +3,8 @@
  * Enforces file size limits and handles secure upload/replace/delete operations via server API.
  */
 
+import { getAuthHeaders } from '@/src/lib/authHeader';
+
 export const B2_CLIENT_SIZE_LIMITS = {
   profile: 1 * 1024 * 1024, // 1 MB
   'chat-photo': 2 * 1024 * 1024, // 2 MB
@@ -78,10 +80,12 @@ export async function uploadMediaToB2(options: {
   const finalName = fileName || (fileOrBlob as File).name || 'attachment.bin';
 
   // 3. Send Request to Secure Backend API
+  const authHeaders = await getAuthHeaders().catch(() => ({}));
   const response = await fetch('/api/b2/upload', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders,
     },
     body: JSON.stringify({
       base64Data,
@@ -196,9 +200,10 @@ export async function removeProfilePictureFromB2(options: {
 export async function deleteB2Object(b2FileId: string): Promise<boolean> {
   if (!b2FileId) return true;
 
+  const authHeaders = await getAuthHeaders().catch(() => ({}));
   const res = await fetch('/api/b2/delete', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({ b2_file_id: b2FileId }),
   });
 

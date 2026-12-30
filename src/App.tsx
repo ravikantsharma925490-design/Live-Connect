@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { SplashScreen } from '@/src/components/ui/SplashScreen';
 import { useAuth } from '@/src/hooks/useAuth';
@@ -30,9 +30,6 @@ import { SupportTicketsModal } from '@/src/components/support/SupportTicketsModa
 import { ProfileModal } from '@/src/components/profile/ProfileModal';
 import { QrScannerModal } from '@/src/components/profile/QrScannerModal';
 import { RequestVerificationModal } from '@/src/components/profile/RequestVerificationModal';
-import { SettingsModal } from '@/src/components/settings/SettingsModal';
-import { BlockedUsersModal } from '@/src/components/settings/BlockedUsersModal';
-import { MyFriendsModal } from '@/src/components/settings/MyFriendsModal';
 import { NotificationModal } from '@/src/components/notifications/NotificationModal';
 import { LanguageSelectorModal } from '@/src/components/language/LanguageSelectorModal';
 import { Toast } from '@/src/components/ui/Toast';
@@ -40,10 +37,6 @@ import { PushBanner } from '@/src/components/ui/PushBanner';
 import { PwaInstallBanner } from '@/src/components/pwa/PwaInstallBanner';
 import { PwaUpdateToast } from '@/src/components/pwa/PwaUpdateToast';
 import { usePwaLifecycle } from '@/src/hooks/usePwaLifecycle';
-import { TermsConditions } from '@/src/components/legal/TermsConditions';
-import { PrivacyPolicy } from '@/src/components/legal/PrivacyPolicy';
-import { LegalModal } from '@/src/components/legal/LegalModal';
-import { DeleteAccountPage } from '@/src/components/legal/DeleteAccountPage';
 import { OnboardingScreen } from '@/src/components/auth/OnboardingScreen';
 import { VerifyEmailLinkScreen } from '@/src/components/auth/VerifyEmailLinkScreen';
 import { CompleteProfileModal } from '@/src/components/auth/CompleteProfileModal';
@@ -61,8 +54,32 @@ import { AccountRestoredModal } from '@/src/components/moderation/AccountRestore
 import { ReportUserModal } from '@/src/components/moderation/ReportUserModal';
 import { UnderMaintenanceScreen } from '@/src/components/moderation/UnderMaintenanceScreen';
 import { WarningsBannerModal } from '@/src/components/moderation/WarningsBannerModal';
-import { AdminRoot } from '@/src/components/admin/AdminRoot';
 import { AppUpdateModal } from '@/src/components/ui/AppUpdateModal';
+
+const AdminRoot = lazy(() =>
+  import('@/src/components/admin/AdminRoot').then((m) => ({ default: m.AdminRoot }))
+);
+const SettingsModal = lazy(() =>
+  import('@/src/components/settings/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const BlockedUsersModal = lazy(() =>
+  import('@/src/components/settings/BlockedUsersModal').then((m) => ({ default: m.BlockedUsersModal }))
+);
+const MyFriendsModal = lazy(() =>
+  import('@/src/components/settings/MyFriendsModal').then((m) => ({ default: m.MyFriendsModal }))
+);
+const TermsConditions = lazy(() =>
+  import('@/src/components/legal/TermsConditions').then((m) => ({ default: m.TermsConditions }))
+);
+const PrivacyPolicy = lazy(() =>
+  import('@/src/components/legal/PrivacyPolicy').then((m) => ({ default: m.PrivacyPolicy }))
+);
+const LegalModal = lazy(() =>
+  import('@/src/components/legal/LegalModal').then((m) => ({ default: m.LegalModal }))
+);
+const DeleteAccountPage = lazy(() =>
+  import('@/src/components/legal/DeleteAccountPage').then((m) => ({ default: m.DeleteAccountPage }))
+);
 import { applyRuntimeChatThemes } from '@/src/lib/chatThemes';
 import { fetchAppConfigSnapshot, AppConfigSnapshot } from '@/src/lib/bannedWordsCheck';
 import { isFirebaseSessionActive } from '@/src/lib/firebase/client';
@@ -97,7 +114,17 @@ export default function App() {
     (window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin/'));
 
   if (isAdminPath) {
-    return <AdminRoot />;
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen-safe w-full bg-neutral-950 text-white flex items-center justify-center">
+            <div className="w-8 h-8 rounded-full border-2 border-sky-500/30 border-t-sky-400 animate-spin" />
+          </div>
+        }
+      >
+        <AdminRoot />
+      </Suspense>
+    );
   }
 
   return <LiveConnectApp />;
@@ -1071,24 +1098,35 @@ function LiveConnectApp() {
 
   // Public standalone view of Terms, Privacy & Delete Account Policy
   if (typeof window !== 'undefined') {
+    const legalFallback = (
+      <div className="h-screen-safe w-screen bg-neutral-950 text-white flex items-center justify-center">
+        <div className="w-7 h-7 rounded-full border-2 border-sky-500/30 border-t-sky-400 animate-spin" />
+      </div>
+    );
     if (currentPathname === '/app/help/delete-account' || currentPathname === '/delete-account') {
       return (
         <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-          <DeleteAccountPage onBack={() => navigateToPath('/')} />
+          <Suspense fallback={legalFallback}>
+            <DeleteAccountPage onBack={() => navigateToPath('/')} />
+          </Suspense>
         </div>
       );
     }
     if (currentPathname === '/terms') {
       return (
         <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-          <TermsConditions onBack={() => navigateToPath('/')} />
+          <Suspense fallback={legalFallback}>
+            <TermsConditions onBack={() => navigateToPath('/')} />
+          </Suspense>
         </div>
       );
     }
     if (currentPathname === '/privacy') {
       return (
         <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-          <PrivacyPolicy onBack={() => navigateToPath('/')} />
+          <Suspense fallback={legalFallback}>
+            <PrivacyPolicy onBack={() => navigateToPath('/')} />
+          </Suspense>
         </div>
       );
     }
@@ -1126,17 +1164,26 @@ function LiveConnectApp() {
   // Unauthenticated view (Support public standalone view of Terms & Privacy for App Store / Play Store Review)
   if (!user || (!profile && !needsOnboarding)) {
     if (typeof window !== 'undefined') {
+      const legalFallback = (
+        <div className="h-screen-safe w-screen bg-neutral-950 text-white flex items-center justify-center">
+          <div className="w-7 h-7 rounded-full border-2 border-sky-500/30 border-t-sky-400 animate-spin" />
+        </div>
+      );
       if (currentPathname === '/app/help/terms' || currentPathname === '/terms') {
         return (
           <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-            <TermsConditions onBack={() => navigateToPath('/')} />
+            <Suspense fallback={legalFallback}>
+              <TermsConditions onBack={() => navigateToPath('/')} />
+            </Suspense>
           </div>
         );
       }
       if (currentPathname === '/app/help/privacy' || currentPathname === '/privacy') {
         return (
           <div className="h-screen-safe w-screen bg-neutral-950 text-white overflow-hidden">
-            <PrivacyPolicy onBack={() => navigateToPath('/')} />
+            <Suspense fallback={legalFallback}>
+              <PrivacyPolicy onBack={() => navigateToPath('/')} />
+            </Suspense>
           </div>
         );
       }
@@ -1587,11 +1634,15 @@ function LiveConnectApp() {
         }}
       />
 
-      <LegalModal
-        isOpen={isGuidelinesOpen}
-        onClose={() => setIsGuidelinesOpen(false)}
-        initialTab="terms"
-      />
+      {isGuidelinesOpen && (
+        <Suspense fallback={null}>
+          <LegalModal
+            isOpen={isGuidelinesOpen}
+            onClose={() => setIsGuidelinesOpen(false)}
+            initialTab="terms"
+          />
+        </Suspense>
+      )}
 
       {/* Deep-Link ?joinFamily=<code> Invite Confirmation Modal */}
       <JoinFamilyModal
@@ -1722,41 +1773,45 @@ function LiveConnectApp() {
         }}
       />
 
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        currentUser={profile}
-        onSignOut={signOut}
-        blockedCount={socialRelations.blockedByMeSet.size}
-        onOpenBlockedUsers={() => setIsBlockedModalOpen(true)}
-        onOpenAccountStatus={() => setIsAccountStatusOpen(true)}
-        onOpenRequestVerification={() => setIsRequestVerificationOpen(true)}
-        isPrivate={Boolean(selfMeta?.isPrivate ?? profile?.is_private)}
-        useMyLocation={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
-        onUpdatePrivacySettings={updatePrivacyAndFriendSettings}
-        socialMediaHandles={appConfig?.socialMediaHandles}
-        onRefreshSocialHandles={refreshAppConfig}
-        onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
-        friendIds={Array.from(socialRelations.friendsSet).filter(
-          (id) => !socialRelations.isBlocked(id)
-        )}
-        onSelectUser={(p) => {
-          setViewingProfile(p);
-          setIsProfileOpen(true);
-        }}
-        onStartChat={async (targetId, targetProfile) => {
-          setActiveTab('messages');
-          const convId = await safeStartConversation(targetId, targetProfile);
-          if (convId) {
-            setActiveConversationId(convId);
-          }
-        }}
-        onRemoveFriend={socialRelations.removeFriend}
-        onOpenAddFriends={() => {
-          setAddFriendsInitialRequests(false);
-          setShowAddFriends(true);
-        }}
-      />
+      {isSettingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            isOpen={isSettingsOpen}
+            onClose={() => setIsSettingsOpen(false)}
+            currentUser={profile}
+            onSignOut={signOut}
+            blockedCount={socialRelations.blockedByMeSet.size}
+            onOpenBlockedUsers={() => setIsBlockedModalOpen(true)}
+            onOpenAccountStatus={() => setIsAccountStatusOpen(true)}
+            onOpenRequestVerification={() => setIsRequestVerificationOpen(true)}
+            isPrivate={Boolean(selfMeta?.isPrivate ?? profile?.is_private)}
+            useMyLocation={Boolean(selfMeta?.useMyLocation ?? profile?.use_my_location ?? true)}
+            onUpdatePrivacySettings={updatePrivacyAndFriendSettings}
+            socialMediaHandles={appConfig?.socialMediaHandles}
+            onRefreshSocialHandles={refreshAppConfig}
+            onOpenBubblePicker={() => setIsBubblePickerOpen(true)}
+            friendIds={Array.from(socialRelations.friendsSet).filter(
+              (id) => !socialRelations.isBlocked(id)
+            )}
+            onSelectUser={(p) => {
+              setViewingProfile(p);
+              setIsProfileOpen(true);
+            }}
+            onStartChat={async (targetId, targetProfile) => {
+              setActiveTab('messages');
+              const convId = await safeStartConversation(targetId, targetProfile);
+              if (convId) {
+                setActiveConversationId(convId);
+              }
+            }}
+            onRemoveFriend={socialRelations.removeFriend}
+            onOpenAddFriends={() => {
+              setAddFriendsInitialRequests(false);
+              setShowAddFriends(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       <AddFriendsScreen
         isOpen={showAddFriends}
@@ -1825,39 +1880,47 @@ function LiveConnectApp() {
         }}
       />
 
-      <BlockedUsersModal
-        isOpen={isBlockedModalOpen}
-        onClose={() => setIsBlockedModalOpen(false)}
-        blockedUserIds={socialRelations.blockedByMeSet}
-        onUnblock={socialRelations.unblockUser}
-        currentUserId={profile?.id}
-      />
+      {isBlockedModalOpen && (
+        <Suspense fallback={null}>
+          <BlockedUsersModal
+            isOpen={isBlockedModalOpen}
+            onClose={() => setIsBlockedModalOpen(false)}
+            blockedUserIds={socialRelations.blockedByMeSet}
+            onUnblock={socialRelations.unblockUser}
+            currentUserId={profile?.id}
+          />
+        </Suspense>
+      )}
 
-      <MyFriendsModal
-        isOpen={isMyFriendsOpen}
-        onClose={() => setIsMyFriendsOpen(false)}
-        currentUserId={profile?.id}
-        friendIds={visibleFriendIds}
-        isUserOnline={isUserOnline}
-        onSelectUser={(friendProfile) => {
-          setViewingProfile(friendProfile);
-          setIsProfileOpen(true);
-        }}
-        onStartChat={async (targetId, targetProfile) => {
-          setIsMyFriendsOpen(false);
-          setActiveTab('messages');
-          const convId = await safeStartConversation(targetId, targetProfile);
-          if (convId) {
-            setActiveConversationId(convId);
-          }
-        }}
-        onRemoveFriend={socialRelations.removeFriend}
-        onOpenAddFriends={() => {
-          setIsMyFriendsOpen(false);
-          setAddFriendsInitialRequests(false);
-          setShowAddFriends(true);
-        }}
-      />
+      {isMyFriendsOpen && (
+        <Suspense fallback={null}>
+          <MyFriendsModal
+            isOpen={isMyFriendsOpen}
+            onClose={() => setIsMyFriendsOpen(false)}
+            currentUserId={profile?.id}
+            friendIds={visibleFriendIds}
+            isUserOnline={isUserOnline}
+            onSelectUser={(friendProfile) => {
+              setViewingProfile(friendProfile);
+              setIsProfileOpen(true);
+            }}
+            onStartChat={async (targetId, targetProfile) => {
+              setIsMyFriendsOpen(false);
+              setActiveTab('messages');
+              const convId = await safeStartConversation(targetId, targetProfile);
+              if (convId) {
+                setActiveConversationId(convId);
+              }
+            }}
+            onRemoveFriend={socialRelations.removeFriend}
+            onOpenAddFriends={() => {
+              setIsMyFriendsOpen(false);
+              setAddFriendsInitialRequests(false);
+              setShowAddFriends(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       <AccountStatusModal
         isOpen={isAccountStatusOpen}

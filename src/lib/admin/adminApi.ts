@@ -1,4 +1,5 @@
 import { auth, googleProvider } from '@/src/lib/firebase/client';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 import { reauthenticateWithGoogleAuto } from '@/src/lib/googleAuthClient';
 import type { OfficialMessage, SocialMediaHandleItem, VerificationRequestRecord } from '@/src/types';
 
@@ -551,6 +552,7 @@ export const adminApi = {
 
   uploadOfficialImage: async (file: File): Promise<{ url: string }> => {
     const idToken = await getFirebaseIdToken(false);
+    const fallbackAuthHeaders = idToken ? {} : await getAuthHeaders().catch(() => ({}));
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ''));
@@ -563,6 +565,7 @@ export const adminApi = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...fallbackAuthHeaders,
         ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
       },
       body: JSON.stringify({

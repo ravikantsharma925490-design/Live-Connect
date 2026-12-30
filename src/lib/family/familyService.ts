@@ -2152,14 +2152,19 @@ export async function deleteFamilyMessage(
 
     const publicId = message.cloudinaryPublicId || message.b2FileId;
     if (publicId) {
-      fetch('/api/b2/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cloudinary_public_id: publicId,
-          resource_type: message.mediaType === 'voice' ? 'raw' : 'image',
-        }),
-      }).catch(() => {});
+      void getAuthHeaders()
+        .catch(() => ({}))
+        .then((authHeaders) =>
+          fetch('/api/b2/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({
+              cloudinary_public_id: publicId,
+              resource_type: message.mediaType === 'voice' ? 'raw' : 'image',
+            }),
+          })
+        )
+        .catch(() => {});
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/messages/${message.id}`);

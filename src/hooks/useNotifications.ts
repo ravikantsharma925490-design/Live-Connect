@@ -30,6 +30,7 @@ import {
   isAnonymousAdminNoticeType,
   sanitizeNotificationForUser,
 } from '@/src/lib/adminNotifications';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 export function useNotifications(
   currentUserId?: string,
@@ -58,10 +59,12 @@ export function useNotifications(
     }
 
     try {
+      const authHeaders = await getAuthHeaders();
+      if (!authHeaders.Authorization) return;
       const res = await fetch('/api/notifications/list', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: currentUserId }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({}),
       });
 
       if (res.ok) {
@@ -287,10 +290,12 @@ export function useNotifications(
       }
 
       try {
+        const authHeaders = await getAuthHeaders();
+        if (!authHeaders.Authorization) return;
         await fetch('/api/notifications/mark-read', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: currentUserId, notificationId }),
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ notificationId }),
         });
         busRef.current?.postMessage({ userId: currentUserId });
       } catch (err: any) {
@@ -322,10 +327,12 @@ export function useNotifications(
     }
 
     try {
+      const authHeaders = await getAuthHeaders();
+      if (!authHeaders.Authorization) return;
       await fetch('/api/notifications/mark-all-read', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: currentUserId }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({}),
       });
       busRef.current?.postMessage({ userId: currentUserId });
     } catch (err: any) {
@@ -350,10 +357,12 @@ export function useNotifications(
       }
 
       try {
+        const authHeaders = await getAuthHeaders();
+        if (!authHeaders.Authorization) return;
         await fetch('/api/notifications/delete', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: currentUserId, notificationId }),
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ notificationId }),
         });
         busRef.current?.postMessage({ userId: currentUserId });
       } catch (err: any) {
@@ -401,10 +410,19 @@ export function useNotifications(
       }
 
       try {
+        const authHeaders = await getAuthHeaders();
+        if (!authHeaders.Authorization) return;
         await fetch('/api/notifications/create', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(params),
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            userId: params.userId,
+            type: params.type,
+            title: params.title,
+            message: params.message,
+            referenceId: params.referenceId,
+            actorMeta: params.actorMeta,
+          }),
         });
         busRef.current?.postMessage({ userId: params.userId });
       } catch (err: any) {

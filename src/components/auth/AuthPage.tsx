@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import {
   GoogleAuthProvider,
   signOut as firebaseSignOut,
@@ -36,12 +36,14 @@ import { useLanguage } from '@/src/lib/LanguageContext';
 import { isDesktopWindowsBrowser, isPWAInstalled } from '@/src/lib/platform';
 import { getIsolatedStepUpAuth } from '@/src/lib/firebase/client';
 import { TermsAgreementModal } from '@/src/components/legal/TermsAgreementModal';
-import { LegalModal } from '@/src/components/legal/LegalModal';
+const LegalModal = lazy(() =>
+  import('@/src/components/legal/LegalModal').then((m) => ({ default: m.LegalModal }))
+);
 import { resolveServerUrl } from '@/src/lib/apiBaseUrl';
 import { WORLD_COUNTRIES } from '@/src/lib/worldData';
 import { PHONE_COUNTRIES } from '@/src/lib/phoneCountries';
 import { checkUsernameAvailability, generateUniqueUsernameSuggestion } from '@/src/hooks/useAuth';
-import { uploadMediaToCloudinary, compressProfileImageIfNeeded } from '@/src/lib/cloudinaryClient';
+import { compressProfileImageIfNeeded } from '@/src/lib/cloudinaryClient';
 import { validateTextAgainstBannedWords } from '@/src/lib/bannedWordsCheck';
 import { VerifyEmailOtpScreen } from '@/src/components/auth/VerifyEmailOtpScreen';
 import { isPasskeySupportedOnDevice } from '@/src/lib/passkeyClient';
@@ -451,26 +453,19 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       blobPreviewRef.current = localPreviewUrl;
       setAvatarUrl(localPreviewUrl);
 
-      const res = await uploadMediaToCloudinary({
-        fileOrBlob: file,
-        category: 'profile',
-        userId: signupEmail.trim().toLowerCase() || username || 'signup',
-        fileName: file.name,
-        mimeType: file.type || 'image/jpeg',
+      // Keep compressed image as a local data URL during pre-login signup;
+      // /api/auth/signup/complete uploads it to Cloudinary/B2 after authentication.
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected photo.'));
+        reader.readAsDataURL(file);
       });
-
-      if (res?.url) {
-        await new Promise((resolve) => {
-          const img = new Image();
-          img.onload = () => resolve(true);
-          img.onerror = () => resolve(true);
-          img.src = res.url;
-        });
-        setAvatarUrl(res.url);
-        revokeBlobPreview();
-      } else {
-        throw new Error('Failed to upload photo.');
+      if (!dataUrl.startsWith('data:image/')) {
+        throw new Error('Please choose a valid image file.');
       }
+      setAvatarUrl(dataUrl);
+      revokeBlobPreview();
     } catch (err: any) {
       setAvatarUrl(previousAvatarUrl);
       revokeBlobPreview();
@@ -2126,22 +2121,26 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       />
 
       {/* Detailed Legal Documents Viewer Modal */}
-      <LegalModal
-        isOpen={legalDocModal.isOpen}
-        onClose={() => setLegalDocModal({ isOpen: false, tab: 'terms' })}
-        initialTab={legalDocModal.tab}
-        onAgreeAndContinue={() => {
-          setAgreedTerms(true);
-          setLegalDocModal({ isOpen: false, tab: 'terms' });
-          if (pendingGoogleAfterTerms) {
-            setPendingGoogleAfterTerms(false);
-            void executeGoogleSignIn();
-          } else if (pendingPasskeyAfterTerms) {
-            setPendingPasskeyAfterTerms(false);
-            void executePasskeySignIn();
-          }
-        }}
-      />
+      {legalDocModal.isOpen && (
+        <Suspense fallback={null}>
+          <LegalModal
+            isOpen={legalDocModal.isOpen}
+            onClose={() => setLegalDocModal({ isOpen: false, tab: 'terms' })}
+            initialTab={legalDocModal.tab}
+            onAgreeAndContinue={() => {
+              setAgreedTerms(true);
+              setLegalDocModal({ isOpen: false, tab: 'terms' });
+              if (pendingGoogleAfterTerms) {
+                setPendingGoogleAfterTerms(false);
+                void executeGoogleSignIn();
+              } else if (pendingPasskeyAfterTerms) {
+                setPendingPasskeyAfterTerms(false);
+                void executePasskeySignIn();
+              }
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

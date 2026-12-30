@@ -20,6 +20,7 @@ import {
   tsToIso,
 } from '@/src/lib/firebase/client';
 import { fetchMultiplePublicProfilesFs } from '@/src/lib/firebase/services';
+import { getAuthHeaders } from '@/src/lib/authHeader';
 
 export interface CallHistoryItem extends Call {
   peer: Profile;
@@ -353,10 +354,11 @@ export function useCallHistory(currentUserId?: string) {
     });
 
     try {
+      const authHeaders = await getAuthHeaders().catch(() => ({}));
       const srvRes = await fetch('/api/calls/history', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: currentUserId }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({}),
       });
 
       if (srvRes.ok) {
@@ -421,10 +423,11 @@ export function useCallHistory(currentUserId?: string) {
         return true;
       }
 
+      const authHeaders = await getAuthHeaders().catch(() => ({}));
       await fetch('/api/calls/delete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ callId, userId: currentUserId }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ callId }),
       });
 
       return true;
@@ -460,10 +463,11 @@ export function useCallHistory(currentUserId?: string) {
         return true;
       }
 
+      const authHeaders = await getAuthHeaders().catch(() => ({}));
       await fetch('/api/calls/clear', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: currentUserId }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({}),
       });
 
       return true;

@@ -1053,6 +1053,210 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
   // 1. Check if this message is a CALL LOG card: [CALL_LOG:callType:status:missed/answered:durationOrStatus]
   const isCallLog = message.content?.startsWith('[CALL_LOG:') && message.content.endsWith(']');
 
+  // 2. Check if message is a STICKER: [STICKER:emojiOrIcon:label]
+  const isSticker = !isCallLog && message.content?.startsWith('[STICKER:') && message.content.endsWith(']');
+  let stickerIcon = '';
+  let stickerLabel = '';
+  if (isSticker) {
+    const raw = message.content.slice(9, -1).split(':');
+    stickerIcon = raw[0] || '✨';
+    stickerLabel = raw.slice(1).join(':') || 'Sticker';
+  }
+
+  // 3. Check if message is an IMAGE: [IMAGE:url] or [IMAGE:url:caption]
+  const isImage = !isCallLog && message.content?.startsWith('[IMAGE:') && message.content.endsWith(']');
+  let imageUrl = '';
+  let imageCaption = '';
+  if (isImage) {
+    const inside = message.content.slice(7, -1);
+    if (inside.startsWith('data:image')) {
+      const closingBracketPos = inside.indexOf(';base64,');
+      if (closingBracketPos !== -1) {
+        const nextColon = inside.indexOf(':', closingBracketPos);
+        if (nextColon !== -1) {
+          imageUrl = inside.slice(0, nextColon);
+          imageCaption = inside.slice(nextColon + 1);
+        } else {
+          imageUrl = inside;
+        }
+      } else {
+        imageUrl = inside;
+      }
+    } else if (inside.startsWith('http://') || inside.startsWith('https://')) {
+      const slashIndex = inside.indexOf('/', 8);
+      if (slashIndex !== -1) {
+        const nextColon = inside.indexOf(':', slashIndex);
+        if (nextColon !== -1) {
+          imageUrl = inside.slice(0, nextColon);
+          imageCaption = inside.slice(nextColon + 1);
+        } else {
+          imageUrl = inside;
+        }
+      } else {
+        imageUrl = inside;
+      }
+    } else {
+      const firstColon = inside.indexOf(':');
+      if (firstColon !== -1) {
+        imageUrl = inside.slice(0, firstColon);
+        imageCaption = inside.slice(firstColon + 1);
+      } else {
+        imageUrl = inside;
+      }
+    }
+  }
+  if (imageUrl) {
+    imageUrl = resolveServerUrl(imageUrl);
+  }
+
+  // 4. Check if message is a VIDEO: [VIDEO:url] or [VIDEO:url:caption]
+  const isVideo = !isCallLog && message.content?.startsWith('[VIDEO:') && message.content.endsWith(']');
+  let videoUrl = '';
+  let videoCaption = '';
+  if (isVideo) {
+    const inside = message.content.slice(7, -1);
+    if (inside.startsWith('data:video')) {
+      const b64Pos = inside.indexOf(';base64,');
+      if (b64Pos !== -1) {
+        const nextColon = inside.indexOf(':', b64Pos);
+        if (nextColon !== -1) {
+          videoUrl = inside.slice(0, nextColon);
+          videoCaption = inside.slice(nextColon + 1);
+        } else {
+          videoUrl = inside;
+        }
+      } else {
+        videoUrl = inside;
+      }
+    } else if (inside.startsWith('http://') || inside.startsWith('https://')) {
+      const slashIndex = inside.indexOf('/', 8);
+      if (slashIndex !== -1) {
+        const nextColon = inside.indexOf(':', slashIndex);
+        if (nextColon !== -1) {
+          videoUrl = inside.slice(0, nextColon);
+          videoCaption = inside.slice(nextColon + 1);
+        } else {
+          videoUrl = inside;
+        }
+      } else {
+        videoUrl = inside;
+      }
+    } else {
+      const firstColon = inside.indexOf(':');
+      if (firstColon !== -1) {
+        videoUrl = inside.slice(0, firstColon);
+        videoCaption = inside.slice(firstColon + 1);
+      } else {
+        videoUrl = inside;
+      }
+    }
+  }
+  if (videoUrl) {
+    videoUrl = resolveServerUrl(videoUrl);
+  }
+
+  // 5. Check if message is a VOICE NOTE: [VOICE:duration:dataUrl]
+  const isVoice = !isCallLog && message.content?.startsWith('[VOICE:') && message.content.endsWith(']');
+  let voiceDuration = 1;
+  let voiceAudioSrc = '';
+  if (isVoice) {
+    const tokens = message.content.slice(7, -1);
+    const colonIdx = tokens.indexOf(':');
+    if (colonIdx !== -1) {
+      voiceDuration = parseInt(tokens.slice(0, colonIdx), 10) || 1;
+      voiceAudioSrc = resolveServerUrl(tokens.slice(colonIdx + 1));
+    }
+  }
+
+  // Persistent WhatsApp-style local cache (IndexedDB + memory objectURL) so repeated views cost 0 Cloudinary bandwidth.
+  // Videos use cacheOnly on mount so scrolling past them does not burn Cloudinary video bandwidth before play.
+  const cachedImageUrl = useCachedMediaUrl(imageUrl, { enabled: Boolean(!isCallLog && isImage && imageUrl) });
+  const cachedVideoUrl = useCachedMediaUrl(videoUrl, { enabled: Boolean(!isCallLog && isVideo && videoUrl), cacheOnly: true });
+  const cachedVoiceAudioSrc = useCachedMediaUrl(voiceAudioSrc, { enabled: Boolean(!isCallLog && isVoice && voiceAudioSrc) });
+
+  // 6. Standard text & reply parsing
+  let replyId = message.reply_to_message_id || null;
+  let textBody = message.content || '';
+  if (!isCallLog && !isSticker && !isImage && !isVideo && !isVoice && textBody.startsWith('[REPLY:')) {
+    const closing = textBody.indexOf(']');
+    if (closing !== -1) {
+      replyId = replyId || textBody.substring(7, closing);
+      textBody = textBody.substring(closing + 1).trim();
+    }
+  }
+
+  const copyableText = isCallLog
+    ? ''
+    : isSticker
+    ? `${stickerIcon} ${stickerLabel}`.trim()
+    : isImage
+    ? imageCaption.trim()
+    : isVideo
+    ? videoCaption.trim()
+    : isVoice
+    ? ''
+    : textBody.trim();
+
+  const translatableText =
+    !isCallLog && !isSticker && !isVoice
+      ? isImage
+        ? imageCaption.trim()
+        : isVideo
+        ? videoCaption.trim()
+        : textBody.trim()
+      : '';
+
+  const handleTranslate = useCallback(
+    async (targetLang: WorldLanguage) => {
+      if (!translatableText) return;
+      const cached = getCachedTranslation(translatableText, targetLang.code);
+      if (cached) {
+        activeTranslateReqRef.current += 1;
+        setTranslation({
+          text: cached.translatedText,
+          detectedLanguage: cached.detectedLanguage,
+          lang: targetLang,
+        });
+        setTranslateError(null);
+        setIsTranslating(false);
+        setShowTranslation(true);
+        return;
+      }
+
+      const reqId = ++activeTranslateReqRef.current;
+      setShowTranslation(true);
+      setIsTranslating(true);
+      setTranslateError(null);
+
+      try {
+        const result = await translateChatText({
+          text: translatableText,
+          targetLang,
+        });
+        if (activeTranslateReqRef.current !== reqId) return;
+        setTranslation({
+          text: result.translatedText,
+          detectedLanguage: result.detectedLanguage,
+          lang: targetLang,
+        });
+        setTranslateError(null);
+      } catch (err: any) {
+        if (activeTranslateReqRef.current !== reqId) return;
+        setTranslateError(err?.message || 'Could not translate message.');
+      } finally {
+        if (activeTranslateReqRef.current === reqId) {
+          setIsTranslating(false);
+        }
+      }
+    },
+    [translatableText]
+  );
+
+  useEffect(() => {
+    if (isCallLog || !autoTranslate || isMine || !translatableText || !resolvedTargetLang) return;
+    void handleTranslate(resolvedTargetLang);
+  }, [isCallLog, autoTranslate, isMine, translatableText, resolvedTargetLang?.code, handleTranslate]);
+
   if (isCallLog) {
     const rawTokens = message.content.slice(10, -1).split(':');
     const callType: CallType = rawTokens[0] === 'video' ? 'video' : 'audio';
@@ -1257,157 +1461,6 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     );
   }
 
-  // 2. Check if message is a STICKER: [STICKER:emojiOrIcon:label]
-  const isSticker = message.content?.startsWith('[STICKER:') && message.content.endsWith(']');
-  let stickerIcon = '';
-  let stickerLabel = '';
-  if (isSticker) {
-    const raw = message.content.slice(9, -1).split(':');
-    stickerIcon = raw[0] || '✨';
-    stickerLabel = raw.slice(1).join(':') || 'Sticker';
-  }
-
-  // 3. Check if message is an IMAGE: [IMAGE:url] or [IMAGE:url:caption]
-  const isImage = message.content?.startsWith('[IMAGE:') && message.content.endsWith(']');
-  let imageUrl = '';
-  let imageCaption = '';
-  if (isImage) {
-    const inside = message.content.slice(7, -1);
-    if (inside.startsWith('data:image')) {
-      const closingBracketPos = inside.indexOf(';base64,');
-      if (closingBracketPos !== -1) {
-        const nextColon = inside.indexOf(':', closingBracketPos);
-        if (nextColon !== -1) {
-          imageUrl = inside.slice(0, nextColon);
-          imageCaption = inside.slice(nextColon + 1);
-        } else {
-          imageUrl = inside;
-        }
-      } else {
-        imageUrl = inside;
-      }
-    } else if (inside.startsWith('http://') || inside.startsWith('https://')) {
-      const slashIndex = inside.indexOf('/', 8);
-      if (slashIndex !== -1) {
-        const nextColon = inside.indexOf(':', slashIndex);
-        if (nextColon !== -1) {
-          imageUrl = inside.slice(0, nextColon);
-          imageCaption = inside.slice(nextColon + 1);
-        } else {
-          imageUrl = inside;
-        }
-      } else {
-        imageUrl = inside;
-      }
-    } else {
-      const firstColon = inside.indexOf(':');
-      if (firstColon !== -1) {
-        imageUrl = inside.slice(0, firstColon);
-        imageCaption = inside.slice(firstColon + 1);
-      } else {
-        imageUrl = inside;
-      }
-    }
-  }
-  if (imageUrl) {
-    imageUrl = resolveServerUrl(imageUrl);
-  }
-
-  // 4. Check if message is a VIDEO: [VIDEO:url] or [VIDEO:url:caption]
-  const isVideo = message.content?.startsWith('[VIDEO:') && message.content.endsWith(']');
-  let videoUrl = '';
-  let videoCaption = '';
-  if (isVideo) {
-    const inside = message.content.slice(7, -1);
-    if (inside.startsWith('data:video')) {
-      const b64Pos = inside.indexOf(';base64,');
-      if (b64Pos !== -1) {
-        const nextColon = inside.indexOf(':', b64Pos);
-        if (nextColon !== -1) {
-          videoUrl = inside.slice(0, nextColon);
-          videoCaption = inside.slice(nextColon + 1);
-        } else {
-          videoUrl = inside;
-        }
-      } else {
-        videoUrl = inside;
-      }
-    } else if (inside.startsWith('http://') || inside.startsWith('https://')) {
-      const slashIndex = inside.indexOf('/', 8);
-      if (slashIndex !== -1) {
-        const nextColon = inside.indexOf(':', slashIndex);
-        if (nextColon !== -1) {
-          videoUrl = inside.slice(0, nextColon);
-          videoCaption = inside.slice(nextColon + 1);
-        } else {
-          videoUrl = inside;
-        }
-      } else {
-        videoUrl = inside;
-      }
-    } else {
-      const firstColon = inside.indexOf(':');
-      if (firstColon !== -1) {
-        videoUrl = inside.slice(0, firstColon);
-        videoCaption = inside.slice(firstColon + 1);
-      } else {
-        videoUrl = inside;
-      }
-    }
-  }
-  if (videoUrl) {
-    videoUrl = resolveServerUrl(videoUrl);
-  }
-
-  // 5. Check if message is a VOICE NOTE: [VOICE:duration:dataUrl]
-  const isVoice = message.content?.startsWith('[VOICE:') && message.content.endsWith(']');
-  let voiceDuration = 1;
-  let voiceAudioSrc = '';
-  if (isVoice) {
-    const tokens = message.content.slice(7, -1);
-    const colonIdx = tokens.indexOf(':');
-    if (colonIdx !== -1) {
-      voiceDuration = parseInt(tokens.slice(0, colonIdx), 10) || 1;
-      voiceAudioSrc = resolveServerUrl(tokens.slice(colonIdx + 1));
-    }
-  }
-
-  // Persistent WhatsApp-style local cache (IndexedDB + memory objectURL) so repeated views cost 0 Cloudinary bandwidth.
-  // Videos use cacheOnly on mount so scrolling past them does not burn Cloudinary video bandwidth before play.
-  const cachedImageUrl = useCachedMediaUrl(imageUrl, { enabled: Boolean(isImage && imageUrl) });
-  const cachedVideoUrl = useCachedMediaUrl(videoUrl, { enabled: Boolean(isVideo && videoUrl), cacheOnly: true });
-  const cachedVoiceAudioSrc = useCachedMediaUrl(voiceAudioSrc, { enabled: Boolean(isVoice && voiceAudioSrc) });
-
-  // 6. Standard text & reply parsing
-  let replyId = message.reply_to_message_id || null;
-  let textBody = message.content || '';
-  if (!isSticker && !isImage && !isVideo && !isVoice && textBody.startsWith('[REPLY:')) {
-    const closing = textBody.indexOf(']');
-    if (closing !== -1) {
-      replyId = replyId || textBody.substring(7, closing);
-      textBody = textBody.substring(closing + 1).trim();
-    }
-  }
-
-  const copyableText = isSticker
-    ? `${stickerIcon} ${stickerLabel}`.trim()
-    : isImage
-    ? imageCaption.trim()
-    : isVideo
-    ? videoCaption.trim()
-    : isVoice
-    ? ''
-    : textBody.trim();
-
-  const translatableText =
-    !isSticker && !isVoice
-      ? isImage
-        ? imageCaption.trim()
-        : isVideo
-        ? videoCaption.trim()
-        : textBody.trim()
-      : '';
-
   const isPlainTextBubbleEligible = isPlainTextMessageForBubble({
     content: message.content,
     media_type: message.media_type,
@@ -1432,57 +1485,6 @@ const MessageBubbleComponent: React.FC<MessageBubbleProps> = ({
     : false;
 
   const canCopyText = Boolean(copyableText);
-
-  const handleTranslate = useCallback(
-    async (targetLang: WorldLanguage) => {
-      if (!translatableText) return;
-      const cached = getCachedTranslation(translatableText, targetLang.code);
-      if (cached) {
-        activeTranslateReqRef.current += 1;
-        setTranslation({
-          text: cached.translatedText,
-          detectedLanguage: cached.detectedLanguage,
-          lang: targetLang,
-        });
-        setTranslateError(null);
-        setIsTranslating(false);
-        setShowTranslation(true);
-        return;
-      }
-
-      const reqId = ++activeTranslateReqRef.current;
-      setShowTranslation(true);
-      setIsTranslating(true);
-      setTranslateError(null);
-
-      try {
-        const result = await translateChatText({
-          text: translatableText,
-          targetLang,
-        });
-        if (activeTranslateReqRef.current !== reqId) return;
-        setTranslation({
-          text: result.translatedText,
-          detectedLanguage: result.detectedLanguage,
-          lang: targetLang,
-        });
-        setTranslateError(null);
-      } catch (err: any) {
-        if (activeTranslateReqRef.current !== reqId) return;
-        setTranslateError(err?.message || 'Could not translate message.');
-      } finally {
-        if (activeTranslateReqRef.current === reqId) {
-          setIsTranslating(false);
-        }
-      }
-    },
-    [translatableText]
-  );
-
-  useEffect(() => {
-    if (!autoTranslate || isMine || !translatableText || !resolvedTargetLang) return;
-    void handleTranslate(resolvedTargetLang);
-  }, [autoTranslate, isMine, translatableText, resolvedTargetLang?.code, handleTranslate]);
 
   const handleCopy = (e?: React.MouseEvent) => {
     e?.stopPropagation();

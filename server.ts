@@ -1323,7 +1323,6 @@ const APPEAL_ALLOWED_API_PATHS = new Set([
   '/auth/login',
   '/auth/google',
   '/auth/create-account',
-  '/auth/confirm-user',
   '/auth/send-otp',
   '/auth/verify-otp',
   '/auth/truecaller/initiate',
@@ -3388,11 +3387,40 @@ app.post('/api/auth/signup/complete', async (req, res) => {
         ? 'email_link_verified'
         : 'email_link';
 
+    let resolvedAvatarUrl: string | null =
+      typeof avatarUrl === 'string' && avatarUrl.trim() ? avatarUrl.trim() : null;
+    if (resolvedAvatarUrl && resolvedAvatarUrl.startsWith('data:image/')) {
+      try {
+        const match = resolvedAvatarUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (match) {
+          const imgMime = match[1].toLowerCase();
+          const imgBuf = Buffer.from(match[2], 'base64');
+          const sizeCheck = validateCloudinaryFileSize(imgBuf.length, 'profile');
+          if (!sizeCheck.valid) {
+            return res.status(400).json({ error: sizeCheck.error });
+          }
+          const uploaded = await uploadBufferToCloudinary({
+            buffer: imgBuf,
+            category: 'profile',
+            userId: claims.uid,
+            mimeType: imgMime,
+            fileName: `signup_avatar_${Date.now()}.jpg`,
+          });
+          resolvedAvatarUrl = uploaded?.url || null;
+        } else {
+          resolvedAvatarUrl = null;
+        }
+      } catch (uploadErr: any) {
+        console.warn('[signup/complete] Avatar upload notice:', uploadErr?.message || uploadErr);
+        resolvedAvatarUrl = null;
+      }
+    }
+
     const meta = {
       display_name: cleanDisplayName,
       full_name: cleanDisplayName,
       username: cleanUsername,
-      avatar_url: avatarUrl || null,
+      avatar_url: resolvedAvatarUrl,
       country: country || ipGeo?.country || 'India',
       gender: gender || null,
       provider: 'password',
@@ -3435,7 +3463,7 @@ app.post('/api/auth/signup/complete', async (req, res) => {
         country: country || ipGeo?.country || 'India',
         bio: bio || 'Hey there! I am using LiveConnect.',
         gender: gender || null,
-        avatar_url: avatarUrl || null,
+        avatar_url: resolvedAvatarUrl,
         email: cleanEmail,
         phone_number: e164Phone,
         phone_hash: phoneHash,
@@ -4471,19 +4499,14 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 // 9. Complete Onboarding (Create profile for newly signed-in user with required phone & 18+ age)
-app.post('/api/auth/complete-onboarding', async (req, res) => {
+app.post('/api/auth/complete-onboarding', requireAuth, async (req, res) => {
   try {
     const token = extractBearerToken(req);
-    const verifiedUid = token ? await verifyAuthToken(token) : null;
-    if (token && !verifiedUid) {
-      // Fall back to explicit check if token was provided
-      const sessionInfo = getUserBySessionToken(token);
-      if (!sessionInfo) {
-        // Ignore only if userId provided cleanly below
-      }
+    const targetUserId = String((req as any).authUserId || '').trim();
+    if (!targetUserId) {
+      return res.status(401).json({ error: 'Authentication required' });
     }
     const {
-      userId: bodyUserId,
       username,
       displayName,
       country,
@@ -4496,13 +4519,8 @@ app.post('/api/auth/complete-onboarding', async (req, res) => {
       ageConfirmed,
     } = req.body || {};
 
-    const targetUserId = verifiedUid || bodyUserId;
-    if (!targetUserId) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
     // Ensure Firebase Auth users have a synchronized SQLite user row
-    if (token && verifiedUid && !findUserById(verifiedUid)) {
+    if (token && !findUserById(targetUserId)) {
       const claims = await verifyFirebaseClaims(token);
       if (claims) ensureFirebaseUserRowSynced(claims);
     }
@@ -4636,18 +4654,16 @@ app.post('/api/auth/complete-onboarding', async (req, res) => {
 });
 
 // 10. Update Profile
-app.post('/api/auth/update-profile', async (req, res) => {
+app.post('/api/auth/update-profile', requireAuth, async (req, res) => {
   try {
     const token = extractBearerToken(req);
-    const verifiedUid = token ? await verifyAuthToken(token) : null;
-    const { userId: bodyUserId, updates } = req.body || {};
-
-    const targetUserId = verifiedUid || bodyUserId;
+    const targetUserId = String((req as any).authUserId || '').trim();
     if (!targetUserId) {
       return res.status(401).json({ error: 'Authentication required' });
     }
+    const { updates } = req.body || {};
 
-    if (token && verifiedUid && !findUserById(verifiedUid)) {
+    if (token && !findUserById(targetUserId)) {
       const claims = await verifyFirebaseClaims(token);
       if (claims) ensureFirebaseUserRowSynced(claims);
     }
@@ -5294,14 +5310,56 @@ app.post('/api/location/gps', requireAuth, (req, res) => {
 });
 
 // 11. Reset Password (Request OTP + Verify Reset)
+const resetPasswordRateBuckets = new Map<string, number[]>();
+const RESET_PASSWORD_RATE_MAX = 5;
+const RESET_PASSWORD_RATE_WINDOW_MS = 15 * 60_000;
+const GENERIC_RESET_RESPONSE_MSG =
+  'If an account exists with this email, a reset code has been sent.';
+
+function checkResetPasswordRateLimit(key: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - RESET_PASSWORD_RATE_WINDOW_MS;
+  const recent = (resetPasswordRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (recent.length >= RESET_PASSWORD_RATE_MAX) {
+    const oldest = recent[0] || now;
+    resetPasswordRateBuckets.set(key, recent);
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((oldest + RESET_PASSWORD_RATE_WINDOW_MS - now) / 1000)),
+    };
+  }
+  recent.push(now);
+  resetPasswordRateBuckets.set(key, recent);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
     const { email } = req.body || {};
     if (!email) return res.status(400).json({ error: 'Email is required' });
     const cleanEmail = String(email).trim().toLowerCase();
+
+    const clientIp = getClientIp(req) || 'anonymous';
+    const ipLimit = checkResetPasswordRateLimit(`ip:${clientIp}`);
+    if (!ipLimit.allowed) {
+      res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many password reset requests. Please try again later.',
+        retryAfterSeconds: ipLimit.retryAfterSec,
+      });
+    }
+    const emailLimit = checkResetPasswordRateLimit(`email:${cleanEmail}`);
+    if (!emailLimit.allowed) {
+      res.setHeader('Retry-After', String(emailLimit.retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many password reset requests. Please try again later.',
+        retryAfterSeconds: emailLimit.retryAfterSec,
+      });
+    }
+
     const userRow = findUserByEmail(cleanEmail);
     if (!userRow) {
-      return res.status(404).json({ error: 'No account found with this email address.' });
+      return res.json({ success: true, message: GENERIC_RESET_RESPONSE_MSG });
     }
 
     const code = crypto.randomInt(100000, 1000000).toString();
@@ -5314,11 +5372,8 @@ app.post('/api/auth/reset-password', async (req, res) => {
       'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
     ).run(generateUUID(), cleanEmail, codeHash, 'reset', expiresAt, nowIso);
 
-    const emailSent = await sendOtpEmail(cleanEmail, code).catch(() => false);
-    if (!emailSent) {
-      return res.status(503).json({ error: 'Email delivery is not configured on the server.' });
-    }
-    return res.json({ success: true, emailSent });
+    await sendOtpEmail(cleanEmail, code).catch(() => false);
+    return res.json({ success: true, message: GENERIC_RESET_RESPONSE_MSG });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to send reset code' });
   }
@@ -5359,12 +5414,16 @@ app.post('/api/auth/verify-reset-password', (req, res) => {
       return res.status(400).json({ error: 'Incorrect verification code.' });
     }
 
+    const targetUser = findUserByEmail(cleanEmail);
     db.prepare('UPDATE user_otps SET verified = 1 WHERE id = ?').run(otpRow.id);
     db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE LOWER(email) = LOWER(?)').run(
       hashPassword(String(newPassword)),
       new Date().toISOString(),
       cleanEmail
     );
+    if (targetUser?.id) {
+      revokeAllSessionsForUser(targetUser.id);
+    }
 
     return res.json({ success: true });
   } catch (err: any) {
@@ -5373,11 +5432,10 @@ app.post('/api/auth/verify-reset-password', (req, res) => {
 });
 
 // 12. Update Password (authenticated)
-app.post('/api/auth/update-password', (req, res) => {
+app.post('/api/auth/update-password', requireAuth, (req, res) => {
   try {
-    const token = extractBearerToken(req);
-    const authInfo = getUserBySessionToken(token);
-    if (!authInfo) {
+    const authUserId = String((req as any).authUserId || '').trim();
+    if (!authUserId) {
       return res.status(401).json({ error: 'Not authenticated' });
     }
 
@@ -5389,105 +5447,13 @@ app.post('/api/auth/update-password', (req, res) => {
     db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
       hashPassword(String(newPassword)),
       new Date().toISOString(),
-      authInfo.user.id
+      authUserId
     );
+    revokeAllSessionsForUser(authUserId);
 
-    return res.json({ success: true });
+    return res.json({ success: true, sessionsRevoked: true });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to update password' });
-  }
-});
-
-// 13. Auto Confirm User Endpoint
-app.post('/api/auth/confirm-user', async (req, res) => {
-  try {
-    const { email, password } = req.body || {};
-    if (!email) return res.status(400).json({ error: 'Email is required' });
-    const cleanEmail = String(email).trim().toLowerCase();
-    const deviceId = getRequestDeviceId(req);
-
-    let userRow = findUserByEmail(cleanEmail);
-    const nowIso = new Date().toISOString();
-    const cleanUsername = cleanEmail.split('@')[0].replace(/[^a-z0-9_]/g, '') || 'user';
-
-    if (!userRow && password) {
-      const permanentBlock = findPermanentBanByIdentifier({ email: cleanEmail, deviceId });
-      if (permanentBlock) {
-        return res.status(403).json({
-          error: `Account creation is permanently blocked because this ${permanentBlock.type} is associated with a permanently disabled account.`,
-          code: 'PERMANENT_BAN_BLOCK',
-        });
-      }
-      const userId = generateUUID();
-      const assignedRole = cleanEmail === SUPER_ADMIN_EMAIL ? 'admin' : 'user';
-      const assignedAdminRole = cleanEmail === SUPER_ADMIN_EMAIL ? 'super_admin' : 'none';
-      db.prepare(`
-        INSERT INTO users (id, email, password_hash, email_confirmed, user_metadata, role, admin_role, last_active_at, last_device_id, created_at, updated_at)
-        VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        userId,
-        cleanEmail,
-        hashPassword(String(password)),
-        JSON.stringify({ display_name: cleanUsername, username: cleanUsername, country: 'India' }),
-        assignedRole,
-        assignedAdminRole,
-        nowIso,
-        deviceId,
-        nowIso,
-        nowIso
-      );
-      recordActivityEvent({ eventType: 'user_signup', userId });
-      userRow = findUserById(userId)!;
-    } else if (userRow) {
-      userRow = (await resolveLiveUserRow(userRow.id, syncProfileCacheAfterModeration)) || userRow;
-      if (userRow.status === 'suspended' || userRow.status === 'disabled') {
-        revokeAllSessionsForUser(userRow.id);
-        const appealSession = createSessionForUser(userRow.id, 7, 'appeal_only', deviceId);
-        return res.status(403).json({
-          error:
-            userRow.status === 'disabled'
-              ? 'Your account has been permanently disabled.'
-              : 'Your account has been suspended.',
-          banned: true,
-          accountStatus: userRow.status,
-          banReason: userRow.ban_reason || 'Community Guidelines violation',
-          ruleBroken: userRow.rule_broken || 'community_guidelines',
-          ruleLabel: formatRuleLabel(userRow.rule_broken),
-          banUntil: userRow.ban_until || userRow.banned_until || null,
-          bannedUntil: userRow.ban_until || userRow.banned_until || null,
-          scheduledDeletionAt: userRow.scheduled_deletion_at || null,
-          strikeCount: Number(userRow.strike_count || 0),
-          appealSession,
-          user: formatAuthUser(userRow),
-        });
-      }
-      db.prepare("UPDATE users SET email_confirmed = 1, status = CASE WHEN status = 'deactivated' THEN 'active' ELSE status END, updated_at = ? WHERE id = ?").run(
-        nowIso,
-        userRow.id
-      );
-      userRow = findUserById(userRow.id)!;
-    }
-
-    if (!userRow) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const profile = ensureProfileRecord(userRow.id, {
-      username: cleanUsername,
-      display_name: cleanUsername,
-      email: cleanEmail,
-    });
-    const session = createSessionForUser(userRow.id, 30, 'full', deviceId);
-
-    return res.json({
-      success: true,
-      userId: userRow.id,
-      session,
-      user: formatAuthUser(userRow),
-      profile,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to confirm user' });
   }
 });
 
@@ -7311,12 +7277,50 @@ app.post('/api/auth/truecaller/verify-number', async (req, res) => {
   }
 });
 
-app.post('/api/auth/notify-login', async (req, res) => {
+function escapeEmailHtmlInline(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const notifyLoginRateBuckets = new Map<string, number[]>();
+const NOTIFY_LOGIN_RATE_MAX = 5;
+const NOTIFY_LOGIN_RATE_WINDOW_MS = 10 * 60_000;
+
+function notifyLoginRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const key = String((req as any).authUserId || getClientIp(req) || 'anonymous');
+  const now = Date.now();
+  const windowStart = now - NOTIFY_LOGIN_RATE_WINDOW_MS;
+  const timestamps = (notifyLoginRateBuckets.get(key) || []).filter((ts) => ts > windowStart);
+  if (timestamps.length >= NOTIFY_LOGIN_RATE_MAX) {
+    const oldest = timestamps[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + NOTIFY_LOGIN_RATE_WINDOW_MS - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      error: 'Too many sign-in notification requests. Please wait before trying again.',
+      retryAfterSeconds: retryAfterSec,
+    });
+  }
+  timestamps.push(now);
+  notifyLoginRateBuckets.set(key, timestamps);
+  return next();
+}
+
+app.post('/api/auth/notify-login', requireAuth, notifyLoginRateLimiter, async (req, res) => {
   try {
-    const { email, name: rawName, displayName } = req.body || {};
-    if (!email) return res.status(400).json({ error: 'email is required' });
-    const cleanEmail = String(email).trim().toLowerCase();
-    const name = String(rawName || displayName || cleanEmail.split('@')[0]).trim();
+    const authUserId = String((req as any).authUserId || '').trim();
+    const userRow = (req as any).authUserRow || findUserById(authUserId);
+    const cleanEmail = String(userRow?.email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return res.status(400).json({ error: 'No verified email found for this account' });
+    }
+    const profile = getProfileCachedOrDb(authUserId);
+    const rawName = String(profile?.display_name || profile?.username || cleanEmail.split('@')[0]).trim().slice(0, 120);
+    const safeName = escapeEmailHtmlInline(rawName);
+    const safeEmail = escapeEmailHtmlInline(cleanEmail);
 
     if (process.env.DISABLE_SMTP === 'true' || !isSmtpConfigured()) {
       return res.json({ success: true, message: 'SMTP disabled or unconfigured' });
@@ -7331,7 +7335,7 @@ app.post('/api/auth/notify-login', async (req, res) => {
       from: fromAddr,
       to: cleanEmail,
       subject: 'New Sign-in Notification - LiveConnect',
-      html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#0a0a0a;border-radius:16px;color:#fff;"><h2>LiveConnect</h2><p>New sign-in to your account: <strong>${name}</strong> (${cleanEmail})</p></div>`,
+      html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#0a0a0a;border-radius:16px;color:#fff;"><h2>LiveConnect</h2><p>New sign-in to your account: <strong>${safeName}</strong> (${safeEmail})</p></div>`,
     });
     return res.json({ success: true });
   } catch {
@@ -7342,14 +7346,10 @@ app.post('/api/auth/notify-login', async (req, res) => {
 // ====================================================================
 // PRESENCE ENDPOINTS (SQLite Backed)
 // ====================================================================
-app.post('/api/presence/heartbeat', (req, res) => {
+app.post('/api/presence/heartbeat', requireAuth, (req, res) => {
   try {
-    let body = req.body;
-    if (typeof body === 'string') {
-      try { body = JSON.parse(body); } catch {}
-    }
-    const { userId } = body || {};
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const userId = String((req as any).authUserId || '').trim();
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
 
     const now = new Date().toISOString();
     db.prepare('UPDATE profiles SET is_online = 1, last_seen = ?, updated_at = ? WHERE id = ?').run(
@@ -7368,14 +7368,10 @@ app.post('/api/presence/heartbeat', (req, res) => {
   }
 });
 
-app.post('/api/presence/offline', (req, res) => {
+app.post('/api/presence/offline', requireAuth, (req, res) => {
   try {
-    let body = req.body;
-    if (typeof body === 'string') {
-      try { body = JSON.parse(body); } catch {}
-    }
-    const { userId } = body || {};
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const userId = String((req as any).authUserId || '').trim();
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
 
     const now = new Date().toISOString();
     db.prepare('UPDATE profiles SET is_online = 0, last_seen = ?, updated_at = ? WHERE id = ?').run(
@@ -8613,10 +8609,10 @@ app.post('/api/relations/check-mutual', async (req, res) => {
 // ====================================================================
 // NOTIFICATIONS ENDPOINTS (SQLite Backed)
 // ====================================================================
-app.post('/api/notifications/list', async (req, res) => {
+app.post('/api/notifications/list', requireAuth, async (req, res) => {
   try {
-    const { userId } = req.body || {};
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const userId = String((req as any).authUserId || '').trim();
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
 
     let rows = db
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100')
@@ -8716,15 +8712,17 @@ app.post('/api/notifications/list', async (req, res) => {
   }
 });
 
-app.post('/api/notifications/mark-read', async (req, res) => {
+app.post('/api/notifications/mark-read', requireAuth, async (req, res) => {
   try {
-    const { userId, notificationId } = req.body || {};
-    if (!userId || !notificationId) {
-      return res.status(400).json({ error: 'userId and notificationId are required' });
+    const userId = String((req as any).authUserId || '').trim();
+    const { notificationId } = req.body || {};
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
+    if (!notificationId) {
+      return res.status(400).json({ error: 'notificationId is required' });
     }
     db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(notificationId, userId);
 
-    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    const fbToken = resolveHeaderOrCachedFbToken(req, userId);
     if (fbToken) {
       void fsRestSetOrPatchDoc(
         fbToken,
@@ -8740,16 +8738,16 @@ app.post('/api/notifications/mark-read', async (req, res) => {
   }
 });
 
-app.post('/api/notifications/mark-all-read', async (req, res) => {
+app.post('/api/notifications/mark-all-read', requireAuth, async (req, res) => {
   try {
-    const { userId } = req.body || {};
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const userId = String((req as any).authUserId || '').trim();
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
     const unreadRows = db
       .prepare('SELECT id FROM notifications WHERE user_id = ? AND is_read = 0 LIMIT 100')
       .all(userId) as Array<{ id: string }>;
     db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(userId);
 
-    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    const fbToken = resolveHeaderOrCachedFbToken(req, userId);
     if (fbToken && unreadRows.length > 0) {
       void Promise.all(
         unreadRows.map((r) =>
@@ -8769,15 +8767,17 @@ app.post('/api/notifications/mark-all-read', async (req, res) => {
   }
 });
 
-app.post('/api/notifications/delete', async (req, res) => {
+app.post('/api/notifications/delete', requireAuth, async (req, res) => {
   try {
-    const { userId, notificationId } = req.body || {};
-    if (!userId || !notificationId) {
-      return res.status(400).json({ error: 'userId and notificationId are required' });
+    const userId = String((req as any).authUserId || '').trim();
+    const { notificationId } = req.body || {};
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
+    if (!notificationId) {
+      return res.status(400).json({ error: 'notificationId is required' });
     }
     db.prepare('DELETE FROM notifications WHERE id = ? AND user_id = ?').run(notificationId, userId);
 
-    const fbToken = resolveHeaderOrCachedFbToken(req, String(userId));
+    const fbToken = resolveHeaderOrCachedFbToken(req, userId);
     if (fbToken) {
       void fsRestDeleteDoc(fbToken, `users/${userId}/notifications/${notificationId}`).catch(() => false);
     }
@@ -8788,19 +8788,21 @@ app.post('/api/notifications/delete', async (req, res) => {
   }
 });
 
-app.post('/api/notifications/create', (req, res) => {
+app.post('/api/notifications/create', requireAuth, (req, res) => {
   try {
-    const { userId, actorId, type, title, message, referenceId, actorMeta } = req.body || {};
-    if (!userId || !actorId || !type) {
-      return res.status(400).json({ error: 'userId, actorId, and type are required' });
+    const actorId = String((req as any).authUserId || '').trim();
+    if (!actorId) return res.status(401).json({ error: 'Authentication required' });
+
+    const { userId, type, title, message, referenceId, actorMeta } = req.body || {};
+    if (!userId || !type) {
+      return res.status(400).json({ error: 'userId and type are required' });
     }
     const cleanType = String(type);
-    const cleanActorId = String(actorId).trim();
-    const isAllowedSystemReport = cleanType === 'family_message_report' && cleanActorId === 'system';
     if (
       isNonUserAdminNotificationType(cleanType) ||
       OFFICIAL_NOTIFICATION_TYPES.has(cleanType) ||
-      (RESERVED_SYSTEM_ACTOR_IDS.has(cleanActorId) && !isAllowedSystemReport)
+      cleanType === 'family_message_report' ||
+      RESERVED_SYSTEM_ACTOR_IDS.has(actorId)
     ) {
       return res.status(403).json({ error: 'Forbidden notification type or sender' });
     }
@@ -8813,7 +8815,7 @@ app.post('/api/notifications/create', (req, res) => {
         return res.json({ success: true, muted: true, notification: null });
       }
     }
-    const actorToken = resolveHeaderOrCachedFbToken(req, String(actorId));
+    const actorToken = resolveHeaderOrCachedFbToken(req, actorId);
     const newNotif = addNotification(
       userId,
       actorId,
@@ -8821,7 +8823,7 @@ app.post('/api/notifications/create', (req, res) => {
       title,
       message,
       referenceId,
-      isAllowedSystemReport ? { id: 'system', display_name: 'System', username: 'system', avatar_url: null } : actorMeta,
+      actorMeta,
       actorToken
     );
     return res.json({ success: true, notification: newNotif });
@@ -8995,14 +8997,18 @@ app.post('/api/calls/incoming', (req, res) => {
   }
 });
 
-app.post('/api/calls/status', (req, res) => {
+app.post('/api/calls/status', requireAuth, (req, res) => {
   try {
+    const authUserId = String((req as any).authUserId || '').trim();
     const { callId } = req.body || {};
     if (!callId) return res.status(400).json({ error: 'callId is required' });
 
     const row = db.prepare('SELECT * FROM calls WHERE id = ?').get(callId) as any;
     if (!row) {
       return res.json({ exists: false, status: 'unknown' });
+    }
+    if (row.caller_id !== authUserId && row.callee_id !== authUserId) {
+      return res.status(403).json({ error: 'You do not have permission to view this call.' });
     }
     const call = formatCallRow(row);
     return res.json({ exists: true, status: row.status, call });
@@ -9011,46 +9017,28 @@ app.post('/api/calls/status', (req, res) => {
   }
 });
 
-app.post('/api/calls/action', async (req, res) => {
+app.post('/api/calls/action', requireAuth, async (req, res) => {
   try {
-    const { callId, action, userId, calleeDeviceId } = req.body || {};
+    const userId = String((req as any).authUserId || '').trim();
+    const { callId, action, calleeDeviceId } = req.body || {};
     if (!callId || !action) {
       return res.status(400).json({ error: 'callId and action are required' });
+    }
+    if (!['ring', 'accept', 'reject', 'cancel', 'end'].includes(String(action))) {
+      return res.status(400).json({ error: 'Invalid call action' });
     }
 
     const nowIso = new Date().toISOString();
     let row = db.prepare('SELECT * FROM calls WHERE id = ?').get(callId) as any;
+    if (!row) {
+      return res.status(404).json({ error: 'Call not found' });
+    }
+    if (row.caller_id !== userId && row.callee_id !== userId) {
+      return res.status(403).json({ error: 'You do not have permission to modify this call.' });
+    }
     const prevStatus = row?.status;
 
-    if (!row) {
-      const status =
-        action === 'accept'
-          ? 'accepted'
-          : action === 'reject'
-            ? 'rejected'
-            : action === 'cancel'
-              ? 'cancelled'
-              : 'ended';
-      db.prepare(`
-        INSERT INTO calls (
-          id, caller_id, callee_id, call_type, status, room_name,
-          callee_device_id, started_at, answered_at, ended_at, created_at, updated_at
-        ) VALUES (?, ?, ?, 'audio', ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        callId,
-        userId || 'unknown',
-        'unknown',
-        status,
-        `room_${callId}`,
-        calleeDeviceId || null,
-        nowIso,
-        action === 'accept' ? nowIso : null,
-        ['ended', 'rejected', 'cancelled'].includes(action) ? nowIso : null,
-        nowIso,
-        nowIso
-      );
-      row = db.prepare('SELECT * FROM calls WHERE id = ?').get(callId);
-    } else {
+    {
       let nextStatus = row.status;
       let answeredAt = row.answered_at;
       let endedAt = row.ended_at;
@@ -9080,7 +9068,7 @@ app.post('/api/calls/action', async (req, res) => {
 
     const call = formatCallRow(row)!;
 
-    const fbToken = resolveHeaderOrCachedFbToken(req, typeof userId === 'string' ? userId : undefined);
+    const fbToken = resolveHeaderOrCachedFbToken(req, userId);
     const isPrevTerminal = ['ended', 'rejected', 'cancelled', 'missed', 'failed'].includes(String(prevStatus || ''));
     if (fbToken && row && row.caller_id !== 'unknown' && row.callee_id !== 'unknown' && !isPrevTerminal) {
       if (action === 'ring' || action === 'accept') {
@@ -9288,10 +9276,10 @@ app.get('/api/webrtc/ice-servers', (_req, res) => {
   }
 });
 
-app.post('/api/calls/history', async (req, res) => {
+app.post('/api/calls/history', requireAuth, async (req, res) => {
   try {
-    const { userId } = req.body || {};
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const userId = String((req as any).authUserId || '').trim();
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
 
     let rows = db
       .prepare(
@@ -9364,11 +9352,18 @@ app.post('/api/calls/history', async (req, res) => {
   }
 });
 
-app.post('/api/calls/delete', async (req, res) => {
+app.post('/api/calls/delete', requireAuth, async (req, res) => {
   try {
-    const { callId, userId } = req.body || {};
+    const userId = String((req as any).authUserId || '').trim();
+    const { callId } = req.body || {};
     if (!callId || !userId) {
-      return res.status(400).json({ error: 'callId and userId are required' });
+      return res.status(400).json({ error: 'callId is required' });
+    }
+    const existingCall = db.prepare('SELECT caller_id, callee_id FROM calls WHERE id = ?').get(callId) as
+      | { caller_id: string; callee_id: string }
+      | undefined;
+    if (existingCall && existingCall.caller_id !== userId && existingCall.callee_id !== userId) {
+      return res.status(403).json({ error: 'You do not have permission to delete this call.' });
     }
     db.prepare('INSERT OR IGNORE INTO deleted_calls (user_id, call_id, deleted_at) VALUES (?, ?, ?)').run(
       userId,
@@ -9392,10 +9387,10 @@ app.post('/api/calls/delete', async (req, res) => {
   }
 });
 
-app.post('/api/calls/clear', async (req, res) => {
+app.post('/api/calls/clear', requireAuth, async (req, res) => {
   try {
-    const { userId } = req.body || {};
-    if (!userId) return res.status(400).json({ error: 'userId required' });
+    const userId = String((req as any).authUserId || '').trim();
+    if (!userId) return res.status(401).json({ error: 'Authentication required' });
     const rows = db
       .prepare('SELECT id FROM calls WHERE caller_id = ? OR callee_id = ?')
       .all(userId, userId) as { id: string }[];
@@ -12298,9 +12293,94 @@ app.get('/api/reports/my-reports', requireAuth, async (req, res) => {
 // MEDIA UPLOAD & SERVING ENDPOINTS (Cloudinary + Persistent Disk Fallback)
 // ====================================================================
 
-app.post('/api/b2/upload', async (req, res) => {
+function canUserDeleteMediaAsset(userId: string, userRow: any, rawRef: string): boolean {
+  if (!userId || !rawRef) return false;
+  const trimmed = rawRef.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('\0')) return false;
+
+  const adminRole = resolveEffectiveAdminRole(userRow);
+  if (adminRole !== 'none' || userRow?.role === 'admin') {
+    return true;
+  }
+
+  const withoutB2 = trimmed.replace(/^b2:/i, '');
+  const withB2 = `b2:${withoutB2}`;
+  const candidates = [trimmed, withoutB2, withB2];
+  const safeUid = userId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
+
+  if (
+    safeUid &&
+    (withoutB2.startsWith(`LiveConnect/profile/${safeUid}/`) ||
+      withoutB2.startsWith(`LiveConnect/appeals/${safeUid}/`))
+  ) {
+    return true;
+  }
+
+  const profileMatch = db
+    .prepare(
+      `SELECT 1 FROM profiles
+       WHERE id = ?
+         AND (cloudinary_public_id IN (?, ?, ?) OR b2_file_id IN (?, ?, ?) OR avatar_url LIKE ?)
+       LIMIT 1`
+    )
+    .get(userId, ...candidates, ...candidates, `%${withoutB2}%`);
+  if (profileMatch) return true;
+
+  const messageMatch = db
+    .prepare(
+      `SELECT 1 FROM messages
+       WHERE sender_id = ?
+         AND (cloudinary_public_id IN (?, ?, ?) OR b2_file_id IN (?, ?, ?))
+       LIMIT 1`
+    )
+    .get(userId, ...candidates, ...candidates);
+  if (messageMatch) return true;
+
+  const familyMsgMatch = db
+    .prepare(
+      `SELECT 1 FROM family_messages fm_msg
+       WHERE (fm_msg.cloudinary_public_id IN (?, ?, ?) OR fm_msg.b2_file_id IN (?, ?, ?))
+         AND (
+           fm_msg.sender_id = ?
+           OR EXISTS (
+             SELECT 1 FROM family_members fm
+             WHERE fm.family_id = fm_msg.family_id
+               AND fm.user_id = ?
+               AND fm.status = 'active'
+               AND fm.role IN ('owner', 'admin')
+           )
+         )
+       LIMIT 1`
+    )
+    .get(...candidates, ...candidates, userId, userId);
+  if (familyMsgMatch) return true;
+
+  const albumMatch = db
+    .prepare(
+      `SELECT 1 FROM family_albums fa
+       WHERE (fa.cloudinary_public_id IN (?, ?, ?) OR fa.b2_file_id IN (?, ?, ?))
+         AND (
+           fa.uploader_id = ?
+           OR EXISTS (
+             SELECT 1 FROM family_members fm
+             WHERE fm.family_id = fa.family_id
+               AND fm.user_id = ?
+               AND fm.status = 'active'
+               AND fm.role IN ('owner', 'admin')
+           )
+         )
+       LIMIT 1`
+    )
+    .get(...candidates, ...candidates, userId, userId);
+  if (albumMatch) return true;
+
+  return false;
+}
+
+app.post('/api/b2/upload', requireAuth, async (req, res) => {
   try {
-    const { base64Data, category, userId, conversationId, messageId, mimeType, fileName } = req.body || {};
+    const authUserId = String((req as any).authUserId || '').trim();
+    const { base64Data, category, conversationId, messageId, mimeType, fileName } = req.body || {};
     if (!base64Data || typeof base64Data !== 'string') return res.status(400).json({ error: 'base64Data is required' });
 
     const cat: CloudinaryMediaCategory = (category as CloudinaryMediaCategory) || 'chat-photo';
@@ -12311,7 +12391,7 @@ app.post('/api/b2/upload', async (req, res) => {
     const result = await uploadBufferToCloudinary({
       buffer,
       category: cat,
-      userId: userId || 'user',
+      userId: authUserId,
       conversationId,
       messageId,
       mimeType: mimeType || 'application/octet-stream',
@@ -12323,8 +12403,10 @@ app.post('/api/b2/upload', async (req, res) => {
   }
 });
 
-app.post('/api/b2/delete', async (req, res) => {
+app.post('/api/b2/delete', requireAuth, async (req, res) => {
   try {
+    const authUserId = String((req as any).authUserId || '').trim();
+    const authUserRow = (req as any).authUserRow || findUserById(authUserId);
     const { b2_file_id, cloudinary_public_id, resource_type } = req.body || {};
     let publicId = cloudinary_public_id || b2_file_id;
     if (!publicId || typeof publicId !== 'string') {
@@ -12336,6 +12418,9 @@ app.post('/api/b2/delete', async (req, res) => {
       if (!safeKey) return res.status(400).json({ error: 'Invalid B2 file key' });
       publicId = `b2:${safeKey}`;
     }
+    if (!canUserDeleteMediaAsset(authUserId, authUserRow, publicId)) {
+      return res.status(403).json({ error: 'You do not have permission to delete this media file.' });
+    }
     const success = await deleteAssetFromCloudinary(publicId, resource_type || 'image');
     return res.json({ success, publicId });
   } catch (err: any) {
@@ -12343,9 +12428,10 @@ app.post('/api/b2/delete', async (req, res) => {
   }
 });
 
-app.post('/api/cloudinary/upload', async (req, res) => {
+app.post('/api/cloudinary/upload', requireAuth, async (req, res) => {
   try {
-    const { base64Data, category, userId, conversationId, messageId, mimeType, fileName } = req.body || {};
+    const authUserId = String((req as any).authUserId || '').trim();
+    const { base64Data, category, conversationId, messageId, mimeType, fileName } = req.body || {};
     if (!base64Data || typeof base64Data !== 'string') return res.status(400).json({ error: 'base64Data is required' });
 
     const cat: CloudinaryMediaCategory = (category as CloudinaryMediaCategory) || 'chat-photo';
@@ -12356,7 +12442,7 @@ app.post('/api/cloudinary/upload', async (req, res) => {
     const result = await uploadBufferToCloudinary({
       buffer,
       category: cat,
-      userId: userId || 'user',
+      userId: authUserId,
       conversationId,
       messageId,
       mimeType: mimeType || 'application/octet-stream',
@@ -12368,12 +12454,20 @@ app.post('/api/cloudinary/upload', async (req, res) => {
   }
 });
 
-app.post('/api/cloudinary/delete', async (req, res) => {
+app.post('/api/cloudinary/delete', requireAuth, async (req, res) => {
   try {
+    const authUserId = String((req as any).authUserId || '').trim();
+    const authUserRow = (req as any).authUserRow || findUserById(authUserId);
     const { cloudinary_public_id, resource_type } = req.body || {};
-    if (!cloudinary_public_id) return res.status(400).json({ error: 'cloudinary_public_id is required' });
-    const success = await deleteAssetFromCloudinary(cloudinary_public_id, resource_type || 'image');
-    return res.json({ success, cloudinary_public_id });
+    if (!cloudinary_public_id || typeof cloudinary_public_id !== 'string') {
+      return res.status(400).json({ error: 'cloudinary_public_id is required' });
+    }
+    const cleanId = cloudinary_public_id.trim();
+    if (!canUserDeleteMediaAsset(authUserId, authUserRow, cleanId)) {
+      return res.status(403).json({ error: 'You do not have permission to delete this asset.' });
+    }
+    const success = await deleteAssetFromCloudinary(cleanId, resource_type || 'image');
+    return res.json({ success, cloudinary_public_id: cleanId });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to delete asset from Cloudinary' });
   }
@@ -12460,8 +12554,9 @@ app.get('/api/b2/file/*', async (req, res) => {
   }
 });
 
-app.post('/api/media/upload', async (req, res) => {
+app.post('/api/media/upload', requireAuth, async (req, res) => {
   try {
+    const authUserId = String((req as any).authUserId || '').trim();
     const { base64Data, mimeType, fileName, mediaType } = req.body || {};
     if (!base64Data || typeof base64Data !== 'string') return res.status(400).json({ error: 'base64Data is required' });
 
@@ -12517,7 +12612,7 @@ app.post('/api/media/upload', async (req, res) => {
       const cRes = await uploadBufferToCloudinary({
         buffer,
         category: cCat,
-        userId: 'general',
+        userId: authUserId,
         mimeType: type,
         fileName: fileId,
       });
