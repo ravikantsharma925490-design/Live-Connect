@@ -631,6 +631,7 @@ export async function joinFamilyByCode(
           familyId: famId,
           role: 'member',
           status: 'pending',
+          inviteCode: code,
           displayName,
           displayNameLower: displayName.toLowerCase(),
           username: user.username,
@@ -694,6 +695,7 @@ export async function joinFamilyByCode(
         familyId: famId,
         role: 'member',
         status: 'active',
+        inviteCode: code,
         displayName,
         displayNameLower: displayName.toLowerCase(),
         username: user.username,
@@ -1259,6 +1261,7 @@ export async function respondToFamilyInvite(
         familyId: famId,
         role: 'member',
         status: 'active',
+        inviteId,
         displayName,
         displayNameLower: displayName.toLowerCase(),
         username: user.username,
@@ -1389,18 +1392,19 @@ export async function processFamilyJoinRequests(
 
     for (const reqDoc of targets) {
       if (isApprove) {
-        await updateDoc(reqDoc.ref, {
+        const approveBatch = writeBatch(db);
+        approveBatch.update(reqDoc.ref, {
           status: 'approved',
           reviewedAt: serverTimestamp(),
           reviewedBy: actor.id,
         });
-        await updateDoc(doc(db, 'families', family.id, 'members', reqDoc.id), {
+        approveBatch.update(doc(db, 'families', family.id, 'members', reqDoc.id), {
           status: 'active',
           role: 'member',
           joinedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        await setDoc(
+        approveBatch.set(
           doc(db, 'users', reqDoc.id, 'family_memberships', family.id),
           {
             familyId: family.id,
@@ -1414,6 +1418,7 @@ export async function processFamilyJoinRequests(
           },
           { merge: true }
         );
+        await approveBatch.commit();
         await createFsNotification({
           userId: reqDoc.id,
           actorId: actor.id,
@@ -1700,16 +1705,18 @@ export async function leaveFamily(user: Profile, familyId: string): Promise<void
     }
 
     const displayName = user.display_name || user.username || 'Member';
-    await updateDoc(doc(db, 'families', familyId, 'members', user.id), {
+    const leaveBatch = writeBatch(db);
+    leaveBatch.update(doc(db, 'families', familyId, 'members', user.id), {
       status: 'left',
       role: 'member',
       updatedAt: serverTimestamp(),
     });
-    await deleteDoc(doc(db, 'users', user.id, 'family_memberships', familyId)).catch(() => {});
-    await updateDoc(doc(db, 'families', familyId), {
+    leaveBatch.delete(doc(db, 'users', user.id, 'family_memberships', familyId));
+    leaveBatch.update(doc(db, 'families', familyId), {
       memberCount: increment(-1),
       updatedAt: serverTimestamp(),
     });
+    await leaveBatch.commit();
     await writeFsSystemMessage(familyId, `${displayName} left`).catch(() => {});
   } catch (err) {
     if (isDomainValidationError(err)) throw err;

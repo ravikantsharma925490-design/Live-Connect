@@ -145,6 +145,50 @@ service cloud.firestore {
              exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid));
     }
 
+    function isFamilyNotSuspended(familyId) {
+      return exists(/databases/$(database)/documents/families/$(familyId)) &&
+             (!('isSuspended' in get(/databases/$(database)/documents/families/$(familyId)).data) ||
+              get(/databases/$(database)/documents/families/$(familyId)).data.isSuspended != true);
+    }
+
+    function hasValidInviteLinkDoc(familyId, code) {
+      return code is string &&
+             isValidId(code) &&
+             exists(/databases/$(database)/documents/family_invite_links/$(code)) &&
+             get(/databases/$(database)/documents/family_invite_links/$(code)).data.enabled == true &&
+             get(/databases/$(database)/documents/family_invite_links/$(code)).data.familyId == familyId &&
+             isFamilyNotSuspended(familyId) &&
+             get(/databases/$(database)/documents/families/$(familyId)).data.inviteLinkEnabled == true &&
+             get(/databases/$(database)/documents/families/$(familyId)).data.inviteCode == code;
+    }
+
+    function hasValidInviteLinkJoin(familyId, data) {
+      return ('inviteCode' in data) &&
+             hasValidInviteLinkDoc(familyId, data.inviteCode) &&
+             get(/databases/$(database)/documents/families/$(familyId)).data.joinApprovalRequired == false;
+    }
+
+    function hasValidDirectInviteJoin(familyId, memberId, data) {
+      return ('inviteId' in data) &&
+             data.inviteId is string &&
+             isValidId(data.inviteId) &&
+             isFamilyNotSuspended(familyId) &&
+             exists(/databases/$(database)/documents/users/$(memberId)/family_invites/$(data.inviteId)) &&
+             get(/databases/$(database)/documents/users/$(memberId)/family_invites/$(data.inviteId)).data.familyId == familyId &&
+             get(/databases/$(database)/documents/users/$(memberId)/family_invites/$(data.inviteId)).data.inviteeId == memberId &&
+             get(/databases/$(database)/documents/users/$(memberId)/family_invites/$(data.inviteId)).data.status == 'pending' &&
+             getAfter(/databases/$(database)/documents/users/$(memberId)/family_invites/$(data.inviteId)).data.status == 'accepted';
+    }
+
+    function hasValidInviteLinkPendingRequest(familyId, memberId, data) {
+      return ('inviteCode' in data) &&
+             hasValidInviteLinkDoc(familyId, data.inviteCode) &&
+             existsAfter(/databases/$(database)/documents/families/$(familyId)/requests/$(memberId)) &&
+             getAfter(/databases/$(database)/documents/families/$(familyId)/requests/$(memberId)).data.status == 'pending' &&
+             getAfter(/databases/$(database)/documents/families/$(familyId)/requests/$(memberId)).data.userId == memberId &&
+             getAfter(/databases/$(database)/documents/families/$(familyId)/requests/$(memberId)).data.familyId == familyId;
+    }
+
     // ====================================================================
     // ENTITY VALIDATION BLUEPRINTS
     // ====================================================================
@@ -1336,12 +1380,20 @@ service cloud.firestore {
     match /family_invite_links/{inviteCode} {
       allow get: if isSignedIn() && isValidId(inviteCode);
       allow list: if false;
-      allow create, update: if isEmailVerified() && isValidId(inviteCode) &&
-                               incoming().code == inviteCode &&
-                               isValidId(incoming().familyId) &&
-                               incoming().familyName is string && incoming().familyName.size() >= 1 && incoming().familyName.size() <= 80 &&
-                               (isFamilyAdminOrOwner(incoming().familyId) ||
-                                getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data.ownerId == request.auth.uid);
+      allow create: if isEmailVerified() && isValidId(inviteCode) &&
+                       incoming().code == inviteCode &&
+                       isValidId(incoming().familyId) &&
+                       incoming().familyName is string && incoming().familyName.size() >= 1 && incoming().familyName.size() <= 80 &&
+                       (isFamilyAdminOrOwner(incoming().familyId) ||
+                        (!exists(/databases/$(database)/documents/families/$(incoming().familyId)) &&
+                         getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data.ownerId == request.auth.uid));
+      allow update: if isEmailVerified() && isValidId(inviteCode) &&
+                       isFamilyAdminOrOwner(existing().familyId) &&
+                       incoming().familyId == existing().familyId &&
+                       incoming().code == existing().code &&
+                       incoming().code == inviteCode &&
+                       isValidId(incoming().familyId) &&
+                       incoming().familyName is string && incoming().familyName.size() >= 1 && incoming().familyName.size() <= 80;
       allow delete: if isSignedIn() && isValidId(inviteCode) && isFamilyAdminOrOwner(existing().familyId);
     }
 
@@ -1351,13 +1403,21 @@ service cloud.firestore {
       allow list: if isOwner(userId);
       allow create: if isEmailVerified() && isValidId(userId) && isValidId(familyId) &&
                        incoming().userId == userId && incoming().familyId == familyId && (
-                         isOwner(userId) ||
+                         (isOwner(userId) &&
+                          existsAfter(/databases/$(database)/documents/families/$(familyId)/members/$(userId)) &&
+                          incoming().status == getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(userId)).data.status &&
+                          incoming().role == getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(userId)).data.role) ||
                          isFamilyAdminOrOwner(familyId)
                        );
       allow update: if isEmailVerified() && isValidId(userId) && isValidId(familyId) &&
                        incoming().userId == existing().userId &&
                        incoming().familyId == existing().familyId && (
-                         isOwner(userId) ||
+                         (isOwner(userId) && (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['mutedUntil', 'isMutedAlways', 'lastReadAt', 'clearedAt', 'updatedAt']) ||
+                           (existsAfter(/databases/$(database)/documents/families/$(familyId)/members/$(userId)) &&
+                            incoming().status == getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(userId)).data.status &&
+                            incoming().role == getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(userId)).data.role)
+                         )) ||
                          isFamilyAdminOrOwner(familyId)
                        );
       allow delete: if isSignedIn() && isValidId(userId) && isValidId(familyId) &&
@@ -1427,12 +1487,22 @@ service cloud.firestore {
                             incoming().diff(existing()).affectedKeys().hasOnly([
                               'lastMessageId', 'lastMessageText', 'lastMessageSenderId', 'lastMessageSenderName', 'lastMessageAt', 'updatedAt'
                             ])) ||
-                           // Joining/Leaving user adjusting memberCount (+/- 1)
+                           // Joining user atomically incrementing memberCount by +1
                            (isSignedIn() &&
                             incoming().ownerId == existing().ownerId &&
-                            incoming().diff(existing()).affectedKeys().hasOnly([
-                              'memberCount', 'lastMessageId', 'lastMessageText', 'lastMessageSenderId', 'lastMessageSenderName', 'lastMessageAt', 'updatedAt'
-                            ]))
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberCount', 'updatedAt']) &&
+                            incoming().memberCount == existing().memberCount + 1 &&
+                            (!exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)) ||
+                             get(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status != 'active') &&
+                            getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'active') ||
+                           // Leaving user atomically decrementing memberCount by -1
+                           (isSignedIn() &&
+                            incoming().ownerId == existing().ownerId &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberCount', 'updatedAt']) &&
+                            incoming().memberCount == existing().memberCount - 1 &&
+                            exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)) &&
+                            get(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'active' &&
+                            getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'left')
                          )
                        )
                      );
@@ -1451,11 +1521,23 @@ service cloud.firestore {
                          incoming().userId == memberId && incoming().familyId == familyId &&
                          incoming().role in ['owner', 'admin', 'member'] &&
                          incoming().status in ['active', 'pending'] && (
-                           // Creator adding self as owner
-                           (isOwner(memberId) && incoming().role == 'owner' &&
+                           // Creator adding self as owner of a new family
+                           (isOwner(memberId) &&
+                            incoming().role == 'owner' &&
+                            incoming().status == 'active' &&
+                            !exists(/databases/$(database)/documents/families/$(familyId)) &&
                             getAfter(/databases/$(database)/documents/families/$(familyId)).data.ownerId == request.auth.uid) ||
-                           // Self joining via invite link or invite
-                           (isOwner(memberId) && incoming().role == 'member') ||
+                           // Self joining directly as active ONLY with valid invite link (approval OFF) or accepted direct invite
+                           (isOwner(memberId) &&
+                            incoming().role == 'member' &&
+                            incoming().status == 'active' &&
+                            (hasValidInviteLinkJoin(familyId, incoming()) ||
+                             hasValidDirectInviteJoin(familyId, memberId, incoming()))) ||
+                           // Self submitting a pending join request with valid invite link and atomic request doc
+                           (isOwner(memberId) &&
+                            incoming().role == 'member' &&
+                            incoming().status == 'pending' &&
+                            hasValidInviteLinkPendingRequest(familyId, memberId, incoming())) ||
                            // Owner/Admin adding or approving member
                            isFamilyAdminOrOwner(familyId)
                          );
@@ -1466,14 +1548,32 @@ service cloud.firestore {
                            isSuperAdmin() ||
                            // Owner can update roles, statuses, relationTag
                            isFamilyOwner(familyId) ||
-                           // Admin can update normal member (not Owner, not other Admin)
+                           // Admin can update normal member (including approving pending -> active; not Owner, not other Admin)
                            (isFamilyAdminOrOwner(familyId) &&
                             existing().role == 'member' &&
                             incoming().role == 'member') ||
-                           // Self can update own relationTag or leave (if not Owner) or rejoin from 'left'
+                           // Self actions: NEVER allow pending -> active or removed -> anything
                            (isOwner(memberId) && (
+                             // Profile/relationTag edit only
                              incoming().diff(existing()).affectedKeys().hasOnly(['relationTag', 'displayName', 'displayNameLower', 'username', 'avatarUrl', 'updatedAt']) ||
-                             (existing().role != 'owner' && incoming().role == 'member' && incoming().status in ['active', 'pending', 'left'] && existing().status != 'removed')
+                             // Leave active family or cancel pending request
+                             (existing().role != 'owner' &&
+                              existing().status in ['active', 'pending'] &&
+                              incoming().role == 'member' &&
+                              incoming().status == 'left') ||
+                             // Rejoin from 'left' -> 'active' ONLY with valid invite link (approval OFF) or accepted direct invite
+                             (existing().role != 'owner' &&
+                              existing().status == 'left' &&
+                              incoming().role == 'member' &&
+                              incoming().status == 'active' &&
+                              (hasValidInviteLinkJoin(familyId, incoming()) ||
+                               hasValidDirectInviteJoin(familyId, memberId, incoming()))) ||
+                             // Re-request from 'left' -> 'pending' with valid invite link and atomic request doc
+                             (existing().role != 'owner' &&
+                              existing().status == 'left' &&
+                              incoming().role == 'member' &&
+                              incoming().status == 'pending' &&
+                              hasValidInviteLinkPendingRequest(familyId, memberId, incoming()))
                            ))
                          );
         allow delete: if isSignedIn() && isValidId(familyId) && isValidId(memberId) && (
@@ -1497,11 +1597,11 @@ service cloud.firestore {
                             incoming().senderId == request.auth.uid &&
                             (get(/databases/$(database)/documents/families/$(familyId)).data.onlyAdminsCanSend == false ||
                              isFamilyAdminOrOwner(familyId))) ||
-                           // System message from active member / joining user / creator
+                           // System message from active member / creator / joining active member
                            (incoming().type == 'system' && incoming().senderId == 'system' &&
                             (isFamilyMember(familyId) ||
                              getAfter(/databases/$(database)/documents/families/$(familyId)).data.ownerId == request.auth.uid ||
-                             existsAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid))))
+                             getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'active'))
                          );
         allow update: if isEmailVerified() && isValidId(familyId) && isValidId(messageId) &&
                          incoming().id == existing().id &&
@@ -1536,9 +1636,27 @@ service cloud.firestore {
                        (resource.data.userId == request.auth.uid || isFamilyAdminOrOwner(familyId) || isSuperAdmin());
         allow create: if isEmailVerified() && isValidId(familyId) && isValidId(userId) &&
                          isOwner(userId) && incoming().userId == userId && incoming().familyId == familyId &&
-                         incoming().status == 'pending';
+                         incoming().status == 'pending' &&
+                         ('inviteCode' in incoming()) &&
+                         hasValidInviteLinkDoc(familyId, incoming().inviteCode) &&
+                         (!exists(/databases/$(database)/documents/families/$(familyId)/members/$(userId)) ||
+                          get(/databases/$(database)/documents/families/$(familyId)/members/$(userId)).data.status != 'removed');
         allow update: if isEmailVerified() && isValidId(familyId) && isValidId(userId) &&
-                         (isOwner(userId) || isFamilyAdminOrOwner(familyId));
+                         incoming().userId == existing().userId &&
+                         incoming().familyId == existing().familyId && (
+                           // Only family owner/admin can approve or reject a join request
+                           (isFamilyAdminOrOwner(familyId) &&
+                            incoming().status in ['approved', 'rejected', 'pending']) ||
+                           // Requester may only keep status 'pending' (never self-approve/reject)
+                           (isOwner(userId) &&
+                            incoming().status == 'pending' &&
+                            (existing().status == 'pending' ||
+                             (existing().status == 'rejected' &&
+                              ('inviteCode' in incoming()) &&
+                              hasValidInviteLinkDoc(familyId, incoming().inviteCode))) &&
+                            (!exists(/databases/$(database)/documents/families/$(familyId)/members/$(userId)) ||
+                             get(/databases/$(database)/documents/families/$(familyId)/members/$(userId)).data.status != 'removed'))
+                         );
         allow delete: if isSignedIn() && isValidId(familyId) && isValidId(userId) &&
                          (isOwner(userId) || isFamilyAdminOrOwner(familyId) || isSuperAdmin());
       }

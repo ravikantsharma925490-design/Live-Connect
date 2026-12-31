@@ -1226,6 +1226,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
                 familyId: fam.id,
                 role: 'member',
                 status: 'pending',
+                inviteCode: code,
                 displayName,
                 displayNameLower: displayName.toLowerCase(),
                 username,
@@ -1286,6 +1287,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               familyId: fam.id,
               role: 'member',
               status: 'active',
+              inviteCode: code,
               displayName,
               displayNameLower: displayName.toLowerCase(),
               username,
@@ -1310,13 +1312,14 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
             },
             timestampKeys: ['lastReadAt', 'joinedAt', 'updatedAt'],
           },
+          {
+            docPath: `families/${fam.id}`,
+            fields: { updatedAt: nowIso },
+            timestampKeys: ['updatedAt'],
+            updateMask: ['updatedAt'],
+            incrementFields: { memberCount: 1 },
+          },
         ]);
-        void fsRestSetOrPatchDoc(
-          fbToken,
-          `families/${fam.id}`,
-          { memberCount: newCount, updatedAt: nowIso },
-          { updateMask: ['memberCount', 'updatedAt'] }
-        );
       }
       insertSystemMessage(fam.id, `${displayName} joined via invite link`, fbToken);
 
@@ -1438,14 +1441,14 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const updatedFam = db.prepare('SELECT * FROM families WHERE id = ?').get(fam.id) as any;
       if (fbToken) {
-        void fsRestSetOrPatchDoc(
-          fbToken,
-          `users/${userId}/family_invites/${inviteId}`,
-          { status: 'accepted', respondedAt: nowIso },
-          { updateMask: ['status', 'respondedAt'] }
-        );
         if (existing?.status !== 'active') {
           void fsRestCommitBatchWrites(fbToken, [
+            {
+              docPath: `users/${userId}/family_invites/${inviteId}`,
+              fields: { status: 'accepted', respondedAt: nowIso },
+              timestampKeys: ['respondedAt'],
+              updateMask: ['status', 'respondedAt'],
+            },
             {
               docPath: `families/${fam.id}/members/${userId}`,
               fields: {
@@ -1453,6 +1456,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
                 familyId: fam.id,
                 role: 'member',
                 status: 'active',
+                inviteId,
                 displayName,
                 displayNameLower: displayName.toLowerCase(),
                 username,
@@ -1477,12 +1481,20 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               },
               timestampKeys: ['lastReadAt', 'joinedAt', 'updatedAt'],
             },
+            {
+              docPath: `families/${fam.id}`,
+              fields: { updatedAt: nowIso },
+              timestampKeys: ['updatedAt'],
+              updateMask: ['updatedAt'],
+              incrementFields: { memberCount: 1 },
+            },
           ]);
+        } else {
           void fsRestSetOrPatchDoc(
             fbToken,
-            `families/${fam.id}`,
-            { memberCount: Number(updatedFam?.member_count || fam.member_count || 1), updatedAt: nowIso },
-            { updateMask: ['memberCount', 'updatedAt'] }
+            `users/${userId}/family_invites/${inviteId}`,
+            { status: 'accepted', respondedAt: nowIso },
+            { updateMask: ['status', 'respondedAt'] }
           );
         }
       }
@@ -2552,11 +2564,25 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       insertSystemMessage(familyId, `${profile?.display_name || mem.display_name || 'Member'} left`, fbToken);
 
       if (fbToken) {
-        void (async () => {
-          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${userId}`, { status: 'left', role: 'member', updatedAt: nowIso }, { updateMask: ['status', 'role', 'updatedAt'] });
-          await fsRestDeleteDoc(fbToken, `users/${userId}/family_memberships/${familyId}`);
-          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { memberCount: newCount, updatedAt: nowIso }, { updateMask: ['memberCount', 'updatedAt'] });
-        })();
+        void fsRestCommitBatchWrites(fbToken, [
+          {
+            docPath: `families/${familyId}/members/${userId}`,
+            fields: { status: 'left', role: 'member', updatedAt: nowIso },
+            timestampKeys: ['updatedAt'],
+            updateMask: ['status', 'role', 'updatedAt'],
+          },
+          {
+            docPath: `users/${userId}/family_memberships/${familyId}`,
+            delete: true,
+          },
+          {
+            docPath: `families/${familyId}`,
+            fields: { updatedAt: nowIso },
+            timestampKeys: ['updatedAt'],
+            updateMask: ['updatedAt'],
+            incrementFields: { memberCount: -1 },
+          },
+        ]);
       }
 
       return res.json({ success: true });

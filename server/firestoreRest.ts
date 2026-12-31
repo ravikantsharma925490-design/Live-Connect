@@ -415,9 +415,12 @@ export async function fsRestCommitBatchWrites(
   idToken: string | null | undefined,
   ops: Array<{
     docPath: string;
-    fields: Record<string, any>;
+    fields?: Record<string, any>;
     timestampKeys?: string[];
     serverTimestampKeys?: string[];
+    updateMask?: string[];
+    incrementFields?: Record<string, number>;
+    delete?: boolean;
   }>
 ): Promise<number> {
   const cfg = getFirestoreConfig();
@@ -434,11 +437,16 @@ export async function fsRestCommitBatchWrites(
     const chunk = ops.slice(i, i + BATCH_SIZE);
     const writes = chunk.map((op) => {
       const cleanPath = op.docPath.replace(/^\/+/, '');
+      if (op.delete) {
+        return { delete: `${docPrefix}/${cleanPath}` };
+      }
       const serverTsSet = new Set(op.serverTimestampKeys || []);
+      const incEntries = Object.entries(op.incrementFields || {});
+      const incSet = new Set(incEntries.map(([k]) => k));
       const tsSet = new Set(op.timestampKeys || ['createdAt', 'updatedAt']);
       const fields: Record<string, any> = {};
-      for (const [k, v] of Object.entries(op.fields)) {
-        if (v !== undefined && !serverTsSet.has(k)) {
+      for (const [k, v] of Object.entries(op.fields || {})) {
+        if (v !== undefined && !serverTsSet.has(k) && !incSet.has(k)) {
           fields[k] = toFsValue(v, tsSet, k);
         }
       }
@@ -448,11 +456,22 @@ export async function fsRestCommitBatchWrites(
           fields,
         },
       };
-      if (serverTsSet.size > 0) {
-        writeOp.updateTransforms = Array.from(serverTsSet).map((fieldPath) => ({
+      if (op.updateMask && op.updateMask.length > 0) {
+        const maskPaths = op.updateMask.filter((k) => !serverTsSet.has(k) && !incSet.has(k));
+        writeOp.updateMask = { fieldPaths: maskPaths };
+      }
+      const transforms: Array<Record<string, any>> = [];
+      for (const fieldPath of serverTsSet) {
+        transforms.push({ fieldPath, setToServerValue: 'REQUEST_TIME' });
+      }
+      for (const [fieldPath, delta] of incEntries) {
+        transforms.push({
           fieldPath,
-          setToServerValue: 'REQUEST_TIME',
-        }));
+          increment: Number.isInteger(delta) ? { integerValue: String(delta) } : { doubleValue: delta },
+        });
+      }
+      if (transforms.length > 0) {
+        writeOp.updateTransforms = transforms;
       }
       return writeOp;
     });
