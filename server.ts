@@ -124,6 +124,7 @@ import {
   fsRestRunStructuredQueryResult,
   fsRestListCollection,
   fsRestListAllCollection,
+  isUsableFirebaseIdToken,
 } from './server/firestoreRest';
 import {
   initCloudMirrorBeforeListen,
@@ -877,7 +878,7 @@ async function verifyFirebaseJwtClaimsLocally(token: string, expectedProjectId: 
 }
 
 async function verifyFirebaseClaims(token: string): Promise<FirebaseJwtClaims | null> {
-  if (!token || token.split('.').length !== 3) return null;
+  if (!isUsableFirebaseIdToken(token)) return null;
 
   const cached = verifiedFirebaseTokenCache.get(token);
   if (cached && cached.expiresAt > Date.now()) {
@@ -974,7 +975,7 @@ async function getOptionalAuthUserId(req: express.Request): Promise<string | nul
   const rawHeaderFb = req.headers['x-firebase-token'];
   const headerFbToken = typeof rawHeaderFb === 'string' && rawHeaderFb.trim() ? rawHeaderFb.trim() : '';
 
-  if (headerFbToken && headerFbToken.split('.').length === 3 && !(req as any).firebaseAuthToken) {
+  if (isUsableFirebaseIdToken(headerFbToken) && !(req as any).firebaseAuthToken) {
     const fbClaims = await verifyFirebaseClaims(headerFbToken);
     if (fbClaims?.uid) {
       (req as any).firebaseAuthToken = headerFbToken;
@@ -988,7 +989,7 @@ async function getOptionalAuthUserId(req: express.Request): Promise<string | nul
 
   if (!token) return null;
 
-  if (token.split('.').length === 3 && !(req as any).firebaseAuthToken) {
+  if (isUsableFirebaseIdToken(token) && !(req as any).firebaseAuthToken) {
     const claims = await verifyFirebaseClaims(token);
     if (claims?.uid) {
       (req as any).firebaseAuthToken = token;
@@ -1131,7 +1132,7 @@ async function hydrateFirebaseProfileFromFirestore(
     }
   }
 
-  if (!firebaseIdToken || firebaseIdToken.split('.').length !== 3) {
+  if (!isUsableFirebaseIdToken(firebaseIdToken)) {
     return existingProf || null;
   }
 
@@ -1986,7 +1987,7 @@ function addNotification(
   // Mirror notification to Firestore when actor's Firebase token is available
   const cleanActorId = String(actorId || '').trim();
   const effectiveActorToken =
-    (actorFbToken && actorFbToken.split('.').length === 3 ? actorFbToken : undefined) ||
+    (isUsableFirebaseIdToken(actorFbToken) ? actorFbToken : undefined) ||
     (cleanActorId && cleanActorId !== 'system' ? getCachedUserFirebaseToken(cleanActorId)?.idToken : undefined);
 
   if (effectiveActorToken && /^[a-zA-Z0-9_-]{1,128}$/.test(cleanActorId) && /^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
@@ -2715,7 +2716,7 @@ app.post('/api/account/delete', async (req, res) => {
     const fbToken =
       (req as any).firebaseAuthToken ||
       headerFbToken ||
-      (token && token.split('.').length === 3 ? token : null);
+      (isUsableFirebaseIdToken(token) ? token : null);
     const existingUserRow = findUserById(targetId);
     const existingProfRow = db
       .prepare('SELECT username, phone_hash FROM profiles WHERE id = ? LIMIT 1')
@@ -6126,7 +6127,7 @@ let inFlightAppConfigHydrate: Promise<void> | null = null;
 const APP_CONFIG_HYDRATE_TTL_MS = 30_000;
 
 async function hydrateAppConfigFromFirestoreIfNeeded(fbToken?: string | null): Promise<void> {
-  if (!fbToken || fbToken.split('.').length !== 3) return;
+  if (!isUsableFirebaseIdToken(fbToken)) return;
   if (Date.now() - lastAppConfigHydrateAt < APP_CONFIG_HYDRATE_TTL_MS) return;
   if (inFlightAppConfigHydrate) {
     await inFlightAppConfigHydrate;
@@ -7375,7 +7376,7 @@ async function hydrateBlocksFromFirestoreIfNeeded(
   viewerId?: string | null,
   force = false
 ): Promise<boolean> {
-  if (!fbToken || fbToken.split('.').length !== 3 || !viewerId) return false;
+  if (!isUsableFirebaseIdToken(fbToken) || !viewerId) return false;
   const now = Date.now();
   const lastUser = userBlocksHydrateAt.get(viewerId) || 0;
   if (!force && now - lastUser < BLOCKS_HYDRATE_TTL_MS) return true;
@@ -7409,7 +7410,7 @@ async function hydrateFriendsFromFirestoreIfNeeded(
   viewerId?: string | null,
   force = false
 ): Promise<boolean> {
-  if (!fbToken || fbToken.split('.').length !== 3 || !viewerId) return false;
+  if (!isUsableFirebaseIdToken(fbToken) || !viewerId) return false;
   const now = Date.now();
   const lastUser = userFriendsHydrateAt.get(viewerId) || 0;
   if (!force && now - lastUser < FRIENDS_HYDRATE_TTL_MS) return true;
@@ -7631,7 +7632,7 @@ async function ensureFriendConfirmedFromFirestore(
 ): Promise<boolean> {
   if (!userA || !userB || userA === userB) return false;
   if (isFriend(userA, userB)) return true;
-  if (!fbToken || fbToken.split('.').length !== 3) return false;
+  if (!isUsableFirebaseIdToken(fbToken)) return false;
 
   const pairId = getFriendDocId(userA, userB);
   const res = await fsRestGetDocWithStatus(fbToken, `friends/${pairId}`);
@@ -7668,7 +7669,7 @@ async function syncAcceptedFriendToFirestore(
   authUserId: string,
   peerUserId: string
 ): Promise<boolean> {
-  if (!fbToken || fbToken.split('.').length !== 3) return false;
+  if (!isUsableFirebaseIdToken(fbToken)) return false;
   const [a, b] = getFriendPair(authUserId, peerUserId);
   const pairId = `${a}_${b}`;
 
@@ -7911,16 +7912,16 @@ app.post('/api/relations/unfollow', requireAuth, (_req, res) => {
 
 function resolveEffectiveFbToken(req: express.Request, authUserId: string): string | undefined {
   const explicitFbToken = (req as any).firebaseAuthToken as string | undefined;
-  if (explicitFbToken && explicitFbToken.split('.').length === 3) {
+  if (isUsableFirebaseIdToken(explicitFbToken)) {
     return explicitFbToken;
   }
   const rawHeaderFb = req.headers['x-firebase-token'];
   const headerFb = typeof rawHeaderFb === 'string' ? rawHeaderFb.trim() : '';
-  if (headerFb && headerFb.split('.').length === 3) {
+  if (isUsableFirebaseIdToken(headerFb)) {
     return headerFb;
   }
   const cached = getCachedUserFirebaseToken(authUserId);
-  if (cached && cached.uid === authUserId && cached.idToken.split('.').length === 3) {
+  if (cached && cached.uid === authUserId && isUsableFirebaseIdToken(cached.idToken)) {
     return cached.idToken;
   }
   return undefined;
@@ -7933,9 +7934,9 @@ function resolveHeaderOrCachedFbToken(req: express.Request, userId?: string): st
   }
   const rawHeaderFb = req.headers['x-firebase-token'];
   const headerFb = typeof rawHeaderFb === 'string' ? rawHeaderFb.trim() : '';
-  if (headerFb && headerFb.split('.').length === 3) return headerFb;
+  if (isUsableFirebaseIdToken(headerFb)) return headerFb;
   const bearer = extractBearerToken(req);
-  if (bearer && bearer.split('.').length === 3) return bearer;
+  if (isUsableFirebaseIdToken(bearer)) return bearer;
   return undefined;
 }
 
@@ -8081,7 +8082,7 @@ app.get('/api/friends/list', requireAuth, async (req, res) => {
     const profiles: any[] = [];
     for (const fid of peerIds) {
       let prof = getProfileCachedOrDb(fid);
-      if (!prof && fbToken && fbToken.split('.').length === 3) {
+      if (!prof && isUsableFirebaseIdToken(fbToken)) {
         const fsPub = await fsRestGetDoc(fbToken, `public_profiles/${fid}`).catch(() => null);
         if (fsPub) {
           prof = {
@@ -13065,7 +13066,7 @@ app.post('/api/verification-request', requireAuth, verificationRateLimiter, asyn
     `).run(requestId, userId, fullName, reason, linkVal, nowIso, nowIso);
 
     const bearer = extractBearerToken(req);
-    if (bearer && bearer.split('.').length === 3) {
+    if (isUsableFirebaseIdToken(bearer)) {
       await fsRestSetOrPatchDoc(
         bearer,
         `verification_requests/${requestId}`,

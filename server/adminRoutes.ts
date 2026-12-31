@@ -40,6 +40,7 @@ import {
   fsRestGetDoc,
   fsRestSetOrPatchDoc,
   fsRestDeleteDoc,
+  isUsableFirebaseIdToken,
 } from './firestoreRest';
 import {
   getCloudinaryStorageUsage,
@@ -417,7 +418,7 @@ function mirrorAuditLogToFirestore(
   fbAdminUid: string,
   params: { id?: string; targetUserId: string; action: string; reason: string }
 ): void {
-  if (!idToken || idToken.split('.').length !== 3) return;
+  if (!isUsableFirebaseIdToken(idToken)) return;
   const logId = String(params.id || generateId()).replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
   const safeTarget = String(params.targetUserId || 'system').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120) || 'system';
   const safeAction = String(params.action || 'admin_action').trim().slice(0, 64) || 'admin_action';
@@ -451,7 +452,7 @@ function mirrorBanToFirestore(
     isActive: boolean;
   }
 ): void {
-  if (!idToken || idToken.split('.').length !== 3) return;
+  if (!isUsableFirebaseIdToken(idToken)) return;
   const allowedActions = new Set(['warn', 'restrict', 'suspend', 'ban', 'restore', 'auto_restore']);
   const allowedStatuses = new Set(['active', 'restricted', 'suspended', 'disabled', 'deactivated']);
   const actionType = allowedActions.has(ban.actionType) ? ban.actionType : 'warn';
@@ -487,7 +488,7 @@ function mirrorWarningToFirestore(
     createdAt: string;
   }
 ): void {
-  if (!idToken || idToken.split('.').length !== 3) return;
+  if (!isUsableFirebaseIdToken(idToken)) return;
   const payload: Record<string, any> = {
     id: warning.id,
     userId: warning.userId,
@@ -503,7 +504,7 @@ function mirrorWarningToFirestore(
 }
 
 async function syncFirestoreSnapshotIfAvailable(idToken: string | null, force = false) {
-  if (!idToken || idToken.split('.').length !== 3) return;
+  if (!isUsableFirebaseIdToken(idToken)) return;
   if (!force && Date.now() - lastFsSnapshotSyncAt < FS_SNAPSHOT_SYNC_TTL_MS) return;
   try {
     const [
@@ -945,7 +946,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.use(async (req, res, next) => {
     try {
       const rawFbHeader = req.headers['x-firebase-token'];
-      const fbHeaderToken = typeof rawFbHeader === 'string' && rawFbHeader.trim().split('.').length === 3
+      const fbHeaderToken = typeof rawFbHeader === 'string' && isUsableFirebaseIdToken(rawFbHeader.trim())
         ? rawFbHeader.trim()
         : null;
       const bearer = deps.extractBearerToken(req) || fbHeaderToken;
@@ -956,7 +957,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       let claims: FirebaseJwtClaims | null = null;
       let userRow: DbUserRow | undefined;
 
-      if (bearer.split('.').length === 3) {
+      if (isUsableFirebaseIdToken(bearer)) {
         claims = await deps.verifyFirebaseClaims(bearer);
         if (claims?.uid) {
           userRow = ensureAdminUserSyncedFromClaims(claims);
@@ -982,7 +983,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       (req as any).adminUserId = userRow.id;
       (req as any).adminRole = adminRole;
       (req as any).firebaseClaims = claims;
-      (req as any).firebaseIdToken = bearer.split('.').length === 3 ? bearer : fbHeaderToken;
+      (req as any).firebaseIdToken = isUsableFirebaseIdToken(bearer) ? bearer : fbHeaderToken;
       return next();
     } catch {
       return res.status(404).json({ error: 'Not Found' });
@@ -3627,7 +3628,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
 
       // Include all Firebase-registered public_profiles so Firebase users always receive notifications
       let fsProfileIds: string[] = [];
-      if (idToken && idToken.split('.').length === 3) {
+      if (isUsableFirebaseIdToken(idToken)) {
         const fsProfiles = await fsRestListAllCollection(idToken, 'public_profiles', 5000);
         fsProfileIds = fsProfiles.map((p) => String(p.data?.id || p.id)).filter(Boolean);
         for (const uid of fsProfileIds) {
@@ -3675,7 +3676,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       }
 
       // Batched Firestore REST notification writes (200 per :commit batch)
-      if (idToken && idToken.split('.').length === 3 && recipientArray.length > 0) {
+      if (isUsableFirebaseIdToken(idToken) && recipientArray.length > 0) {
         const writeOps = recipientArray.map((uid) => {
           const notifId = `notif_off_${messageId}_${uid}`.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
           return {
@@ -3708,7 +3709,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         messageId
       );
 
-      if (idToken && idToken.split('.').length === 3) {
+      if (isUsableFirebaseIdToken(idToken)) {
         await fsRestSetOrPatchDoc(
           idToken,
           `official_messages/${messageId}`,
@@ -3724,7 +3725,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.get('/official-chat', requireOfficialChatAccess, async (req, res) => {
     try {
       const idToken = (req as any).firebaseIdToken as string | null;
-      if (idToken && idToken.split('.').length === 3) {
+      if (isUsableFirebaseIdToken(idToken)) {
         const fsMsgs = await fsRestListAllCollection(idToken, 'official_messages', 500);
         for (const item of fsMsgs) {
           const d = item.data || {};
@@ -3925,7 +3926,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   router.get('/banned-words', requireRoles('super_admin'), async (req, res) => {
     try {
       const idToken = (req as any).firebaseIdToken as string | null;
-      if (idToken && idToken.split('.').length === 3) {
+      if (isUsableFirebaseIdToken(idToken)) {
         const fsWords = await fsRestListAllCollection(idToken, 'banned_words', 250).catch(() => []);
         const nowIso = new Date().toISOString();
         for (const item of fsWords) {
@@ -4222,7 +4223,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         .all() as any[];
 
       const filteredRows = rows.filter((t) => statusFilter === 'all' || t.status === statusFilter);
-      if (idToken && idToken.split('.').length === 3 && filteredRows.length > 0) {
+      if (isUsableFirebaseIdToken(idToken) && filteredRows.length > 0) {
         await Promise.all(
           filteredRows.slice(0, 40).map(async (t) => {
             const fsReplies = await fsRestListCollection(idToken, `support_tickets/${t.id}/replies`, 50).catch(() => []);
@@ -4701,7 +4702,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         .all() as Array<{ id: string }>;
       const allRecipientIds = new Set<string>(sqliteUsers.map((u) => u.id).filter(Boolean));
 
-      if (idToken && idToken.split('.').length === 3) {
+      if (isUsableFirebaseIdToken(idToken)) {
         const fsProfiles = await fsRestListAllCollection(idToken, 'public_profiles', 5000);
         for (const p of fsProfiles) {
           const uid = String(p.data?.id || p.id);
@@ -4748,7 +4749,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
 
-      if (idToken && idToken.split('.').length === 3 && recipientArray.length > 0) {
+      if (isUsableFirebaseIdToken(idToken) && recipientArray.length > 0) {
         const writeOps = recipientArray.map((uid) => {
           const notifId = `notif_ann_${announcementId}_${uid}`.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
           return {

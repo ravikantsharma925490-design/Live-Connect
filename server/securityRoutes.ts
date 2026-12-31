@@ -26,7 +26,7 @@ import {
   isAccountDeleted,
   recordDeletedAccountTombstone,
 } from './db';
-import { fsRestGetDoc } from './firestoreRest';
+import { fsRestGetDoc, getFirebaseJwtExpMs, isUsableFirebaseIdToken } from './firestoreRest';
 import {
   normalizePhoneToE164,
   computePhoneHash,
@@ -158,6 +158,8 @@ const recentGoogleStepUpTokens = new Map<string, { idToken: string; uid: string;
 export function cacheUserFirebaseToken(userId: string, idToken: string, uid: string): void {
   if (!userId || !idToken || !uid) return;
   const now = Date.now();
+  const jwtExpMs = getFirebaseJwtExpMs(idToken);
+  if (!jwtExpMs || jwtExpMs <= now + 5000) return;
   if (recentGoogleStepUpTokens.size > 400) {
     for (const [k, v] of recentGoogleStepUpTokens.entries()) {
       if (v.expMs <= now) recentGoogleStepUpTokens.delete(k);
@@ -166,7 +168,7 @@ export function cacheUserFirebaseToken(userId: string, idToken: string, uid: str
   recentGoogleStepUpTokens.set(userId, {
     idToken,
     uid,
-    expMs: now + 45 * 60 * 1000,
+    expMs: Math.min(now + 45 * 60 * 1000, jwtExpMs - 5000),
   });
 }
 
@@ -177,7 +179,7 @@ function cacheGoogleStepUpToken(userId: string, idToken: string, uid: string): v
 function getCachedGoogleStepUpToken(userId: string): { idToken: string; uid: string } | null {
   const entry = recentGoogleStepUpTokens.get(userId);
   if (!entry) return null;
-  if (entry.expMs <= Date.now()) {
+  if (entry.expMs <= Date.now() || !isUsableFirebaseIdToken(entry.idToken)) {
     recentGoogleStepUpTokens.delete(userId);
     return null;
   }

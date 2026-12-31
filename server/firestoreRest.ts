@@ -113,19 +113,151 @@ function getBaseUrl(): string | null {
   return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents`;
 }
 
-function isUsableJwtToken(idToken: string | null | undefined): idToken is string {
-  if (!idToken || typeof idToken !== 'string') return false;
-  const parts = idToken.split('.');
-  if (parts.length !== 3) return false;
+function decodeBase64UrlJson(segment: string): Record<string, any> | null {
   try {
-    const payloadRaw = Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
-    const payload = JSON.parse(payloadRaw) as { exp?: unknown };
-    if (typeof payload.exp === 'number' && payload.exp * 1000 <= Date.now() + 5000) {
-      return false;
-    }
-    return true;
+    const norm = segment.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+    const raw = Buffer.from(norm + pad, 'base64').toString('utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, any>) : null;
   } catch {
-    return false;
+    return null;
+  }
+}
+
+export function getFirebaseJwtExpMs(idToken: string | null | undefined): number | null {
+  if (!idToken || typeof idToken !== 'string') return null;
+  if (idToken.startsWith('lcs1.')) return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
+  const header = decodeBase64UrlJson(parts[0]);
+  if (!header || header.alg !== 'RS256') return null;
+  const payload = decodeBase64UrlJson(parts[1]);
+  if (!payload) return null;
+  if (typeof payload.iss !== 'string' || !payload.iss.startsWith('https://securetoken.google.com/')) {
+    return null;
+  }
+  const uid = typeof payload.user_id === 'string' ? payload.user_id : typeof payload.sub === 'string' ? payload.sub : '';
+  if (!uid) return null;
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return null;
+  return payload.exp * 1000;
+}
+
+export function isUsableFirebaseIdToken(idToken: string | null | undefined): idToken is string {
+  const expMs = getFirebaseJwtExpMs(idToken);
+  return expMs !== null && expMs > Date.now() + 5000;
+}
+
+function getSafeTokenDiag(idToken: string, targetPath: string): string {
+  const cfg = getFirestoreConfig();
+  const parts = idToken.split('.');
+  const header = parts.length === 3 ? decodeBase64UrlJson(parts[0]) : null;
+  const payload = parts.length === 3 ? decodeBase64UrlJson(parts[1]) : null;
+  const tokenUid =
+    typeof payload?.user_id === 'string'
+      ? payload.user_id
+      : typeof payload?.sub === 'string'
+        ? payload.sub
+        : '';
+  const issOk = Boolean(cfg?.projectId && payload?.iss === `https://securetoken.google.com/${cfg.projectId}`);
+  const audOk = Boolean(cfg?.projectId && payload?.aud === cfg.projectId);
+  const userMatch = targetPath.match(/^users\/([^/]+)\//);
+  const uidMatch = userMatch ? String(tokenUid === userMatch[1]) : 'n/a';
+  const alg = typeof header?.alg === 'string' ? header.alg : 'unknown';
+  return `alg=${alg} issOk=${issOk} audOk=${audOk} uidMatch=${uidMatch}`;
+}
+
+function getTokenSubKey(idToken: string): string {
+  const parts = idToken.split('.');
+  const payload = parts.length === 3 ? decodeBase64UrlJson(parts[1]) : null;
+  const uid =
+    typeof payload?.user_id === 'string'
+      ? payload.user_id
+      : typeof payload?.sub === 'string'
+        ? payload.sub
+        : 'anon';
+  return uid;
+}
+
+const fsListDeniedUntil = new Map<string, number>();
+const fsWarnCooldownUntil = new Map<string, number>();
+const FS_LIST_DENIED_COOLDOWN_MS = 5 * 60_000;
+const FS_AUTH_WARN_COOLDOWN_MS = 60_000;
+
+function isListInCooldown(idToken: string, cleanPath: string): boolean {
+  const key = `${getTokenSubKey(idToken)}|${cleanPath}`;
+  const until = fsListDeniedUntil.get(key) || 0;
+  if (until > Date.now()) return true;
+  if (until > 0) fsListDeniedUntil.delete(key);
+  return false;
+}
+
+function markListDeniedCooldown(idToken: string, cleanPath: string, ms = FS_LIST_DENIED_COOLDOWN_MS): void {
+  if (fsListDeniedUntil.size > 500) {
+    const now = Date.now();
+    for (const [k, v] of fsListDeniedUntil.entries()) {
+      if (v <= now) fsListDeniedUntil.delete(k);
+    }
+  }
+  fsListDeniedUntil.set(`${getTokenSubKey(idToken)}|${cleanPath}`, Date.now() + ms);
+}
+
+function shouldLogFsWarn(key: string, cooldownMs = FS_AUTH_WARN_COOLDOWN_MS): boolean {
+  const now = Date.now();
+  const until = fsWarnCooldownUntil.get(key) || 0;
+  if (until > now) return false;
+  if (fsWarnCooldownUntil.size > 500) {
+    for (const [k, v] of fsWarnCooldownUntil.entries()) {
+      if (v <= now) fsWarnCooldownUntil.delete(k);
+    }
+  }
+  fsWarnCooldownUntil.set(key, now + cooldownMs);
+  return true;
+}
+
+async function fsRestListViaRunQuery(
+  idToken: string,
+  cleanPath: string,
+  limit: number
+): Promise<{ ok: boolean; status: number; docs: Array<{ id: string; data: Record<string, any> }>; errBody: string }> {
+  const cfg = getFirestoreConfig();
+  const base = getBaseUrl();
+  if (!cfg || !base) return { ok: false, status: 0, docs: [], errBody: '' };
+  const segments = cleanPath.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.length % 2 === 0) {
+    return { ok: false, status: 400, docs: [], errBody: 'Invalid collection path' };
+  }
+  const collectionId = segments[segments.length - 1];
+  const parentPath = segments.slice(0, -1).join('/');
+  const queryUrl = parentPath ? `${base}/${parentPath}:runQuery` : `${base}:runQuery`;
+  try {
+    const resp = await fetch(queryUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+        ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          limit: Math.max(1, Math.min(5000, Math.floor(limit))),
+        },
+      }),
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      return { ok: false, status: resp.status, docs: [], errBody };
+    }
+    const rows = (await resp.json()) as Array<{ document?: any }>;
+    if (!Array.isArray(rows)) return { ok: true, status: resp.status, docs: [], errBody: '' };
+    const docs = rows
+      .map((r) => (r?.document ? parseFsDoc(r.document) : null))
+      .filter(Boolean)
+      .map((d) => ({ id: d!.id, data: d!.data }));
+    return { ok: true, status: resp.status, docs, errBody: '' };
+  } catch (err: any) {
+    return { ok: false, status: 0, docs: [], errBody: String(err?.message || err) };
   }
 }
 
@@ -136,18 +268,38 @@ export async function fsRestListCollection(
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !isUsableJwtToken(idToken)) return [];
+  if (!cfg || !base || !isUsableFirebaseIdToken(idToken)) return [];
+  const cleanPath = collectionPath.replace(/^\/+/, '');
+  if (isListInCooldown(idToken, cleanPath)) return [];
+  const safeLimit = Math.min(300, pageSize);
   try {
-    const cleanPath = collectionPath.replace(/^\/+/, '');
-    const resp = await fetch(`${base}/${cleanPath}?pageSize=${Math.min(300, pageSize)}`, {
+    const resp = await fetch(`${base}/${cleanPath}?pageSize=${safeLimit}`, {
       headers: {
         Authorization: `Bearer ${idToken}`,
         ...(cfg.apiKey ? { 'x-goog-api-key': cfg.apiKey } : {}),
       },
     });
     if (!resp.ok) {
+      if (resp.status === 403) {
+        const rq = await fsRestListViaRunQuery(idToken, cleanPath, safeLimit);
+        if (rq.ok) return rq.docs;
+        markListDeniedCooldown(idToken, cleanPath);
+        const warnKey = `LIST403|${getTokenSubKey(idToken)}|${cleanPath}`;
+        if (shouldLogFsWarn(warnKey, FS_LIST_DENIED_COOLDOWN_MS)) {
+          console.warn(
+            `[FirestoreRest] LIST failed (${rq.status || resp.status}) on ${cleanPath} [${getSafeTokenDiag(idToken, cleanPath)}]: ${(rq.errBody || '').slice(0, 220)}`
+          );
+        }
+        return [];
+      }
       const errBody = await resp.text().catch(() => '');
-      console.warn(`[FirestoreRest] LIST failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+      if (resp.status === 401) {
+        markListDeniedCooldown(idToken, cleanPath, FS_AUTH_WARN_COOLDOWN_MS);
+      }
+      const warnKey = `LIST${resp.status}|${getTokenSubKey(idToken)}|${cleanPath}`;
+      if (shouldLogFsWarn(warnKey)) {
+        console.warn(`[FirestoreRest] LIST failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+      }
       return [];
     }
     const json = (await resp.json()) as { documents?: any[] };
@@ -168,7 +320,7 @@ export async function fsRestGetDocWithStatus(
 ): Promise<{ ok: boolean; notFound: boolean; status: number; data: Record<string, any> | null }> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !isUsableJwtToken(idToken)) {
+  if (!cfg || !base || !isUsableFirebaseIdToken(idToken)) {
     return { ok: false, notFound: false, status: 0, data: null };
   }
   try {
@@ -211,7 +363,7 @@ export async function fsRestSetOrPatchDoc(
 ): Promise<boolean> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !isUsableJwtToken(idToken)) return false;
+  if (!cfg || !base || !isUsableFirebaseIdToken(idToken)) return false;
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
     const serverTsSet = new Set(options?.serverTimestampKeys || []);
@@ -293,7 +445,7 @@ export async function fsRestDeleteDoc(
 ): Promise<boolean> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !isUsableJwtToken(idToken)) return false;
+  if (!cfg || !base || !isUsableFirebaseIdToken(idToken)) return false;
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
     const resp = await fetch(`${base}/${cleanPath}`, {
@@ -323,7 +475,7 @@ export async function fsRestRunStructuredQueryResult(
   op: 'EQUAL' | 'ARRAY_CONTAINS' = 'EQUAL'
 ): Promise<{ ok: boolean; status: number; docs: Array<{ id: string; data: Record<string, any> }> }> {
   const cfg = getFirestoreConfig();
-  if (!cfg || !isUsableJwtToken(idToken)) {
+  if (!cfg || !isUsableFirebaseIdToken(idToken)) {
     return { ok: false, status: 0, docs: [] };
   }
   try {
@@ -351,9 +503,12 @@ export async function fsRestRunStructuredQueryResult(
     });
     if (!resp.ok) {
       const errBody = await resp.text().catch(() => '');
-      console.warn(
-        `[FirestoreRest] QUERY failed (${resp.status}) on ${collectionId}.${fieldPath} (${op}): ${errBody.slice(0, 200)}`
-      );
+      const warnKey = `QUERY${resp.status}|${getTokenSubKey(idToken)}|${collectionId}.${fieldPath}`;
+      if (shouldLogFsWarn(warnKey, resp.status === 403 ? FS_LIST_DENIED_COOLDOWN_MS : FS_AUTH_WARN_COOLDOWN_MS)) {
+        console.warn(
+          `[FirestoreRest] QUERY failed (${resp.status}) on ${collectionId}.${fieldPath} (${op}): ${errBody.slice(0, 200)}`
+        );
+      }
       return { ok: false, status: resp.status, docs: [] };
     }
     const rows = (await resp.json()) as Array<{ document?: any }>;
@@ -388,8 +543,9 @@ export async function fsRestListAllCollection(
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !isUsableJwtToken(idToken)) return [];
+  if (!cfg || !base || !isUsableFirebaseIdToken(idToken)) return [];
   const cleanPath = collectionPath.replace(/^\/+/, '');
+  if (isListInCooldown(idToken, cleanPath)) return [];
   const results: Array<{ id: string; data: Record<string, any> }> = [];
   let pageToken = '';
 
@@ -406,8 +562,26 @@ export async function fsRestListAllCollection(
         },
       });
       if (!resp.ok) {
+        if (resp.status === 403 && results.length === 0) {
+          const rq = await fsRestListViaRunQuery(idToken, cleanPath, maxTotal);
+          if (rq.ok) return rq.docs;
+          markListDeniedCooldown(idToken, cleanPath);
+          const warnKey = `LISTALL403|${getTokenSubKey(idToken)}|${cleanPath}`;
+          if (shouldLogFsWarn(warnKey, FS_LIST_DENIED_COOLDOWN_MS)) {
+            console.warn(
+              `[FirestoreRest] LIST_ALL failed (${rq.status || resp.status}) on ${cleanPath} [${getSafeTokenDiag(idToken, cleanPath)}]: ${(rq.errBody || '').slice(0, 220)}`
+            );
+          }
+          break;
+        }
         const errBody = await resp.text().catch(() => '');
-        console.warn(`[FirestoreRest] LIST_ALL failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+        if (resp.status === 401) {
+          markListDeniedCooldown(idToken, cleanPath, FS_AUTH_WARN_COOLDOWN_MS);
+        }
+        const warnKey = `LISTALL${resp.status}|${getTokenSubKey(idToken)}|${cleanPath}`;
+        if (shouldLogFsWarn(warnKey)) {
+          console.warn(`[FirestoreRest] LIST_ALL failed (${resp.status}) on ${cleanPath}: ${errBody.slice(0, 220)}`);
+        }
         break;
       }
       const json = (await resp.json()) as { documents?: any[]; nextPageToken?: string };
@@ -441,7 +615,7 @@ export async function fsRestCommitBatchWrites(
 ): Promise<number> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !isUsableJwtToken(idToken) || ops.length === 0) return 0;
+  if (!cfg || !base || !isUsableFirebaseIdToken(idToken) || ops.length === 0) return 0;
 
   let succeeded = 0;
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:commit`;

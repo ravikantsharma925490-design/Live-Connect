@@ -19,6 +19,7 @@ import {
   fsRestSetOrPatchDoc,
   fsRestDeleteDoc,
   fsRestCommitBatchWrites,
+  isUsableFirebaseIdToken,
 } from './firestoreRest';
 
 const MAX_MEMBERS = 5000;
@@ -129,13 +130,13 @@ function computeUnreadCount(familyId: string, userId: string, lastReadAt: string
 
 function resolveReqFbToken(req: express.Request, userId?: string): string | undefined {
   const headerTok = (req as any).firebaseAuthToken as string | undefined;
-  if (headerTok && headerTok.split('.').length === 3) return headerTok;
+  if (isUsableFirebaseIdToken(headerTok)) return headerTok;
   const rawFbHeader = req.headers['x-firebase-token'];
   const fbHeaderTok = typeof rawFbHeader === 'string' ? rawFbHeader.trim() : '';
-  if (fbHeaderTok && fbHeaderTok.split('.').length === 3) return fbHeaderTok;
+  if (isUsableFirebaseIdToken(fbHeaderTok)) return fbHeaderTok;
   if (userId) {
     const cached = getCachedUserFirebaseToken(userId)?.idToken;
-    if (cached && cached.split('.').length === 3) return cached;
+    if (isUsableFirebaseIdToken(cached)) return cached;
   }
   return undefined;
 }
