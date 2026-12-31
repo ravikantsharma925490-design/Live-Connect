@@ -165,7 +165,8 @@ service cloud.firestore {
     function hasValidInviteLinkJoin(familyId, data) {
       return ('inviteCode' in data) &&
              hasValidInviteLinkDoc(familyId, data.inviteCode) &&
-             get(/databases/$(database)/documents/families/$(familyId)).data.joinApprovalRequired == false;
+             (!('joinApprovalRequired' in get(/databases/$(database)/documents/families/$(familyId)).data) ||
+              get(/databases/$(database)/documents/families/$(familyId)).data.joinApprovalRequired == false);
     }
 
     function hasValidDirectInviteJoin(familyId, memberId, data) {
@@ -1468,9 +1469,9 @@ service cloud.firestore {
       allow update: if isEmailVerified() && isValidId(familyId) && (
                        isSuperAdmin() || (
                          incoming().id == existing().id &&
-                         incoming().maxMembers == existing().maxMembers &&
+                         (!('maxMembers' in existing()) || incoming().maxMembers == existing().maxMembers) &&
                          incoming().memberCount is int && incoming().memberCount >= 0 && incoming().memberCount <= 5000 &&
-                         incoming().pinnedMessages is list && incoming().pinnedMessages.size() <= 3 &&
+                         (!('pinnedMessages' in incoming()) || (incoming().pinnedMessages is list && incoming().pinnedMessages.size() <= 3)) &&
                          !incoming().diff(existing()).affectedKeys().hasAny(['isSuspended', 'suspendedReason']) && (
                            // Owner full settings / transfer
                            isFamilyOwner(familyId) ||
@@ -1481,9 +1482,9 @@ service cloud.firestore {
                            (isFamilyMember(familyId) &&
                             incoming().ownerId == existing().ownerId &&
                             incoming().name == existing().name &&
-                            incoming().joinApprovalRequired == existing().joinApprovalRequired &&
-                            incoming().onlyAdminsCanSend == existing().onlyAdminsCanSend &&
-                            incoming().inviteLinkEnabled == existing().inviteLinkEnabled &&
+                            (!('joinApprovalRequired' in existing()) || incoming().joinApprovalRequired == existing().joinApprovalRequired) &&
+                            (!('onlyAdminsCanSend' in existing()) || incoming().onlyAdminsCanSend == existing().onlyAdminsCanSend) &&
+                            (!('inviteLinkEnabled' in existing()) || incoming().inviteLinkEnabled == existing().inviteLinkEnabled) &&
                             incoming().diff(existing()).affectedKeys().hasOnly([
                               'lastMessageId', 'lastMessageText', 'lastMessageSenderId', 'lastMessageSenderName', 'lastMessageAt', 'updatedAt'
                             ])) ||
@@ -1491,7 +1492,9 @@ service cloud.firestore {
                            (isSignedIn() &&
                             incoming().ownerId == existing().ownerId &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['memberCount', 'updatedAt']) &&
-                            incoming().memberCount == existing().memberCount + 1 &&
+                            (!('memberCount' in existing())
+                              ? incoming().memberCount == 1
+                              : incoming().memberCount == existing().memberCount + 1) &&
                             (!exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)) ||
                              get(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status != 'active') &&
                             getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'active') ||
@@ -1499,6 +1502,8 @@ service cloud.firestore {
                            (isSignedIn() &&
                             incoming().ownerId == existing().ownerId &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['memberCount', 'updatedAt']) &&
+                            ('memberCount' in existing()) &&
+                            existing().memberCount >= 1 &&
                             incoming().memberCount == existing().memberCount - 1 &&
                             exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)) &&
                             get(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'active' &&

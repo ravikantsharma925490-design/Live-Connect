@@ -1143,6 +1143,14 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
           family: formatFamilyRow(fam, existing.role === 'owner' || existing.role === 'admin'),
         });
       }
+      if (existing?.status === 'pending') {
+        return res.json({
+          status: 'pending',
+          familyId: fam.id,
+          familyName: fam.name,
+          family: formatFamilyRow(fam, false),
+        });
+      }
       if (existing?.status === 'removed') {
         return res.status(403).json({
           error: 'You were removed from this Family and cannot rejoin until an Owner or Admin allows you again.',
@@ -1390,6 +1398,12 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       }
 
       const existing = getActiveMembership(fam.id, userId);
+      if (existing?.status === 'pending') {
+        return res.status(409).json({
+          error: 'Your join request is still pending approval from an Owner or Admin.',
+          code: 'FAMILY_REQUEST_PENDING',
+        });
+      }
       if (existing?.status === 'removed') {
         return res.status(403).json({
           error: 'You were removed from this Family and cannot join until an Owner or Admin allows you again.',
@@ -1924,6 +1938,10 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         const targetMem = getActiveMembership(familyId, targetId);
         if (targetMem?.status === 'active') {
           skipped.push({ userId: targetId, reason: 'Already a member' });
+          continue;
+        }
+        if (targetMem?.status === 'pending') {
+          skipped.push({ userId: targetId, reason: 'Already requested — approve in Join Requests' });
           continue;
         }
         if (targetMem?.status === 'removed') {

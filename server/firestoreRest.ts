@@ -113,6 +113,22 @@ function getBaseUrl(): string | null {
   return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents`;
 }
 
+function isUsableJwtToken(idToken: string | null | undefined): idToken is string {
+  if (!idToken || typeof idToken !== 'string') return false;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const payloadRaw = Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const payload = JSON.parse(payloadRaw) as { exp?: unknown };
+    if (typeof payload.exp === 'number' && payload.exp * 1000 <= Date.now() + 5000) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function fsRestListCollection(
   idToken: string | null | undefined,
   collectionPath: string,
@@ -120,7 +136,7 @@ export async function fsRestListCollection(
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return [];
+  if (!cfg || !base || !isUsableJwtToken(idToken)) return [];
   try {
     const cleanPath = collectionPath.replace(/^\/+/, '');
     const resp = await fetch(`${base}/${cleanPath}?pageSize=${Math.min(300, pageSize)}`, {
@@ -152,7 +168,7 @@ export async function fsRestGetDocWithStatus(
 ): Promise<{ ok: boolean; notFound: boolean; status: number; data: Record<string, any> | null }> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) {
+  if (!cfg || !base || !isUsableJwtToken(idToken)) {
     return { ok: false, notFound: false, status: 0, data: null };
   }
   try {
@@ -195,7 +211,7 @@ export async function fsRestSetOrPatchDoc(
 ): Promise<boolean> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return false;
+  if (!cfg || !base || !isUsableJwtToken(idToken)) return false;
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
     const serverTsSet = new Set(options?.serverTimestampKeys || []);
@@ -277,7 +293,7 @@ export async function fsRestDeleteDoc(
 ): Promise<boolean> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return false;
+  if (!cfg || !base || !isUsableJwtToken(idToken)) return false;
   try {
     const cleanPath = docPath.replace(/^\/+/, '');
     const resp = await fetch(`${base}/${cleanPath}`, {
@@ -307,7 +323,7 @@ export async function fsRestRunStructuredQueryResult(
   op: 'EQUAL' | 'ARRAY_CONTAINS' = 'EQUAL'
 ): Promise<{ ok: boolean; status: number; docs: Array<{ id: string; data: Record<string, any> }> }> {
   const cfg = getFirestoreConfig();
-  if (!cfg || !idToken || idToken.split('.').length !== 3) {
+  if (!cfg || !isUsableJwtToken(idToken)) {
     return { ok: false, status: 0, docs: [] };
   }
   try {
@@ -372,7 +388,7 @@ export async function fsRestListAllCollection(
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !idToken || idToken.split('.').length !== 3) return [];
+  if (!cfg || !base || !isUsableJwtToken(idToken)) return [];
   const cleanPath = collectionPath.replace(/^\/+/, '');
   const results: Array<{ id: string; data: Record<string, any> }> = [];
   let pageToken = '';
@@ -425,7 +441,7 @@ export async function fsRestCommitBatchWrites(
 ): Promise<number> {
   const cfg = getFirestoreConfig();
   const base = getBaseUrl();
-  if (!cfg || !base || !idToken || idToken.split('.').length !== 3 || ops.length === 0) return 0;
+  if (!cfg || !base || !isUsableJwtToken(idToken) || ops.length === 0) return 0;
 
   let succeeded = 0;
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:commit`;

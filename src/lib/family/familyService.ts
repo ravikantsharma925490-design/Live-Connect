@@ -601,6 +601,9 @@ export async function joinFamilyByCode(
       if (existingData.status === 'active') {
         return { status: 'active', familyId: famId, familyName: fam.name };
       }
+      if (existingData.status === 'pending') {
+        return { status: 'pending', familyId: famId, familyName: fam.name };
+      }
       if (existingData.status === 'removed') {
         throw new Error('You were removed from this Family and cannot rejoin until an Owner or Admin allows you again.');
       }
@@ -1170,6 +1173,10 @@ export async function inviteUsersToFamily(
           skipped.push({ userId: targetId, reason: 'Already a member' });
           continue;
         }
+        if (st === 'pending') {
+          skipped.push({ userId: targetId, reason: 'Already requested — approve in Join Requests' });
+          continue;
+        }
         if (st === 'removed') {
           skipped.push({ userId: targetId, reason: 'Removed (allow rejoin first)' });
           continue;
@@ -1235,19 +1242,41 @@ export async function respondToFamilyInvite(
     }
 
     const famId = inv.familyId;
-    const famSnap = await getDoc(doc(db, 'families', famId));
-    if (!famSnap.exists()) {
+    const famSnap = await getDoc(doc(db, 'families', famId)).catch((err: any) => {
+      const code = String(err?.code || '').toLowerCase();
+      if (code === 'permission-denied') return null;
+      throw err;
+    });
+    if (famSnap && !famSnap.exists()) {
       await updateDoc(invRef, { status: 'declined', respondedAt: serverTimestamp() });
       throw new Error('This Family no longer exists.');
     }
-    const fam = famSnap.data();
+    const fam = famSnap?.exists() ? famSnap.data() : null;
 
     const memSnap = await getDoc(doc(db, 'families', famId, 'members', user.id)).catch(() => null);
-    if (memSnap?.exists() && memSnap.data().status === 'removed') {
-      throw new Error('You were removed from this Family and cannot join until allowed by an Owner or Admin.');
+    if (memSnap?.exists()) {
+      const memStatus = memSnap.data().status;
+      if (memStatus === 'active') {
+        await updateDoc(invRef, { status: 'accepted', respondedAt: serverTimestamp() });
+        return { status: 'accepted', familyId: famId };
+      }
+      if (memStatus === 'pending') {
+        throw new Error('Your join request is still pending approval from an Owner or Admin.');
+      }
+      if (memStatus === 'removed') {
+        throw new Error('You were removed from this Family and cannot join until allowed by an Owner or Admin.');
+      }
     }
-    if (Number(fam.memberCount || 0) >= FAMILY_MAX_MEMBERS) {
+    if (fam && Number(fam.memberCount || 0) >= FAMILY_MAX_MEMBERS) {
       throw new Error(`This Family has reached the ${FAMILY_MAX_MEMBERS} member limit.`);
+    }
+
+    if (!fam) {
+      // inviteLinkEnabled is false so client cannot read families/{famId} before joining; let server validate & commit
+      return apiJson(`/api/families/invites/${encodeURIComponent(inviteId)}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
     }
 
     const displayName = user.display_name || user.username || 'Member';
