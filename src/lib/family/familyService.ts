@@ -660,30 +660,24 @@ export async function joinFamilyByCode(
       );
       await batch.commit();
 
-      // Notify Owner & Admins (query limited to role in ['owner', 'admin'])
-      const adminsSnap = await getDocs(
-        query(
-          collection(db, 'families', famId, 'members'),
-          where('status', '==', 'active'),
-          where('role', 'in', ['owner', 'admin']),
-          limit(25)
-        )
-      ).catch(() => null);
-      if (adminsSnap) {
-        await Promise.all(
-          adminsSnap.docs.map((ad) =>
-            createFsNotification({
-              userId: ad.id,
-              actorId: user.id,
-              actorProfile: user,
-              type: 'family_join_request',
-              title: `Join request: ${fam.name}`,
-              message: `${displayName} (@${user.username}) requested to join ${fam.name}.`,
-              referenceId: famId,
-            })
-          )
-        );
+      // Notify Family Owner directly (pending users cannot list members due to Firestore rules)
+      if (fam.ownerId && fam.ownerId !== user.id) {
+        await createFsNotification({
+          userId: String(fam.ownerId),
+          actorId: user.id,
+          actorProfile: user,
+          type: 'family_join_request',
+          title: `Join request: ${fam.name}`,
+          message: `${displayName} (@${user.username}) requested to join ${fam.name}.`,
+          referenceId: famId,
+        });
       }
+
+      // Mirror pending request into SQLite and notify other admins best-effort
+      await apiJson('/api/families/join-by-code', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      }).catch(() => null);
 
       return { status: 'pending', familyId: famId, familyName: fam.name };
     }
@@ -1335,34 +1329,37 @@ export async function listFamilyJoinRequests(userId: string, familyId: string): 
     return res.requests || [];
   }
 
-  try {
-    let snap;
+  let fsError: unknown = null;
+  let apiError: unknown = null;
+
+  const fsPromise = (async (): Promise<FamilyJoinRequest[] | null> => {
     try {
-      snap = await getDocs(
-        query(
-          collection(db, 'families', familyId, 'requests'),
-          where('status', '==', 'pending'),
-          orderBy('createdAt', 'desc'),
-          limit(200)
-        )
-      );
-    } catch (queryErr: any) {
-      const code = String(queryErr?.code || '').toLowerCase();
-      const msg = String(queryErr?.message || '').toLowerCase();
-      if (code === 'failed-precondition' || msg.includes('index')) {
+      let snap;
+      try {
         snap = await getDocs(
           query(
             collection(db, 'families', familyId, 'requests'),
             where('status', '==', 'pending'),
+            orderBy('createdAt', 'desc'),
             limit(200)
           )
         );
-      } else {
-        throw queryErr;
+      } catch (queryErr: any) {
+        const code = String(queryErr?.code || '').toLowerCase();
+        const msg = String(queryErr?.message || '').toLowerCase();
+        if (code === 'failed-precondition' || msg.includes('index')) {
+          snap = await getDocs(
+            query(
+              collection(db, 'families', familyId, 'requests'),
+              where('status', '==', 'pending'),
+              limit(200)
+            )
+          );
+        } else {
+          throw queryErr;
+        }
       }
-    }
-    return snap.docs
-      .map((d) => {
+      return snap.docs.map((d) => {
         const r = d.data();
         return {
           userId: r.userId || d.id,
@@ -1374,11 +1371,35 @@ export async function listFamilyJoinRequests(userId: string, familyId: string): 
           inviteCode: r.inviteCode || null,
           createdAt: tsToIso(r.createdAt),
         };
-      })
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, `families/${familyId}/requests`);
+      });
+    } catch (err) {
+      fsError = err;
+      return null;
+    }
+  })();
+
+  const apiPromise = apiJson<{ requests: FamilyJoinRequest[] }>(
+    `/api/families/${encodeURIComponent(familyId)}/requests`
+  )
+    .then((res) => res.requests || [])
+    .catch((err) => {
+      apiError = err;
+      return null;
+    });
+
+  const [fsList, apiList] = await Promise.all([fsPromise, apiPromise]);
+  if (fsList === null && apiList === null) {
+    handleFirestoreError(fsError || apiError, OperationType.LIST, `families/${familyId}/requests`);
   }
+
+  const merged = new Map<string, FamilyJoinRequest>();
+  for (const r of apiList || []) {
+    if (r?.userId && r.status === 'pending') merged.set(r.userId, r);
+  }
+  for (const r of fsList || []) {
+    if (r?.userId && r.status === 'pending') merged.set(r.userId, r);
+  }
+  return Array.from(merged.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 }
 
 export async function processFamilyJoinRequests(
@@ -1404,7 +1425,14 @@ export async function processFamilyJoinRequests(
         ? snap.docs
         : snap.docs.filter((d) => (userIds || []).includes(d.id));
 
-    if (targets.length === 0) return;
+    if (targets.length === 0) {
+      // Request may live in SQLite (submitted via server API by a non-Firebase user)
+      await apiJson(`/api/families/${encodeURIComponent(family.id)}/requests/action`, {
+        method: 'POST',
+        body: JSON.stringify({ action, userIds }),
+      });
+      return;
+    }
     const isApprove = action === 'approve' || action === 'approve_all';
     if (isApprove) {
       const famSnap = await getDoc(doc(db, 'families', family.id)).catch(() => null);
@@ -1489,6 +1517,12 @@ export async function processFamilyJoinRequests(
           : `${targets.length} new members joined the Family`
       );
     }
+
+    // Keep SQLite requests in sync (and process any additional SQLite-only pending requests on *_all)
+    await apiJson(`/api/families/${encodeURIComponent(family.id)}/requests/action`, {
+      method: 'POST',
+      body: JSON.stringify({ action, userIds }),
+    }).catch(() => {});
   } catch (err: any) {
     if (err instanceof Error && !err.message.includes('Firestore')) throw err;
     handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/requests`);

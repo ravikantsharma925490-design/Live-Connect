@@ -370,7 +370,12 @@ async function hydrateFamilySubcollectionIfNeeded(
         INSERT INTO family_requests (family_id, user_id, display_name, username, avatar_url, status, invite_code, created_at, reviewed_at, reviewed_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(family_id, user_id) DO UPDATE SET
+          display_name = excluded.display_name,
+          username = excluded.username,
+          avatar_url = excluded.avatar_url,
+          invite_code = COALESCE(excluded.invite_code, family_requests.invite_code),
           status = excluded.status,
+          created_at = excluded.created_at,
           reviewed_at = excluded.reviewed_at,
           reviewed_by = excluded.reviewed_by
       `);
@@ -1145,6 +1150,50 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         });
       }
       if (existing?.status === 'pending') {
+        const reqRow = db
+          .prepare("SELECT status FROM family_requests WHERE family_id = ? AND user_id = ? LIMIT 1")
+          .get(fam.id, userId) as { status?: string } | undefined;
+        if (reqRow?.status !== 'pending') {
+          const prof = getProfileById(userId);
+          const reqDisplayName = prof?.display_name || prof?.username || 'Member';
+          const reqUsername = prof?.username || 'user';
+          const reqAvatarUrl = prof?.avatar_url || null;
+          const reqNowIso = new Date().toISOString();
+          db.prepare(`
+            INSERT INTO family_requests (family_id, user_id, display_name, username, avatar_url, status, invite_code, created_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+            ON CONFLICT(family_id, user_id) DO UPDATE SET
+              display_name = excluded.display_name,
+              username = excluded.username,
+              avatar_url = excluded.avatar_url,
+              status = 'pending',
+              invite_code = excluded.invite_code,
+              created_at = excluded.created_at,
+              reviewed_at = NULL,
+              reviewed_by = NULL
+          `).run(fam.id, userId, reqDisplayName, reqUsername, reqAvatarUrl, code, reqNowIso);
+
+          const adminIds = new Set<string>(
+            (
+              db
+                .prepare("SELECT user_id FROM family_members WHERE family_id = ? AND status = 'active' AND role IN ('owner', 'admin')")
+                .all(fam.id) as Array<{ user_id: string }>
+            ).map((a) => a.user_id)
+          );
+          if (fam.owner_id) adminIds.add(String(fam.owner_id));
+          adminIds.delete(userId);
+          for (const adminId of adminIds) {
+            insertNotificationRow({
+              userId: adminId,
+              actorId: userId,
+              type: 'family_join_request',
+              title: `Join request: ${fam.name}`,
+              message: `${reqDisplayName} (@${reqUsername}) requested to join ${fam.name}.`,
+              referenceId: fam.id,
+              fbToken,
+            });
+          }
+        }
         return res.json({
           status: 'pending',
           familyId: fam.id,
@@ -1197,12 +1246,18 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         `).run(fam.id, userId, displayName, username, avatarUrl, nowIso, nowIso);
 
         // Notify Owner & Admins
-        const admins = db
-          .prepare("SELECT user_id FROM family_members WHERE family_id = ? AND status = 'active' AND role IN ('owner', 'admin')")
-          .all(fam.id) as Array<{ user_id: string }>;
-        for (const admin of admins) {
+        const adminIds = new Set<string>(
+          (
+            db
+              .prepare("SELECT user_id FROM family_members WHERE family_id = ? AND status = 'active' AND role IN ('owner', 'admin')")
+              .all(fam.id) as Array<{ user_id: string }>
+          ).map((a) => a.user_id)
+        );
+        if (fam.owner_id) adminIds.add(String(fam.owner_id));
+        adminIds.delete(userId);
+        for (const adminId of adminIds) {
           insertNotificationRow({
-            userId: admin.user_id,
+            userId: adminId,
             actorId: userId,
             type: 'family_join_request',
             title: `Join request: ${fam.name}`,
@@ -1213,7 +1268,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         }
 
         if (fbToken) {
-          void fsRestCommitBatchWrites(fbToken, [
+          await fsRestCommitBatchWrites(fbToken, [
             {
               docPath: `families/${fam.id}/requests/${userId}`,
               fields: {
@@ -1259,7 +1314,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               },
               timestampKeys: ['joinedAt', 'updatedAt'],
             },
-          ]);
+          ]).catch(() => 0);
         }
 
         return res.json({ status: 'pending', familyId: fam.id, familyName: fam.name });
@@ -2027,11 +2082,15 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const userId = (req as any).authUserId as string;
       const { familyId } = req.params;
       const fbToken = resolveReqFbToken(req, userId);
-      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'requests', false);
-      const mem = getActiveMembership(familyId, userId);
+      let mem = getActiveMembership(familyId, userId);
+      if (!mem && fbToken) {
+        await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+        mem = getActiveMembership(familyId, userId);
+      }
       if (!mem || mem.status !== 'active' || (mem.role !== 'owner' && mem.role !== 'admin')) {
         return res.status(403).json({ error: 'Only the Owner or Admins can review join requests.' });
       }
+      await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'requests', false);
 
       const rows = db
         .prepare(`
@@ -2062,12 +2121,17 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 12. Approve / Reject Join Requests (single or bulk)
-  router.post('/:familyId/requests/action', (req, res) => {
+  router.post('/:familyId/requests/action', async (req, res) => {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
       const { familyId } = req.params;
-      const mem = getActiveMembership(familyId, userId);
+      const fbToken = resolveReqFbToken(req, userId);
+      let mem = getActiveMembership(familyId, userId);
+      if (!mem && fbToken) {
+        await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+        mem = getActiveMembership(familyId, userId);
+      }
       if (!mem || mem.status !== 'active' || (mem.role !== 'owner' && mem.role !== 'admin')) {
         return res.status(403).json({ error: 'Only the Owner or Admins can approve or reject requests.' });
       }
@@ -2081,17 +2145,29 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         : [];
 
       let pendingRows: any[];
-      if (action === 'approve_all' || action === 'reject_all') {
-        pendingRows = db
-          .prepare("SELECT * FROM family_requests WHERE family_id = ? AND status = 'pending'")
-          .all(familyId) as any[];
-      } else if ((action === 'approve' || action === 'reject') && targetUserIds.length > 0) {
-        const placeholders = targetUserIds.map(() => '?').join(',');
-        pendingRows = db
-          .prepare(`SELECT * FROM family_requests WHERE family_id = ? AND status = 'pending' AND user_id IN (${placeholders})`)
-          .all(familyId, ...targetUserIds) as any[];
-      } else {
+      const queryPending = () => {
+        if (action === 'approve_all' || action === 'reject_all') {
+          return db
+            .prepare("SELECT * FROM family_requests WHERE family_id = ? AND status = 'pending'")
+            .all(familyId) as any[];
+        }
+        if ((action === 'approve' || action === 'reject') && targetUserIds.length > 0) {
+          const placeholders = targetUserIds.map(() => '?').join(',');
+          return db
+            .prepare(`SELECT * FROM family_requests WHERE family_id = ? AND status = 'pending' AND user_id IN (${placeholders})`)
+            .all(familyId, ...targetUserIds) as any[];
+        }
+        return null;
+      };
+
+      const initialRows = queryPending();
+      if (initialRows === null) {
         return res.status(400).json({ error: 'Invalid join request action.' });
+      }
+      pendingRows = initialRows;
+      if (pendingRows.length === 0 && fbToken) {
+        await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'requests', false);
+        pendingRows = queryPending() || [];
       }
 
       const isApprove = action === 'approve' || action === 'approve_all';
@@ -2108,7 +2184,6 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const nowIso = new Date().toISOString();
       const actor = getProfileById(userId);
       const actorName = actor?.display_name || actor?.username || 'Admin';
-      const fbToken = resolveReqFbToken(req, userId);
 
       db.exec('BEGIN');
       try {

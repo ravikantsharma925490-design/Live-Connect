@@ -127,6 +127,8 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
   // Join requests
   const [requests, setRequests] = useState<FamilyJoinRequest[]>([]);
   const [requestsLoading, setRequestsLoading] = useState(false);
+  const [requestsLoaded, setRequestsLoaded] = useState(false);
+  const [requestsError, setRequestsError] = useState<string | null>(null);
 
   // Invite search (max 10 multi-select)
   const [inviteQuery, setInviteQuery] = useState('');
@@ -257,6 +259,12 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
     setNameDraft(family.name);
   }, [isOpen, family?.id, family?.name]);
 
+  useEffect(() => {
+    setRequests([]);
+    setRequestsLoaded(false);
+    setRequestsError(null);
+  }, [isOpen, family?.id]);
+
   // Debounced member search + initial page load
   useEffect(() => {
     if (!isOpen || !family || !currentUser?.id) return;
@@ -267,14 +275,30 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [isOpen, family?.id, family?.memberCount, memberSearch, currentUser?.id]);
 
-  // Load requests when entering Requests view
+  // Load merged join requests when opening drawer or entering Requests view
   useEffect(() => {
-    if (!isOpen || subView !== 'requests' || !family || !currentUser?.id || !isPrivileged) return;
-    setRequestsLoading(true);
+    if (!isOpen || !family || !currentUser?.id || !isPrivileged) return;
+    if (subView !== 'main' && subView !== 'requests') return;
+    let cancelled = false;
+    setRequestsLoading(subView === 'requests');
+    setRequestsError(null);
     listFamilyJoinRequests(currentUser.id, family.id)
-      .then((list) => setRequests(list))
-      .catch(() => setRequests([]))
-      .finally(() => setRequestsLoading(false));
+      .then((list) => {
+        if (cancelled) return;
+        setRequests(list);
+        setRequestsLoaded(true);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setRequests([]);
+        setRequestsError(getFriendlyFamilyError(err, 'Failed to load join requests.'));
+      })
+      .finally(() => {
+        if (!cancelled) setRequestsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, subView, family?.id, currentUser?.id, isPrivileged]);
 
   // Load removed members when entering Removed view
@@ -656,7 +680,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
               {subView === 'invite'
                 ? 'Invite Members'
                 : subView === 'requests'
-                  ? `Join Requests (${family.pendingRequestsCount || requests.length})`
+                  ? `Join Requests (${requestsLoaded ? requests.length : family.pendingRequestsCount || 0})`
                   : subView === 'removed'
                     ? 'Removed Members'
                     : subView === 'share-dm'
@@ -818,6 +842,10 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
               {requestsLoading ? (
                 <div className="py-8 flex justify-center">
                   <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+                </div>
+              ) : requestsError ? (
+                <div className="py-8 text-center text-xs text-rose-500">
+                  {requestsError}
                 </div>
               ) : requests.length === 0 ? (
                 <div className="py-10 text-center text-xs text-neutral-500">
@@ -1205,11 +1233,14 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
                     >
                       <UserCheck className="w-4 h-4 text-emerald-500" />
                       <span>Requests</span>
-                      {Boolean(family.pendingRequestsCount && family.pendingRequestsCount > 0) && (
-                        <span className="px-1.5 py-0.2 rounded-full bg-red-500 text-white text-[10px] font-bold">
-                          {family.pendingRequestsCount}
-                        </span>
-                      )}
+                      {(() => {
+                        const badgeCount = requestsLoaded ? requests.length : family.pendingRequestsCount || 0;
+                        return badgeCount > 0 ? (
+                          <span className="px-1.5 py-0.2 rounded-full bg-red-500 text-white text-[10px] font-bold">
+                            {badgeCount}
+                          </span>
+                        ) : null;
+                      })()}
                     </button>
                   </div>
 
