@@ -1344,7 +1344,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const newCount = recalcFamilyMemberCount(fam.id);
       if (fbToken) {
-        void fsRestCommitBatchWrites(fbToken, [
+        await fsRestCommitBatchWrites(fbToken, [
           {
             docPath: `families/${fam.id}/members/${userId}`,
             fields: {
@@ -1384,7 +1384,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
             updateMask: ['updatedAt'],
             incrementFields: { memberCount: 1 },
           },
-        ]);
+        ]).catch(() => 0);
       }
       insertSystemMessage(fam.id, `${displayName} joined via invite link`, fbToken);
 
@@ -1774,7 +1774,11 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         if (fbToken) {
           void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { inviteLinkEnabled: false, updatedAt: nowIso }, { updateMask: ['inviteLinkEnabled', 'updatedAt'] });
           if (fam.invite_code) {
-            void fsRestSetOrPatchDoc(fbToken, `family_invite_links/${fam.invite_code}`, { enabled: false, updatedAt: nowIso }, { updateMask: ['enabled', 'updatedAt'] });
+            void fsRestGetDocWithStatus(fbToken, `family_invite_links/${fam.invite_code}`).then((res) => {
+              if (res.ok && !res.notFound) {
+                void fsRestSetOrPatchDoc(fbToken, `family_invite_links/${fam.invite_code}`, { enabled: false, updatedAt: nowIso }, { updateMask: ['enabled', 'updatedAt'] });
+              }
+            });
           }
         }
       } else if (action === 'enable') {
@@ -2387,7 +2391,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 13. Update Relation Tag (member updates own tag; Owner/Admin updates anyone's)
-  router.patch('/:familyId/members/:targetUserId/relation-tag', (req, res) => {
+  router.patch('/:familyId/members/:targetUserId/relation-tag', async (req, res) => {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
@@ -2421,8 +2425,36 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
 
       const fbToken = resolveReqFbToken(req, userId);
       if (fbToken) {
-        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { relationTag: cleanTag, updatedAt: nowIso }, { updateMask: ['relationTag', 'updatedAt'] });
-        void fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, { relationTag: cleanTag, updatedAt: nowIso }, { updateMask: ['relationTag', 'updatedAt'] });
+        const targetProfile = getProfileById(targetUserId);
+        const displayName = String(targetProfile?.display_name || targetMem?.display_name || targetProfile?.username || 'Member');
+        const username = String(targetProfile?.username || targetMem?.username || 'user');
+        const existingFsMem = await fsRestGetDocWithStatus(fbToken, `families/${familyId}/members/${targetUserId}`);
+        if (existingFsMem.ok && !existingFsMem.notFound) {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { relationTag: cleanTag, updatedAt: nowIso }, { updateMask: ['relationTag', 'updatedAt'] });
+        } else {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, {
+            userId: targetUserId,
+            familyId,
+            role: String(targetMem?.role || 'member'),
+            status: String(targetMem?.status || 'active'),
+            relationTag: cleanTag,
+            displayName,
+            displayNameLower: displayName.toLowerCase(),
+            username,
+            avatarUrl: targetProfile?.avatar_url || targetMem?.avatar_url || null,
+            isVerified: Boolean(targetProfile?.is_verified),
+            joinedAt: String(targetMem?.joined_at || nowIso),
+            updatedAt: nowIso,
+          });
+        }
+        await fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, {
+          familyId,
+          userId: targetUserId,
+          role: String(targetMem?.role || 'member'),
+          status: String(targetMem?.status || 'active'),
+          relationTag: cleanTag,
+          updatedAt: nowIso,
+        });
       }
 
       return res.json({ success: true, userId: targetUserId, relationTag: cleanTag });
@@ -2432,12 +2464,17 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 14. Make / Remove Admin (OWNER ONLY)
-  router.patch('/:familyId/members/:targetUserId/role', (req, res) => {
+  router.patch('/:familyId/members/:targetUserId/role', async (req, res) => {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
       const { familyId, targetUserId } = req.params;
-      const mem = getActiveMembership(familyId, userId);
+      const fbToken = resolveReqFbToken(req, userId);
+      let mem = getActiveMembership(familyId, userId);
+      if (!mem && fbToken) {
+        await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+        mem = getActiveMembership(familyId, userId);
+      }
       if (!mem || mem.status !== 'active' || mem.role !== 'owner') {
         return res.status(403).json({ error: 'Only the Family Owner can assign or remove Admins.' });
       }
@@ -2450,7 +2487,11 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         return res.status(400).json({ error: 'role must be admin or member.' });
       }
 
-      const targetMem = getActiveMembership(familyId, targetUserId);
+      let targetMem = getActiveMembership(familyId, targetUserId);
+      if ((!targetMem || targetMem.status !== 'active') && fbToken) {
+        await hydrateFamilySubcollectionIfNeeded(fbToken, familyId, 'members', false);
+        targetMem = getActiveMembership(familyId, targetUserId);
+      }
       if (!targetMem || targetMem.status !== 'active') {
         return res.status(404).json({ error: 'Member not found.' });
       }
@@ -2463,10 +2504,35 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
         targetUserId
       );
 
-      const fbToken = resolveReqFbToken(req, userId);
       if (fbToken) {
-        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { role: targetRole, updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
-        void fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, { role: targetRole, updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+        const targetProfile = getProfileById(targetUserId);
+        const displayName = String(targetProfile?.display_name || targetMem.display_name || targetProfile?.username || targetMem.username || 'Member');
+        const username = String(targetProfile?.username || targetMem.username || 'user');
+        const existingFsMem = await fsRestGetDocWithStatus(fbToken, `families/${familyId}/members/${targetUserId}`);
+        if (existingFsMem.ok && !existingFsMem.notFound) {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { role: targetRole, updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+        } else {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, {
+            userId: targetUserId,
+            familyId,
+            role: targetRole,
+            status: 'active',
+            displayName,
+            displayNameLower: displayName.toLowerCase(),
+            username,
+            avatarUrl: targetProfile?.avatar_url || targetMem.avatar_url || null,
+            isVerified: Boolean(targetProfile?.is_verified),
+            joinedAt: String(targetMem.joined_at || nowIso),
+            updatedAt: nowIso,
+          });
+        }
+        await fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, {
+          familyId,
+          userId: targetUserId,
+          role: targetRole,
+          status: 'active',
+          updatedAt: nowIso,
+        });
       }
 
       const targetName = targetMem.display_name || targetMem.username || 'Member';
@@ -2483,12 +2549,17 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 15. Remove Member (Owner removes Admin/Member; Admin removes normal Member only)
-  router.post('/:familyId/members/:targetUserId/remove', (req, res) => {
+  router.post('/:familyId/members/:targetUserId/remove', async (req, res) => {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
       const { familyId, targetUserId } = req.params;
-      const mem = getActiveMembership(familyId, userId);
+      const fbToken = resolveReqFbToken(req, userId);
+      let mem = getActiveMembership(familyId, userId);
+      if (!mem && fbToken) {
+        await hydrateSingleFamilyIfNeeded(fbToken, familyId, userId);
+        mem = getActiveMembership(familyId, userId);
+      }
       if (!mem || mem.status !== 'active' || (mem.role !== 'owner' && mem.role !== 'admin')) {
         return res.status(403).json({ error: 'Only the Owner or Admins can remove members.' });
       }
@@ -2519,16 +2590,18 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       `).run(nowIso, userId, nowIso, familyId, targetUserId);
 
       const newCount = recalcFamilyMemberCount(familyId);
-      const fbToken = resolveReqFbToken(req, userId);
       if (fbToken) {
-        void fsRestSetOrPatchDoc(
-          fbToken,
-          `families/${familyId}/members/${targetUserId}`,
-          { status: 'removed', role: 'member', removedAt: nowIso, removedBy: userId, updatedAt: nowIso },
-          { updateMask: ['status', 'role', 'removedAt', 'removedBy', 'updatedAt'], timestampKeys: ['removedAt', 'updatedAt'] }
-        );
-        void fsRestDeleteDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`);
-        void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { memberCount: newCount, updatedAt: nowIso }, { updateMask: ['memberCount', 'updatedAt'] });
+        const existingFsMem = await fsRestGetDocWithStatus(fbToken, `families/${familyId}/members/${targetUserId}`);
+        if (existingFsMem.ok && !existingFsMem.notFound) {
+          await fsRestSetOrPatchDoc(
+            fbToken,
+            `families/${familyId}/members/${targetUserId}`,
+            { status: 'removed', role: 'member', removedAt: nowIso, removedBy: userId, updatedAt: nowIso },
+            { updateMask: ['status', 'role', 'removedAt', 'removedBy', 'updatedAt'], timestampKeys: ['removedAt', 'updatedAt'] }
+          );
+        }
+        await fsRestDeleteDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`);
+        await fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { memberCount: newCount, updatedAt: nowIso }, { updateMask: ['memberCount', 'updatedAt'] });
       }
       const actor = getProfileById(userId);
       const actorName = actor?.display_name || actor?.username || 'Admin';
@@ -2579,7 +2652,7 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
   });
 
   // 17. Transfer Ownership (OWNER ONLY)
-  router.post('/:familyId/transfer-ownership', (req, res) => {
+  router.post('/:familyId/transfer-ownership', async (req, res) => {
     try {
       if (rejectIfRestricted(req, res)) return;
       const userId = (req as any).authUserId as string;
@@ -2626,13 +2699,43 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       insertSystemMessage(familyId, `${oldName} transferred Family ownership to ${targetName}`, fbToken);
 
       if (fbToken) {
-        void (async () => {
-          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${userId}`, { role: 'admin', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
-          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { role: 'owner', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
-          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { ownerId: targetUserId, updatedAt: nowIso }, { updateMask: ['ownerId', 'updatedAt'] });
-          await fsRestSetOrPatchDoc(fbToken, `users/${userId}/family_memberships/${familyId}`, { role: 'admin', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
-          await fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, { role: 'owner', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
-        })();
+        const targetProfile = getProfileById(targetUserId);
+        const tDisplayName = String(targetProfile?.display_name || targetMem.display_name || targetProfile?.username || targetMem.username || 'Member');
+        const tUsername = String(targetProfile?.username || targetMem.username || 'user');
+        await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${userId}`, { role: 'admin', updatedAt: nowIso }, { updateMask: ['role', 'updatedAt'] });
+        const existingTarget = await fsRestGetDocWithStatus(fbToken, `families/${familyId}/members/${targetUserId}`);
+        if (existingTarget.ok && !existingTarget.notFound) {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, { role: 'owner', status: 'active', updatedAt: nowIso }, { updateMask: ['role', 'status', 'updatedAt'] });
+        } else {
+          await fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${targetUserId}`, {
+            userId: targetUserId,
+            familyId,
+            role: 'owner',
+            status: 'active',
+            displayName: tDisplayName,
+            displayNameLower: tDisplayName.toLowerCase(),
+            username: tUsername,
+            avatarUrl: targetProfile?.avatar_url || targetMem.avatar_url || null,
+            isVerified: Boolean(targetProfile?.is_verified),
+            joinedAt: String(targetMem.joined_at || nowIso),
+            updatedAt: nowIso,
+          });
+        }
+        await fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { ownerId: targetUserId, updatedAt: nowIso }, { updateMask: ['ownerId', 'updatedAt'] });
+        await fsRestSetOrPatchDoc(fbToken, `users/${userId}/family_memberships/${familyId}`, {
+          familyId,
+          userId,
+          role: 'admin',
+          status: 'active',
+          updatedAt: nowIso,
+        });
+        await fsRestSetOrPatchDoc(fbToken, `users/${targetUserId}/family_memberships/${familyId}`, {
+          familyId,
+          userId: targetUserId,
+          role: 'owner',
+          status: 'active',
+          updatedAt: nowIso,
+        });
       }
 
       const updatedFam = db.prepare('SELECT * FROM families WHERE id = ?').get(familyId);

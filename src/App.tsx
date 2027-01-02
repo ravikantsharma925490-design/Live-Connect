@@ -537,6 +537,15 @@ function LiveConnectApp() {
     [socialRelations.friendsSet, socialRelations.isBlocked]
   );
 
+  const shareableDmConversations = useMemo(() => {
+    return visibleConversations.filter((c) => {
+      if (c.id === OFFICIAL_CHAT_ID || c.type === 'group') return false;
+      const peerId = c.other_member?.id;
+      if (!peerId) return false;
+      return peerId === readyProfile?.id || socialRelations.isFriend(peerId);
+    });
+  }, [visibleConversations, readyProfile?.id, socialRelations.isFriend]);
+
   useEffect(() => {
     if (!activeConversationId) return;
     if (activeConversationId === OFFICIAL_CHAT_ID) {
@@ -707,15 +716,10 @@ function LiveConnectApp() {
       if (!targetConv || !targetConv.other_member?.id) {
         throw new Error('Conversation not found.');
       }
-      if (isFirebaseSessionActive(readyProfile.id)) {
-        await sendMessageToFirestoreFs({
-          conversationId: targetConv.id,
-          content: inviteText,
-          senderProfile: readyProfile,
-          receiverId: targetConv.other_member.id,
-          receiverProfile: targetConv.other_member,
-        });
-      } else {
+      const peer = targetConv.other_member;
+      const isSelfChat = peer.id === readyProfile.id;
+
+      const sendViaBackend = async () => {
         const authHeaders = await getAuthHeaders();
         const res = await fetch('/api/messages/send', {
           method: 'POST',
@@ -728,14 +732,62 @@ function LiveConnectApp() {
               content: inviteText,
               created_at: new Date().toISOString(),
             },
-            recipientId: targetConv.other_member.id,
+            recipientId: peer.id,
             senderProfile: readyProfile,
+            recipientProfile: peer,
           }),
         });
         if (!res.ok) {
           const err = await res.json().catch(() => null);
           throw new Error(err?.error || 'Could not share invite link.');
         }
+      };
+
+      if (isFirebaseSessionActive(readyProfile.id)) {
+        let shouldFallbackToBackend = false;
+        try {
+          await sendMessageToFirestoreFs({
+            conversationId: targetConv.id,
+            content: inviteText,
+            senderProfile: readyProfile,
+            receiverId: peer.id,
+            receiverProfile: peer,
+          });
+        } catch (err: any) {
+          const msg = String(err?.message || '');
+          if (!isSelfChat && msg.toLowerCase().includes('friend')) {
+            try {
+              const authHeaders = await getAuthHeaders();
+              const statusRes = await fetch('/api/relations/status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...authHeaders },
+                body: JSON.stringify({
+                  userId: readyProfile.id,
+                  targetUserId: peer.id,
+                }),
+              });
+              if (statusRes.ok) {
+                const statusData = await statusRes.json().catch(() => null);
+                if (statusData?.isFriend && !statusData?.isBlocked) {
+                  shouldFallbackToBackend = true;
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(
+                      new CustomEvent('liveconnect:friend-accepted', { detail: { userId: peer.id } })
+                    );
+                  }
+                }
+              }
+            } catch {
+              // ignore status lookup failure and rethrow original error
+            }
+          }
+          if (!shouldFallbackToBackend) {
+            throw err;
+          }
+          await sendViaBackend();
+        }
+      } else {
+        await sendViaBackend();
       }
       fetchConversations();
     },
@@ -1449,7 +1501,7 @@ function LiveConnectApp() {
             invites={familyInvites}
             activeFamilyId={activeFamilyId}
             loading={familiesLoading}
-            dmConversations={visibleConversations}
+            dmConversations={shareableDmConversations}
             onSelectFamily={(fid) => setActiveFamilyId(fid)}
             onCreateFamily={createNewFamily}
             onRespondInvite={respondFamilyInvite}

@@ -1602,11 +1602,24 @@ export async function updateMemberRelationTag(
       relationTag: cleanTag,
       updatedAt: serverTimestamp(),
     });
-    await updateDoc(doc(db, 'users', targetUserId, 'family_memberships', familyId), {
-      relationTag: cleanTag,
-      updatedAt: serverTimestamp(),
-    }).catch(() => {});
-  } catch (err) {
+    await setDoc(
+      doc(db, 'users', targetUserId, 'family_memberships', familyId),
+      { familyId, userId: targetUserId, relationTag: cleanTag, updatedAt: serverTimestamp() },
+      { merge: true }
+    ).catch(() => {});
+    await apiJson(
+      `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetUserId)}/relation-tag`,
+      { method: 'PATCH', body: JSON.stringify({ relationTag: cleanTag }) }
+    ).catch(() => {});
+  } catch (err: any) {
+    const code = String(err?.code || '').toLowerCase();
+    if (code === 'not-found' || code === 'permission-denied') {
+      await apiJson(
+        `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetUserId)}/relation-tag`,
+        { method: 'PATCH', body: JSON.stringify({ relationTag: cleanTag }) }
+      );
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/members/${targetUserId}`);
   }
 }
@@ -1626,19 +1639,55 @@ export async function updateMemberRole(
   }
 
   try {
-    await updateDoc(doc(db, 'families', familyId, 'members', targetMember.userId), {
-      role,
-      updatedAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, 'users', targetMember.userId, 'family_memberships', familyId), {
-      role,
-      updatedAt: serverTimestamp(),
-    }).catch(() => {});
+    const memberRef = doc(db, 'families', familyId, 'members', targetMember.userId);
+    const existingSnap = await getDoc(memberRef).catch(() => null);
+    if (existingSnap?.exists()) {
+      await updateDoc(memberRef, {
+        role,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const displayName = targetMember.displayName || targetMember.username || 'Member';
+      await setDoc(
+        memberRef,
+        {
+          userId: targetMember.userId,
+          familyId,
+          role,
+          status: 'active',
+          displayName,
+          displayNameLower: displayName.toLowerCase(),
+          username: targetMember.username || 'user',
+          avatarUrl: targetMember.avatarUrl || null,
+          isVerified: Boolean(targetMember.isVerified),
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    await setDoc(
+      doc(db, 'users', targetMember.userId, 'family_memberships', familyId),
+      { familyId, userId: targetMember.userId, role, status: 'active', updatedAt: serverTimestamp() },
+      { merge: true }
+    ).catch(() => {});
+    await apiJson(
+      `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetMember.userId)}/role`,
+      { method: 'PATCH', body: JSON.stringify({ role }) }
+    ).catch(() => {});
     await writeFsSystemMessage(
       familyId,
       role === 'admin' ? `${targetMember.displayName} is now an Admin` : `${targetMember.displayName} is no longer an Admin`
     );
-  } catch (err) {
+  } catch (err: any) {
+    const code = String(err?.code || '').toLowerCase();
+    if (code === 'not-found' || code === 'permission-denied') {
+      await apiJson(
+        `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetMember.userId)}/role`,
+        { method: 'PATCH', body: JSON.stringify({ role }) }
+      );
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/members/${targetMember.userId}`);
   }
 }
@@ -1657,21 +1706,56 @@ export async function removeFamilyMember(
   }
 
   try {
-    await updateDoc(doc(db, 'families', familyId, 'members', targetMember.userId), {
-      status: 'removed',
-      role: 'member',
-      removedAt: serverTimestamp(),
-      removedBy: actor.id,
-      updatedAt: serverTimestamp(),
-    });
+    const memberRef = doc(db, 'families', familyId, 'members', targetMember.userId);
+    const existingSnap = await getDoc(memberRef).catch(() => null);
+    if (existingSnap?.exists()) {
+      await updateDoc(memberRef, {
+        status: 'removed',
+        role: 'member',
+        removedAt: serverTimestamp(),
+        removedBy: actor.id,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const displayName = targetMember.displayName || targetMember.username || 'Member';
+      await setDoc(
+        memberRef,
+        {
+          userId: targetMember.userId,
+          familyId,
+          status: 'removed',
+          role: 'member',
+          displayName,
+          displayNameLower: displayName.toLowerCase(),
+          username: targetMember.username || 'user',
+          avatarUrl: targetMember.avatarUrl || null,
+          removedAt: serverTimestamp(),
+          removedBy: actor.id,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
     await deleteDoc(doc(db, 'users', targetMember.userId, 'family_memberships', familyId)).catch(() => {});
     await updateDoc(doc(db, 'families', familyId), {
       memberCount: increment(-1),
       updatedAt: serverTimestamp(),
     });
+    await apiJson(
+      `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetMember.userId)}/remove`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ).catch(() => {});
     const actorName = actor.display_name || actor.username || 'Admin';
     await writeFsSystemMessage(familyId, `${actorName} removed ${targetMember.displayName}`);
-  } catch (err) {
+  } catch (err: any) {
+    const code = String(err?.code || '').toLowerCase();
+    if (code === 'not-found' || code === 'permission-denied') {
+      await apiJson(
+        `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetMember.userId)}/remove`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/members/${targetMember.userId}`);
   }
 }
@@ -1696,7 +1780,19 @@ export async function allowMemberRejoin(
       removedBy: null,
       updatedAt: serverTimestamp(),
     });
-  } catch (err) {
+    await apiJson(
+      `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetUserId)}/allow-rejoin`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ).catch(() => {});
+  } catch (err: any) {
+    const code = String(err?.code || '').toLowerCase();
+    if (code === 'not-found' || code === 'permission-denied') {
+      await apiJson(
+        `/api/families/${encodeURIComponent(familyId)}/members/${encodeURIComponent(targetUserId)}/allow-rejoin`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}/members/${targetUserId}`);
   }
 }
@@ -1715,15 +1811,39 @@ export async function transferFamilyOwnership(
   }
 
   try {
+    const targetRef = doc(db, 'families', familyId, 'members', targetMember.userId);
+    const targetSnap = await getDoc(targetRef).catch(() => null);
     const batch = writeBatch(db);
     batch.update(doc(db, 'families', familyId, 'members', owner.id), {
       role: 'admin',
       updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, 'families', familyId, 'members', targetMember.userId), {
-      role: 'owner',
-      updatedAt: serverTimestamp(),
-    });
+    if (targetSnap?.exists()) {
+      batch.update(targetRef, {
+        role: 'owner',
+        status: 'active',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const displayName = targetMember.displayName || targetMember.username || 'Member';
+      batch.set(
+        targetRef,
+        {
+          userId: targetMember.userId,
+          familyId,
+          role: 'owner',
+          status: 'active',
+          displayName,
+          displayNameLower: displayName.toLowerCase(),
+          username: targetMember.username || 'user',
+          avatarUrl: targetMember.avatarUrl || null,
+          isVerified: Boolean(targetMember.isVerified),
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
     batch.update(doc(db, 'families', familyId), {
       ownerId: targetMember.userId,
       updatedAt: serverTimestamp(),
@@ -1741,12 +1861,24 @@ export async function transferFamilyOwnership(
         { familyId, userId: targetMember.userId, role: 'owner', status: 'active', updatedAt: serverTimestamp() },
         { merge: true }
       ).catch(() => {}),
+      apiJson(`/api/families/${encodeURIComponent(familyId)}/transfer-ownership`, {
+        method: 'POST',
+        body: JSON.stringify({ targetUserId: targetMember.userId }),
+      }).catch(() => {}),
     ]);
 
     const oldName = owner.display_name || owner.username || 'Owner';
     await writeFsSystemMessage(familyId, `${oldName} transferred Family ownership to ${targetMember.displayName}`).catch(() => {});
-  } catch (err) {
+  } catch (err: any) {
     if (isDomainValidationError(err)) throw err;
+    const code = String(err?.code || '').toLowerCase();
+    if (code === 'not-found' || code === 'permission-denied') {
+      await apiJson(`/api/families/${encodeURIComponent(familyId)}/transfer-ownership`, {
+        method: 'POST',
+        body: JSON.stringify({ targetUserId: targetMember.userId }),
+      });
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `families/${familyId}`);
   }
 }

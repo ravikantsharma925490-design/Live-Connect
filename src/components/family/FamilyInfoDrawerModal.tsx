@@ -942,7 +942,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
           {subView === 'share-dm' && (
             <div className="space-y-3">
               <p className="text-xs text-neutral-500">
-                Only non-blocked contacts appear here.
+                Only friends who aren&apos;t blocked appear here.
               </p>
               {!inviteUrl ? (
                 <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-700 dark:text-amber-300">
@@ -950,7 +950,7 @@ export const FamilyInfoDrawerModal: React.FC<FamilyInfoDrawerModalProps> = ({
                 </div>
               ) : dmConversations.length === 0 ? (
                 <p className="text-center text-xs text-neutral-500 py-8">
-                  No direct conversations available to share with.
+                  No friends with direct chats available to share with. Add friends first or copy the invite link.
                 </p>
               ) : (
                 <div className="space-y-1.5 max-h-80 overflow-y-auto">
