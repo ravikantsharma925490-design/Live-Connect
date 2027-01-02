@@ -16,6 +16,7 @@ import { getCachedUserFirebaseToken } from './securityRoutes';
 import {
   fsRestListCollection,
   fsRestGetDoc,
+  fsRestGetDocWithStatus,
   fsRestSetOrPatchDoc,
   fsRestDeleteDoc,
   fsRestCommitBatchWrites,
@@ -2185,11 +2186,28 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       const actor = getProfileById(userId);
       const actorName = actor?.display_name || actor?.username || 'Admin';
 
+      const fsSyncQueue: Array<{
+        type: 'approve' | 'reject';
+        targetUserId: string;
+        displayName: string;
+        username: string;
+        avatarUrl: string | null;
+        isVerified: boolean;
+        autoMute: boolean;
+      }> = [];
+      let newCountAfterApprove = Number(fam.member_count || 0);
+
       db.exec('BEGIN');
       try {
         for (const reqRow of pendingRows) {
           if (isApprove) {
             const targetUser = findUserById(reqRow.user_id);
+            const targetProfile = getProfileById(reqRow.user_id);
+            const displayName = String(targetProfile?.display_name || reqRow.display_name || targetProfile?.username || reqRow.username || 'Member');
+            const username = String(targetProfile?.username || reqRow.username || 'user');
+            const avatarUrl = (targetProfile?.avatar_url !== undefined ? targetProfile.avatar_url : reqRow.avatar_url) || null;
+            const isVerified = Boolean(targetProfile?.is_verified || targetUser?.is_verified);
+
             if (!targetUser || targetUser.status === 'suspended' || targetUser.status === 'disabled' || targetUser.status === 'deactivated') {
               db.prepare("UPDATE family_requests SET status = 'rejected', reviewed_at = ?, reviewed_by = ? WHERE family_id = ? AND user_id = ?").run(
                 nowIso,
@@ -2201,11 +2219,15 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
                 familyId,
                 reqRow.user_id
               );
-              if (fbToken) {
-                void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/requests/${reqRow.user_id}`, { status: 'rejected', reviewedAt: nowIso, reviewedBy: userId }, { updateMask: ['status', 'reviewedAt', 'reviewedBy'] });
-                void fsRestDeleteDoc(fbToken, `families/${familyId}/members/${reqRow.user_id}`);
-                void fsRestDeleteDoc(fbToken, `users/${reqRow.user_id}/family_memberships/${familyId}`);
-              }
+              fsSyncQueue.push({
+                type: 'reject',
+                targetUserId: reqRow.user_id,
+                displayName,
+                username,
+                avatarUrl,
+                isVerified,
+                autoMute: false,
+              });
               continue;
             }
             const autoMute = Number(fam.member_count || 0) >= LARGE_FAMILY_THRESHOLD ? 1 : 0;
@@ -2216,15 +2238,23 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               reqRow.user_id
             );
             db.prepare(`
-              UPDATE family_members SET
+              INSERT INTO family_members (
+                family_id, user_id, role, status, display_name, username, avatar_url,
+                muted_until, is_muted_always, last_read_at, joined_at, updated_at
+              ) VALUES (?, ?, 'member', 'active', ?, ?, ?, NULL, ?, ?, ?, ?)
+              ON CONFLICT(family_id, user_id) DO UPDATE SET
                 status = 'active',
-                role = 'member',
-                is_muted_always = ?,
-                last_read_at = ?,
-                joined_at = ?,
-                updated_at = ?
-              WHERE family_id = ? AND user_id = ?
-            `).run(autoMute, nowIso, nowIso, nowIso, familyId, reqRow.user_id);
+                role = CASE WHEN family_members.role IN ('owner', 'admin') AND family_members.status = 'active' THEN family_members.role ELSE 'member' END,
+                display_name = excluded.display_name,
+                username = excluded.username,
+                avatar_url = excluded.avatar_url,
+                is_muted_always = excluded.is_muted_always,
+                last_read_at = excluded.last_read_at,
+                joined_at = excluded.joined_at,
+                updated_at = excluded.updated_at,
+                removed_at = NULL,
+                removed_by = NULL
+            `).run(familyId, reqRow.user_id, displayName, username, avatarUrl, autoMute, nowIso, nowIso, nowIso);
 
             insertNotificationRow({
               userId: reqRow.user_id,
@@ -2235,20 +2265,15 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               referenceId: familyId,
               fbToken,
             });
-            if (fbToken) {
-              void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/requests/${reqRow.user_id}`, { status: 'approved', reviewedAt: nowIso, reviewedBy: userId }, { updateMask: ['status', 'reviewedAt', 'reviewedBy'] });
-              void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/members/${reqRow.user_id}`, { status: 'active', role: 'member', joinedAt: nowIso, updatedAt: nowIso }, { updateMask: ['status', 'role', 'joinedAt', 'updatedAt'] });
-              void fsRestSetOrPatchDoc(fbToken, `users/${reqRow.user_id}/family_memberships/${familyId}`, {
-                familyId,
-                userId: reqRow.user_id,
-                role: 'member',
-                status: 'active',
-                isMutedAlways: Boolean(autoMute),
-                lastReadAt: nowIso,
-                joinedAt: nowIso,
-                updatedAt: nowIso,
-              });
-            }
+            fsSyncQueue.push({
+              type: 'approve',
+              targetUserId: reqRow.user_id,
+              displayName,
+              username,
+              avatarUrl,
+              isVerified,
+              autoMute: Boolean(autoMute),
+            });
           } else {
             db.prepare("UPDATE family_requests SET status = 'rejected', reviewed_at = ?, reviewed_by = ? WHERE family_id = ? AND user_id = ?").run(
               nowIso,
@@ -2269,18 +2294,19 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
               referenceId: familyId,
               fbToken,
             });
-            if (fbToken) {
-              void fsRestSetOrPatchDoc(fbToken, `families/${familyId}/requests/${reqRow.user_id}`, { status: 'rejected', reviewedAt: nowIso, reviewedBy: userId }, { updateMask: ['status', 'reviewedAt', 'reviewedBy'] });
-              void fsRestDeleteDoc(fbToken, `families/${familyId}/members/${reqRow.user_id}`);
-              void fsRestDeleteDoc(fbToken, `users/${reqRow.user_id}/family_memberships/${familyId}`);
-            }
+            fsSyncQueue.push({
+              type: 'reject',
+              targetUserId: reqRow.user_id,
+              displayName: String(reqRow.display_name || 'Member'),
+              username: String(reqRow.username || 'user'),
+              avatarUrl: reqRow.avatar_url || null,
+              isVerified: false,
+              autoMute: false,
+            });
           }
         }
         if (isApprove && pendingRows.length > 0) {
-          const newCount = recalcFamilyMemberCount(familyId);
-          if (fbToken) {
-            void fsRestSetOrPatchDoc(fbToken, `families/${familyId}`, { memberCount: newCount, updatedAt: nowIso }, { updateMask: ['memberCount', 'updatedAt'] });
-          }
+          newCountAfterApprove = recalcFamilyMemberCount(familyId);
           if (pendingRows.length === 1) {
             insertSystemMessage(familyId, `${pendingRows[0].display_name || 'Member'} joined the Family`, fbToken);
           } else {
@@ -2291,6 +2317,66 @@ export function createFamilyRouter(requireAuth: express.RequestHandler) {
       } catch (err) {
         db.exec('ROLLBACK');
         throw err;
+      }
+
+      // Sync changes to Firestore after SQLite commit (only PATCH requests doc if it exists in Firestore; upsert FULL member doc)
+      if (fbToken && fsSyncQueue.length > 0) {
+        for (const item of fsSyncQueue) {
+          const reqPath = `families/${familyId}/requests/${item.targetUserId}`;
+          const existingReq = await fsRestGetDocWithStatus(fbToken, reqPath);
+          if (existingReq.ok && !existingReq.notFound) {
+            await fsRestSetOrPatchDoc(
+              fbToken,
+              reqPath,
+              { status: item.type === 'approve' ? 'approved' : 'rejected', reviewedAt: nowIso, reviewedBy: userId },
+              { updateMask: ['status', 'reviewedAt', 'reviewedBy'] }
+            );
+          }
+          if (item.type === 'approve') {
+            await fsRestSetOrPatchDoc(
+              fbToken,
+              `families/${familyId}/members/${item.targetUserId}`,
+              {
+                userId: item.targetUserId,
+                familyId,
+                role: 'member',
+                status: 'active',
+                displayName: item.displayName,
+                displayNameLower: item.displayName.toLowerCase(),
+                username: item.username,
+                avatarUrl: item.avatarUrl,
+                isVerified: item.isVerified,
+                joinedAt: nowIso,
+                updatedAt: nowIso,
+              }
+            );
+            await fsRestSetOrPatchDoc(
+              fbToken,
+              `users/${item.targetUserId}/family_memberships/${familyId}`,
+              {
+                familyId,
+                userId: item.targetUserId,
+                role: 'member',
+                status: 'active',
+                isMutedAlways: item.autoMute,
+                lastReadAt: nowIso,
+                joinedAt: nowIso,
+                updatedAt: nowIso,
+              }
+            );
+          } else {
+            await fsRestDeleteDoc(fbToken, `families/${familyId}/members/${item.targetUserId}`);
+            await fsRestDeleteDoc(fbToken, `users/${item.targetUserId}/family_memberships/${familyId}`);
+          }
+        }
+        if (isApprove && fsSyncQueue.some((i) => i.type === 'approve')) {
+          await fsRestSetOrPatchDoc(
+            fbToken,
+            `families/${familyId}`,
+            { memberCount: newCountAfterApprove, updatedAt: nowIso },
+            { updateMask: ['memberCount', 'updatedAt'] }
+          );
+        }
       }
 
       const updatedFam = db.prepare('SELECT * FROM families WHERE id = ?').get(familyId);

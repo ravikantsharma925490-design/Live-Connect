@@ -1027,7 +1027,11 @@ export async function listFamilyMembersPaged(params: {
     let usedFallbackQuery = false;
     try {
       snap = await getDocs(q);
-      if (!qStr && !params.cursorDoc && snap.docs.length === 0 && params.memberCount > 0) {
+      if (
+        !qStr &&
+        !params.cursorDoc &&
+        snap.docs.length < Math.min(pageSize, Math.max(1, params.memberCount))
+      ) {
         usedFallbackQuery = true;
         snap = await getDocs(query(baseCol, where('status', '==', targetStatus), limit(500)));
       }
@@ -1081,6 +1085,39 @@ export async function listFamilyMembersPaged(params: {
       members = members.slice(startIdx, startIdx + pageSize);
     }
 
+    // On page 1, merge server API members so SQLite-synced members are never hidden
+    if (!params.cursorDoc) {
+      const qs = new URLSearchParams({
+        limit: String(Math.min(50, Math.max(pageSize, 50))),
+        offset: '0',
+        status: targetStatus,
+      });
+      if (qStr) qs.set('q', qStr);
+      const apiData = await apiJson<{ members?: FamilyMember[]; total?: number }>(
+        `/api/families/${encodeURIComponent(params.familyId)}/members?${qs.toString()}`
+      ).catch(() => null);
+      if (apiData?.members?.length) {
+        const seen = new Set(members.map((m) => m.userId));
+        for (const am of apiData.members) {
+          if (am?.userId && am.status === targetStatus && !seen.has(am.userId)) {
+            seen.add(am.userId);
+            members.push(am);
+          }
+        }
+        if (usedFallbackQuery) {
+          members.sort((a, b) => a.displayName.localeCompare(b.displayName));
+          filteredTotal = Math.max(filteredTotal, members.length);
+        }
+      }
+    }
+
+    const finalTotal =
+      targetStatus === 'active' && !qStr
+        ? Math.max(params.memberCount, usedFallbackQuery ? filteredTotal : members.length)
+        : usedFallbackQuery
+          ? filteredTotal
+          : members.length;
+
     // Hydrate verified badge (always) and online status (only when memberCount <= 50) for this page
     if (targetStatus === 'active' && members.length > 0) {
       await Promise.all(
@@ -1104,7 +1141,7 @@ export async function listFamilyMembersPaged(params: {
     return {
       members,
       hasMore: usedFallbackQuery ? startIdx + members.length < filteredTotal : snap.docs.length === pageSize,
-      total: targetStatus === 'active' && !qStr ? params.memberCount : (usedFallbackQuery ? filteredTotal : members.length),
+      total: finalTotal,
       hidePresence,
       lastDoc: usedFallbackQuery ? null : (snap.docs.length > 0 ? (snap.docs[snap.docs.length - 1] as DocumentSnapshot) : null),
     };
@@ -1455,12 +1492,24 @@ export async function processFamilyJoinRequests(
           reviewedAt: serverTimestamp(),
           reviewedBy: actor.id,
         });
-        approveBatch.update(doc(db, 'families', family.id, 'members', reqDoc.id), {
-          status: 'active',
-          role: 'member',
-          joinedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const reqData = reqDoc.data() || {};
+        const reqDisplayName = String(reqData.displayName || reqData.username || 'Member');
+        approveBatch.set(
+          doc(db, 'families', family.id, 'members', reqDoc.id),
+          {
+            userId: reqDoc.id,
+            familyId: family.id,
+            status: 'active',
+            role: 'member',
+            displayName: reqDisplayName,
+            displayNameLower: reqDisplayName.toLowerCase(),
+            username: String(reqData.username || 'user'),
+            avatarUrl: reqData.avatarUrl || null,
+            joinedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
         approveBatch.set(
           doc(db, 'users', reqDoc.id, 'family_memberships', family.id),
           {
